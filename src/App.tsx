@@ -379,6 +379,7 @@ export default function App() {
               onCheckForUpdates={checkForUpdates}
               onInstallUpdate={() => void installUpdate()}
               onDismissUpdate={dismissUpdate}
+              now={now}
             />
           </main>
         ) : (

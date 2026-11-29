@@ -581,4 +581,20 @@ describe("settings destination", () => {
       ),
     ).toBeTruthy();
   });
+
+  it("Connections shows both accounts and keeps the provider preferences", () => {
+    render(<App />);
+    openSettings();
+    fireEvent.click(screen.getByRole("button", { name: "Providers & Wallets" }));
+    expect(screen.getByRole("group", { name: "Connections" })).toBeTruthy();
+    // The existing visibility/order, wallet and Codex account groups stay.
+    expect(screen.getByRole("group", { name: "Providers" })).toBeTruthy();
+    expect(screen.getByRole("group", { name: "API wallets" })).toBeTruthy();
+    expect(screen.getByRole("group", { name: "OpenAI / Codex accounts" })).toBeTruthy();
+    // Both configured Codex accounts get a connection row even before the
+    // runtime reports them.
+    expect(screen.getByRole("listitem", { name: "Codex · Primary account" })).toBeTruthy();
+    expect(screen.getByRole("listitem", { name: "Codex · Second account" }).dataset.state).toBe("setup");
+    expect(mocks.refresh).not.toHaveBeenCalled();
+  });
 });

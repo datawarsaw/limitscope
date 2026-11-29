@@ -3359,6 +3359,24 @@ body {
 .provider-prefs-head span:nth-child(2) { width: 52px; text-align: right; }
 .provider-prefs-head span:last-child { width: 52px; text-align: center; }
 
+/* Settings › Providers & Wallets › Connections: one block per account with
+   a text status (never color alone), the source age, and collapsible
+   sign-in guidance. Reuses the provider-preference row tokens. */
+.provider-connections { padding: 7px 0; }
+.provider-connection { padding: 7px 0 8px; border-top: 1px solid var(--divider); }
+.provider-connection-head { display: flex; align-items: center; gap: 8px; }
+.provider-connection-state { flex: none; font-size: 10.5px; font-weight: 600; color: var(--text-dim); }
+.provider-connection-state.tone-ok { color: var(--green); }
+.provider-connection-state.tone-stale { color: var(--amber); }
+.provider-connection-state.tone-error { color: var(--red); }
+.provider-connection-summary,
+.provider-connection-source { margin: 2px 0 0 16px; }
+.provider-connection-help { margin: 4px 0 0 16px; font-size: 10.5px; color: var(--text-dim); }
+.provider-connection-help summary { cursor: pointer; color: var(--teal); width: fit-content; border-radius: 4px; }
+.provider-connection-help summary:focus-visible { outline: 2px solid var(--teal); outline-offset: 2px; }
+.provider-connection-help ol { margin: 4px 0; padding-left: 18px; overflow-wrap: anywhere; }
+.provider-connection-help li + li { margin-top: 2px; }
+
 /* ---------------------------------------------------------------
  * v0.9 Status view — the hero history chart.
  * --------------------------------------------------------------- */
