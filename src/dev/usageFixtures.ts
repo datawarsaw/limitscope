@@ -635,6 +635,67 @@ function buildFixtures(): Record<string, DevFixture> {
       ? { ...entry, monitoringPaused: true }
       : entry,
   );
+  // Settings › Providers & Wallets › Connections: one entry per connection
+  // state, with the runtime's own failure categories. `?fixture=
+  // settings-connections&view=settings`, then open Providers & Wallets.
+  const connectionStates: ProviderUsage[] = [
+    barUsage("openai-codex", "OpenAI / Codex", [
+      { label: "Weekly", usedPercent: 31, resetAt: floatingReset },
+    ]),
+    barUsage(
+      "openai-codex:secondary",
+      "OpenAI / Codex",
+      [{ label: "Weekly", usedPercent: 64, resetAt: floatingReset }],
+      {
+        accountAlias: "CoWork",
+        health: "error",
+        status: "error",
+        checkedAt: iso(floatingNow - 4 * HOUR),
+        error: "Refresh failed: sign-in expired",
+        errorCategory: "auth_expired",
+      },
+    ),
+    barUsage("zai", "Z.ai", [
+      { label: "Weekly", usedPercent: 58, resetAt: floatingReset },
+    ]),
+    barUsage(
+      "opencode-go",
+      "OpenCode Go",
+      [{ label: "30-day", usedPercent: 12, resetAt: floatingReset }],
+      {
+        health: "error",
+        status: "error",
+        checkedAt: iso(floatingNow - 35 * 60 * 1000),
+        error: "Refresh failed: network",
+        errorCategory: "network",
+      },
+    ),
+    barUsage(
+      "antigravity",
+      "Google Antigravity",
+      [{ label: "Gemini Weekly", usedPercent: 69, resetAt: floatingReset }],
+      {
+        dataFreshness: "stale",
+        sourceUpdatedAt: iso(floatingNow - 9 * HOUR),
+      },
+    ),
+    barUsage("grok", "Grok (xAI)", [], {
+      health: "unavailable",
+      status: "error",
+      error: "Several xAI accounts",
+      errorCategory: "credential_ambiguous",
+    }),
+    barUsage("mistral", "Mistral", [], {
+      health: "unavailable",
+      status: "error",
+      error: "No Mistral key",
+      errorCategory: "credential_missing",
+    }),
+    barUsage("claude-code", "Claude Code", [], {
+      health: "unknown",
+      status: "unknown",
+    }),
+  ];
   Object.assign(byName, {
     "floating-five-providers": {
       usages: fiveProviders,
@@ -650,6 +711,10 @@ function buildFixtures(): Record<string, DevFixture> {
     },
     "floating-paused-account": {
       usages: pausedAccount,
+      byRange: { "24h": e, "7d": e7 },
+    },
+    "settings-connections": {
+      usages: connectionStates,
       byRange: { "24h": e, "7d": e7 },
     },
   });

@@ -5,6 +5,7 @@ import {
   type UsageExportRequest,
 } from "../UsageExportSection";
 import { UpdatesSection } from "./UpdatesSection";
+import { ProviderConnectionsSection } from "./ProviderConnectionsSection";
 import { exportDiagnostics } from "../../lib/diagnosticsExport";
 import {
   exportUsageHistory,
@@ -106,6 +107,8 @@ export type SettingsViewProps = {
   onCheckForUpdates: () => void;
   onInstallUpdate: () => void;
   onDismissUpdate: () => void;
+  /** Local wall clock for source ages; defaults to render time. */
+  now?: Date;
 };
 
 export function SettingsView({
@@ -141,6 +144,7 @@ export function SettingsView({
   onCheckForUpdates,
   onInstallUpdate,
   onDismissUpdate,
+  now,
 }: SettingsViewProps) {
   const [section, setSection] = useState<"general" | "providers" | "data">("general");
 
@@ -372,6 +376,13 @@ export function SettingsView({
       </div>
       <div hidden={section !== "providers"}>
       <h2 className="settings-page-title">Providers &amp; Wallets</h2>
+      <section className="settings-section" aria-label="Provider connections">
+        <ProviderConnectionsSection
+          usages={usages}
+          codexAccounts={settings.codexAccounts.accounts}
+          now={now ?? new Date()}
+        />
+      </section>
       <section
         className="settings-section settings-provider-section"
         aria-labelledby="settings-providers-wallets"
