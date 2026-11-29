@@ -158,7 +158,11 @@ const TRANSPORT_CODES = new Set([
 function failureState(usage: ProviderUsage): ConnectionState {
   const code = usage.errorCategory?.trim() ?? "";
   if (code === "codex_home_collision") return "collision";
-  if (code === "quota_missing") return "awaiting";
+  if (
+    code === "quota_missing" ||
+    code === "manual_refresh_required" ||
+    code === "statusline_windows_expired"
+  ) return "awaiting";
   if (code === "credential_ambiguous") return "ambiguous";
   if (SETUP_CODES.has(code) || code.endsWith("_not_installed")) return "setup";
   if (AUTH_CODES.has(code)) return "auth";

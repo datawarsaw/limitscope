@@ -89,6 +89,8 @@ describe("connectionState — failure classification from the runtime's category
     ["cache_missing", "setup"],
     ["no_account", "setup"],
     ["quota_missing", "awaiting"],
+    ["manual_refresh_required", "awaiting"],
+    ["statusline_windows_expired", "awaiting"],
     ["codex_home_collision", "collision"],
     ["codex_home_missing", "setup"],
     ["codex_not_installed", "setup"],
