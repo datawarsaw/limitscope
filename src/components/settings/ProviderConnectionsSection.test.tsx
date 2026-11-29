@@ -131,8 +131,8 @@ describe("ProviderConnectionsSection", () => {
   it("exposes native help disclosures and directs refresh to the existing toolbar", async () => {
     const user = userEvent.setup();
     renderSection();
-    const main = row("Codex · Main");
-    const summary = within(main).getByText("How to connect Codex · Main");
+    const main = row("Codex Â· Main");
+    const summary = within(main).getByText("How to connect Codex Â· Main");
     await user.tab();
     expect(document.activeElement).toBe(summary);
     expect(screen.getByText(/use Refresh in the toolbar/)).toBeTruthy();
