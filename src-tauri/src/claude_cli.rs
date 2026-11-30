@@ -40,6 +40,16 @@ use std::{
 
 use serde::Serialize;
 
+#[path = "claude_native.rs"]
+mod native;
+
+#[tauri::command]
+pub async fn refresh_claude_native_quota() -> Result<native::Observation, native::Failure> {
+    tauri::async_runtime::spawn_blocking(native::refresh)
+        .await
+        .map_err(|_| native::Failure::Unavailable)?
+}
+
 /// The only prompt this module can send. It is a constant: nothing from the
 /// webview, the store, the environment or a file can change it.
 const PING_PROMPT: &str = "Reply exactly OK.";

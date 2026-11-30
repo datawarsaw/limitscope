@@ -8,6 +8,14 @@
 
 ## Current status
 
+- Claude native quota v0.8.44 candidate (2026-11-30): an opt-in manual read
+  from the verified Windows x64 Claude Code 2.1.330 binary. The Claude detail
+  panel retains the response only while open, presents each window through its
+  reset and labels receipt time separately from the unknown server measurement
+  time. The native read has no statusLine account binding or runtime history.
+  See [native quota handoff](../docs/claude-native-quota-handoff.md) for the
+  two observed responses and the candidate's delivery status.
+
 - Codex Reset Bank expiration (2026-11-17): local implementation candidate
   adds one optional same-request details GET through the existing Rust HTTP
   client, with a 5-second deadline and bounded body/list. WHAM usage remains

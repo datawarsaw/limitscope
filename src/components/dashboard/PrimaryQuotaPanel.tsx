@@ -19,6 +19,7 @@ import type { ProviderUsage } from "../../types";
 import { OpenDesignRefreshControl } from "../OpenDesignRefreshControl";
 import { ClaudeRefreshControl } from "../ClaudeRefreshControl";
 import { ClaudeStatuslineSetup } from "../ClaudeStatuslineSetup";
+import { ClaudeNativeQuota } from "../ClaudeNativeQuota";
 
 /**
  * Zone A — the visual anchor: the selected provider, its primary quota
@@ -71,6 +72,7 @@ export function PrimaryQuotaPanel({
       {usage.id === "opendesign" ? <OpenDesignRefreshControl /> : null}
       {usage.id === "claude-code" ? <ClaudeRefreshControl /> : null}
       {usage.id === "claude-code" ? <ClaudeStatuslineSetup /> : null}
+      {usage.id === "claude-code" ? <ClaudeNativeQuota now={now} /> : null}
 
       {primary === undefined || presentation.displayPercent === null ? (
         // An errored provider's own source note already says "No saved

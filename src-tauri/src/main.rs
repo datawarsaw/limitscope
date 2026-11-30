@@ -175,6 +175,7 @@ fn main() {
             opendesign::refresh_opendesign_usage,
             claude_statusline::get_claude_statusline_setup,
             claude_cli::refresh_claude_usage,
+            claude_cli::refresh_claude_native_quota,
             open_main_window,
             floating_drag::attach_floating_drag_lifecycle,
             floating_drag::detach_floating_drag_lifecycle,

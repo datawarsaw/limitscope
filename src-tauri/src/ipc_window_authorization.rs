@@ -49,6 +49,7 @@ const COMMANDS: &[(&str, bool, bool)] = &[
     ("refresh_opendesign_usage", true, true),
     ("get_claude_statusline_setup", true, false),
     ("refresh_claude_usage", true, false),
+    ("refresh_claude_native_quota", true, false),
     ("open_main_window", false, true),
     ("attach_floating_drag_lifecycle", false, true),
     ("detach_floating_drag_lifecycle", false, true),
