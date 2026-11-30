@@ -364,11 +364,11 @@ fn every_registered_command_is_granted_only_where_the_capabilities_say() {
         "the manifest must grant exactly the commands the table marks as granted"
     );
 
-    assert_eq!(COMMANDS.len(), 37, "the application registers 37 commands");
+    assert_eq!(COMMANDS.len(), 38, "the application registers 38 commands");
     assert_eq!(
         COMMANDS.iter().filter(|(_, main, _)| *main).count(),
-        26,
-        "the dashboard is granted 26 application commands"
+        27,
+        "the dashboard is granted 27 application commands"
     );
     assert_eq!(
         COMMANDS.iter().filter(|(_, _, floating)| *floating).count(),
@@ -380,8 +380,8 @@ fn every_registered_command_is_granted_only_where_the_capabilities_say() {
             .iter()
             .filter(|(_, main, floating)| *main || *floating)
             .count(),
-        32,
-        "32 of the 37 registered commands are granted to at least one window"
+        33,
+        "33 of the 38 registered commands are granted to at least one window"
     );
 
     let app = build_app(echo_invoke_handler());
@@ -413,10 +413,10 @@ fn every_registered_command_is_granted_only_where_the_capabilities_say() {
         COMMANDS.len() * 2,
         "every dispatch produced one verdict"
     );
-    assert_eq!(allowed, 41, "26 dashboard grants + 15 floating grants");
+    assert_eq!(allowed, 42, "27 dashboard grants + 15 floating grants");
     assert_eq!(
-        window_scope, 23,
-        "the 17 dashboard-only and 6 floating-only commands are refused on the other window"
+        window_scope, 24,
+        "the 18 dashboard-only and 6 floating-only commands are refused on the other window"
     );
     assert_eq!(
         unresolved, 10,

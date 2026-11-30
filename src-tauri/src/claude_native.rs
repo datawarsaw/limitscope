@@ -1,6 +1,10 @@
 use chrono::{DateTime, Utc};
 use serde::Serialize;
 use serde_json::{json, Value};
+use std::{
+    sync::{Mutex, TryLockError},
+    time::{Duration, Instant},
+};
 use uuid::Uuid;
 
 pub(crate) fn request(id: Uuid) -> String {
@@ -41,69 +45,72 @@ fn window(value: &Value, received: i64, horizon: i64) -> Option<Window> {
     })
 }
 
-pub(crate) fn observation(stdout: &str, id: Uuid, received: DateTime<Utc>) -> Option<Observation> {
+pub(crate) fn observation(
+    stdout: &str,
+    id: Uuid,
+    received: DateTime<Utc>,
+) -> Result<Observation, Failure> {
     let request_id = id.to_string();
-    let mut initialized = false;
-    let mut result = None;
-    for line in stdout.lines() {
-        let event: Value = serde_json::from_str(line).ok()?;
-        match event.get("type")?.as_str()? {
-            "system" if !initialized && result.is_none() => {
-                if event.get("subtype")? != "init"
-                    || event.get("claude_code_version")? != "2.1.330"
-                    || event.get("apiKeySource")? != "none"
-                    || event
-                        .get("apiProvider")
-                        .is_some_and(|provider| provider != "firstParty")
-                {
-                    return None;
-                }
-                initialized = true;
-                continue;
-            }
-            "control_response" if initialized && result.is_none() => (),
-            _ => return None,
-        }
-        let response = event.get("response")?;
-        if response.get("request_id")?.as_str()? != request_id
-            || response.get("subtype")? != "success"
-            || response.get("error").is_some()
-        {
-            return None;
-        }
-        let body = response.get("response")?;
-        if !body.get("rate_limits_available")?.as_bool()?
-            || !matches!(
-                body.get("subscription_type")?.as_str()?,
-                "pro" | "max" | "team" | "enterprise"
-            )
-        {
-            return None;
-        }
-        let limits = body.get("rate_limits")?;
-        let received_at = received.timestamp();
-        let five_hour = limits
-            .get("five_hour")
-            .and_then(|value| window(value, received_at, 5 * 3600));
-        let seven_day = limits
-            .get("seven_day")
-            .and_then(|value| window(value, received_at, 7 * 86400));
-        if five_hour.is_none() && seven_day.is_none() {
-            return None;
-        }
-        result = Some(Observation {
-            received_at,
-            five_hour,
-            seven_day,
-        });
+    let mut frames = stdout.lines();
+    let system: Value = serde_json::from_str(frames.next().ok_or(Failure::Unavailable)?)
+        .map_err(|_| Failure::Unavailable)?;
+    let event: Value = serde_json::from_str(frames.next().ok_or(Failure::Unavailable)?)
+        .map_err(|_| Failure::Unavailable)?;
+    if system["type"] != "system"
+        || !system["session_id"].is_string()
+        || event["type"] != "control_response"
+        || frames.next().is_some()
+    {
+        return Err(Failure::Unavailable);
     }
-    result
-}
-use std::{
-    sync::{Mutex, TryLockError},
-    time::{Duration, Instant},
-};
 
+    // A control-only session does not emit a turn's init metadata. The pinned
+    // CLI provides its claude.ai plan windows only for subscription sessions.
+    // Reject any contradictory routing metadata if the system frame has it.
+    if system
+        .get("apiProvider")
+        .is_some_and(|route| route != "firstParty")
+        || system
+            .get("apiKeySource")
+            .is_some_and(|source| source != "none")
+    {
+        return Err(Failure::UnsupportedRoute);
+    }
+
+    let response = &event["response"];
+    if response["request_id"].as_str() != Some(&request_id)
+        || response["subtype"] != "success"
+        || response.get("error").is_some()
+    {
+        return Err(Failure::Unavailable);
+    }
+    let body = &response["response"];
+    if !matches!(
+        body["subscription_type"].as_str(),
+        Some("pro" | "max" | "team" | "enterprise")
+    ) {
+        return Err(Failure::UnsupportedRoute);
+    }
+    if body["rate_limits_available"] != true
+        || !body["session"]["model_usage"]
+            .as_object()
+            .is_some_and(|usage| usage.is_empty())
+    {
+        return Err(Failure::Unavailable);
+    }
+    let limits = &body["rate_limits"];
+    let received_at = received.timestamp();
+    let five_hour = window(&limits["five_hour"], received_at, 6 * 3600);
+    let seven_day = window(&limits["seven_day"], received_at, 8 * 86400);
+    if five_hour.is_none() && seven_day.is_none() {
+        return Err(Failure::Unavailable);
+    }
+    Ok(Observation {
+        received_at,
+        five_hour,
+        seven_day,
+    })
+}
 #[derive(Debug, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub(crate) enum Failure {
@@ -155,8 +162,8 @@ fn read_once() -> Result<Observation, Failure> {
 mod tests {
     use super::*;
 
-    // Minimized reproductions of the two observed replies recorded in
-    // docs/claude-native-quota-handoff.md. Correlation and init use test IDs.
+    // The observed control-only header and body shape with the original two
+    // window values. Identifiers are synthetic and no account data is retained.
     fn fixture(second: bool) -> (Uuid, DateTime<Utc>, Vec<Value>) {
         let (received, five_hour, weekly) = if second {
             ("2026-11-30T06:58:41Z", json!({"utilization": 0}), 29)
@@ -172,7 +179,7 @@ mod tests {
             id,
             received.parse().unwrap(),
             vec![
-                json!({"type": "system", "subtype": "init", "apiKeySource": "none", "claude_code_version": "2.1.330"}),
+                json!({"type": "system", "session_id": "session-fixture"}),
                 json!({
                     "type": "control_response",
                     "response": {
@@ -181,6 +188,7 @@ mod tests {
                         "response": {
                             "subscription_type": "pro",
                             "rate_limits_available": true,
+                            "session": {"model_usage": {}},
                             "rate_limits": {
                                 "five_hour": five_hour,
                                 "seven_day": {"utilization": weekly, "resets_at": "2026-12-01T18:00:00Z"}
@@ -216,24 +224,42 @@ mod tests {
             id,
             "2026-12-01T18:00:00Z".parse().unwrap()
         )
-        .is_none());
+        .is_err());
+    }
+
+    #[test]
+    fn reset_horizon_tolerates_a_rounded_future_stamp() {
+        let (id, received, mut events) = fixture(false);
+        events[1]["response"]["response"]["rate_limits"]["five_hour"]["resets_at"] =
+            json!("2026-11-30T07:00:00Z");
+        let sample = observation(&frames(&events), id, received).unwrap();
+        assert!(sample.five_hour.is_some());
     }
 
     #[test]
     fn wrong_route_wrong_correlation_and_model_events_are_rejected() {
         let (id, received, events) = fixture(false);
-        assert!(observation(&frames(&events), Uuid::new_v4(), received).is_none());
+        assert!(observation(&frames(&events), Uuid::new_v4(), received).is_err());
         let mut wrong_route = events.clone();
         wrong_route[0]["apiProvider"] = json!("bedrock");
-        assert!(observation(&frames(&wrong_route), id, received).is_none());
+        assert_eq!(
+            observation(&frames(&wrong_route), id, received).unwrap_err(),
+            Failure::UnsupportedRoute,
+        );
         wrong_route[0] = events[0].clone();
         wrong_route[1]["response"]["response"]["subscription_type"] = Value::Null;
-        assert!(observation(&frames(&wrong_route), id, received).is_none());
+        assert_eq!(
+            observation(&frames(&wrong_route), id, received).unwrap_err(),
+            Failure::UnsupportedRoute,
+        );
         let mut unexpected = events.clone();
         unexpected.push(json!({"type": "assistant"}));
-        assert!(observation(&frames(&unexpected), id, received).is_none());
+        assert!(observation(&frames(&unexpected), id, received).is_err());
         unexpected[2] = events[1].clone();
-        assert!(observation(&frames(&unexpected), id, received).is_none());
+        assert!(observation(&frames(&unexpected), id, received).is_err());
+        let mut model_usage = events.clone();
+        model_usage[1]["response"]["response"]["session"]["model_usage"] = json!({"fixture": {}});
+        assert!(observation(&frames(&model_usage), id, received).is_err());
     }
 
     #[test]

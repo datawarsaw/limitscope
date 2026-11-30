@@ -26,7 +26,8 @@ use windows_sys::Win32::{
         },
         Pipes::PeekNamedPipe,
         Threading::{
-            OpenThread, ResumeThread, CREATE_NO_WINDOW, CREATE_SUSPENDED, THREAD_SUSPEND_RESUME,
+            OpenThread, ResumeThread, WaitForSingleObject, CREATE_NO_WINDOW, CREATE_SUSPENDED,
+            THREAD_SUSPEND_RESUME,
         },
     },
 };
@@ -34,7 +35,7 @@ use windows_sys::Win32::{
 // SHA-256 of the Authenticode-valid Anthropic Windows x64 Claude Code 2.1.330
 // build exercised by the control-only probes. Fail closed after CLI upgrades.
 const TESTED_SHA256: &str = "fa797c1bc7d4a3511da42622bae53a2b7f1276ae328c668f2bfef44635301caa";
-const CLI_LIMIT: u64 = 256 * 1024 * 1024;
+const TESTED_SIZE: u64 = 387_754_656;
 const OUTPUT_LIMIT: usize = 64 * 1024;
 const IO_TIMEOUT: Duration = Duration::from_secs(15);
 const ARGS: &[&str] = &[
@@ -49,6 +50,8 @@ const ARGS: &[&str] = &[
     "",
     "--disable-slash-commands",
     "--safe-mode",
+    "--setting-sources",
+    "",
     "--no-session-persistence",
 ];
 
@@ -186,6 +189,8 @@ fn capture(mut command: Command, input: &str, timeout: Duration) -> io::Result<V
         .spawn()?;
     if let Err(error) = attach_and_resume(&job, &child) {
         let _ = child.kill();
+        drop(job);
+        wait_for_exit(&child);
         return Err(error);
     }
     let result = (|| {
@@ -213,7 +218,13 @@ fn capture(mut command: Command, input: &str, timeout: Duration) -> io::Result<V
     // Closing the job terminates any surviving process, including descendants
     // retaining either pipe. No blocking wait on untrusted pipe writers.
     drop(job);
+    wait_for_exit(&child);
     result
+}
+
+fn wait_for_exit(child: &Child) {
+    // SAFETY: the Child keeps the process handle live for this bounded wait.
+    unsafe { WaitForSingleObject(child.as_raw_handle().cast(), 1000) };
 }
 
 fn has_route_override() -> bool {
@@ -224,12 +235,12 @@ fn has_route_override() -> bool {
             || name.starts_with("CLAUDE_CODE_OAUTH_")
             || matches!(
                 name.as_str(),
-                "CLAUDE_CONFIG_DIR" | "CLAUDE_CODE_ENTRYPOINT"
+                "CLAUDE_CONFIG_DIR" | "CLAUDE_CODE_ENTRYPOINT" | "CLAUDE_CODE_CUSTOM_OAUTH_URL"
             )
     })
 }
 
-pub(super) fn read_once() -> Result<Observation, Failure> {
+fn verified_cli() -> Result<(PathBuf, fs::File), Failure> {
     if has_route_override() {
         return Err(Failure::UnsupportedRoute);
     }
@@ -244,12 +255,26 @@ pub(super) fn read_once() -> Result<Observation, Failure> {
         .open(&executable)
         .map_err(|_| Failure::UnsupportedCli)?;
     let mut digest = Sha256::new();
-    io::copy(&mut (&mut verified).take(CLI_LIMIT + 1), &mut digest)
-        .map_err(|_| Failure::UnsupportedCli)?;
+    if verified
+        .metadata()
+        .map_err(|_| Failure::UnsupportedCli)?
+        .len()
+        != TESTED_SIZE
+        || io::copy(&mut (&mut verified).take(TESTED_SIZE + 1), &mut digest)
+            .map_err(|_| Failure::UnsupportedCli)?
+            != TESTED_SIZE
+    {
+        return Err(Failure::UnsupportedCli);
+    }
     if format!("{:x}", digest.finalize()) != TESTED_SHA256 {
         return Err(Failure::UnsupportedCli);
     }
 
+    Ok((executable, verified))
+}
+
+pub(super) fn read_once() -> Result<Observation, Failure> {
+    let (executable, _verified) = verified_cli()?;
     let scratch = Scratch::create().map_err(|_| Failure::Unavailable)?;
     let id = Uuid::new_v4();
     let mut command = Command::new(executable);
@@ -260,7 +285,7 @@ pub(super) fn read_once() -> Result<Observation, Failure> {
     let output = capture(command, &request(id), IO_TIMEOUT).map_err(|_| Failure::Unavailable)?;
     let received = Utc::now();
     let stdout = std::str::from_utf8(&output).map_err(|_| Failure::Unavailable)?;
-    observation(stdout, id, received).ok_or(Failure::Unavailable)
+    observation(stdout, id, received)
 }
 
 #[cfg(test)]

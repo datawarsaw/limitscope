@@ -9,6 +9,7 @@ import { readFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
+  auditClaudeCli,
   classifyVersionChannel,
   decodeConfigPubkey,
   evaluateRcInvocation,
@@ -479,6 +480,15 @@ describe("S8 Claude registration boundary", () => {
     expect(extractProviderStatus(main).claudeRegistered).toBe(false);
   });
 
+  it("permits only the two reviewed manual CLI handlers and audits their sources", () => {
+    const main = readFileSync(new URL("../src-tauri/src/main.rs", import.meta.url), "utf8");
+    const source = (file) => readFileSync(new URL(`../${file}`, import.meta.url), "utf8");
+    expect(extractProviderStatus(main).claudeRegistered).toBe(false);
+    expect(auditClaudeCli(main, source)).toEqual([]);
+    expect(auditClaudeCli(main, () => 'let client = reqwest::Client::new();')).toHaveLength(3);
+    expect(auditClaudeCli(main, () => null)).toHaveLength(3);
+  });
+
   it("still forbids the historical private OAuth adapter, however it is spelled", () => {
     for (const forbidden of [
       "mod claude;",
@@ -487,6 +497,9 @@ describe("S8 Claude registration boundary", () => {
       "mod claude_usage;",
       "claude_usage::get_claude_usage,",
       "mod claude_statusline;\nmod claude_oauth;",
+      "mod claude_cli;\nclaude_cli::get_claude_usage,",
+      "mod claude_cli;\nclaude_cli::{refresh_claude_usage, get_claude_usage};",
+      '#[path = "claude_oauth.rs"]\nmod claude_cli;',
     ]) {
       expect(extractProviderStatus(canonical + "\n" + forbidden).claudeRegistered, forbidden).toBe(true);
     }

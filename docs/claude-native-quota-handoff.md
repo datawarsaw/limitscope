@@ -2,7 +2,7 @@
 Validate an opt-in manual Claude quota observation with separate native attribution on v0.8.43.
 Two control-only reads succeeded on Claude Code 2.1.330. The second has an incomplete five-hour window.
 The local v0.8.44 candidate keeps passive history, notifications and paid Ping separate. No application installation.
-NEXT ACTION: Verify the exact candidate through independent native Antigravity Neon review and the applicable release gates.
+NEXT ACTION: Verify the correction commit through the focused native Antigravity Neon review and the applicable release gates.
 
 ## STATUS
 PARTIAL. Local v0.8.44 candidate. Public stable remains v0.8.43.
@@ -40,17 +40,30 @@ Both reads used the installed signed executable, native firstParty Claude Pro au
 - The parser rejects mismatched responses and non-subscription replies. The
   panel discards the prior result on a new read or close. The native values
   and timestamps do not feed the provider runtime.
-- Frontend suite: 1,733 passed. Frontend production build and secret scan passed.
-- Six targeted Rust checks passed, including the observed response shapes,
-  single-flight behavior and offline Windows process boundaries.
+- Frontend suite: 1,734 passed. Frontend production build and secret scan passed.
+- Full Rust suite after the correction: 1,276 passed, 21 ignored.
+- The first native Neon review of `adf02dcc674b4b236cf29890d63a82c1ad9256a0`
+  failed on the IPC matrix counts, S8, reset tolerance, route checks and
+  scratch teardown. The correction updates the counts, accepts bounded
+  clock skew, limits user settings sources and waits briefly for process exit.
+- An exact-launch probe first failed before spawn because the signed
+  387,754,656-byte binary exceeded the candidate cap. After pinning the
+  verified size, CLI help succeeded offline through the confined runner.
+  Two subsequent control-only executions confirmed the transport path, and
+  the second classified its frames without retaining raw output. The signed
+  CLI emitted a system frame with a session ID and no turn-init route fields,
+  followed by a matched Pro response, empty model usage and two reset
+  timestamps. The strict init assumption rejected those live replies.
+  The correction replays the observed shape in deterministic tests.
 
 ## RISKS / BLOCKERS
 The earlier probes yielded no observed model turn. Server measurement time,
 provider account equality and internal Claude bookkeeping remain unverified.
-The source S8 verifier flags the already shipped `claude_cli` registration
-on base v0.8.43. Its rule remains unchanged. No CI or publication is recorded
-for this candidate.
+The original S8 verifier flagged the already shipped `claude_cli`
+registration on base v0.8.43. The correction allows only the two reviewed
+CLI commands and audits their sources. Other Claude adapters remain forbidden.
+No CI or publication is recorded for this candidate.
 
 ## NEXT ACTION
 
-Verify the exact candidate through independent native Antigravity Neon review and the applicable release gates.
+Verify the correction commit through the focused native Antigravity Neon review and the applicable release gates.

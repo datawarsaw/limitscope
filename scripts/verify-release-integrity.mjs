@@ -365,17 +365,36 @@ export function extractProviderStatus(mainRs) {
     if (!new RegExp(`^mod\\s+${provider}\\s*;`, "m").test(text)) missingMods.push(provider);
     if (!text.includes(`${provider}::get_${provider}_usage`)) missingHandlers.push(provider);
   }
-  // Only the documented passive statusLine module is permitted: it holds no
-  // credential, makes no request and never touches ~/.claude. Any other
-  // claude* module or path (the historical private OAuth usage adapter:
-  // claude, claude_oauth, claude_usage, ...) stays forbidden.
-  const ALLOWED_CLAUDE_MODULE = "claude_statusline";
-  const claudeNames = [
-    ...text.matchAll(/\bmod\s+(claude\w*)\b/g),
-    ...text.matchAll(/\b(claude\w*)::/g),
-  ].map((match) => match[1]);
-  const claudeRegistered = claudeNames.some((name) => name !== ALLOWED_CLAUDE_MODULE);
+  // The provider boundary still forbids private Claude adapters. The CLI
+  // module is allowed only at its two reviewed, explicitly manual commands.
+  const cliCommands = new Set(["refresh_claude_usage", "refresh_claude_native_quota"]);
+  const modules = [...text.matchAll(/\bmod\s+(claude\w*)\b(\s*;)?/g)];
+  const paths = [...text.matchAll(/\b(claude\w*)\s*::\s*(\w*)/g)];
+  const claudeRegistered =
+    modules.some(([, name, declaration]) =>
+      name !== "claude_statusline" && (name !== "claude_cli" || !declaration)) ||
+    paths.some(([, name, command]) =>
+      name !== "claude_statusline" && (name !== "claude_cli" || !cliCommands.has(command))) ||
+    /\buse\s+(?:crate::)?claude_cli\b|#\[path[^\]]*\]\s*mod\s+claude_cli\b/.test(text);
   return { missingMods, missingHandlers, claudeRegistered };
+}
+
+/** The allow-listed CLI wrappers must delegate auth and network access to Claude Code. */
+export function auditClaudeCli(mainRs, readAtTree) {
+  if (!/\bmod\s+claude_cli\s*;/.test(mainRs)) return [];
+  const files = ["claude_cli.rs"];
+  if (/\bclaude_cli::refresh_claude_native_quota\b/.test(mainRs)) {
+    files.push("claude_native.rs", "claude_native_windows.rs");
+  }
+  const forbidden = /reqwest|hyper|ureq|https?:\/\/|api\.anthropic|\.credentials|access_token|bearer|authorization|settings\.json|~\/\.claude|Win32_Security_Credentials/i;
+  return files.flatMap((file) => {
+    const source = readAtTree(`src-tauri/src/${file}`);
+    if (source === null) return [`missing Claude CLI source ${file}`];
+    const shipped = source.split(/^#\[cfg\(test\)\]/m)[0]
+      .replace(/\/\*[\s\S]*?\*\//g, "")
+      .replace(/^\s*\/\/.*$/gm, "");
+    return forbidden.test(shipped) ? [`forbidden credential, settings or HTTP access in ${file}`] : [];
+  });
 }
 
 /** R3/R4: feed version and canonical artifact URL. */
@@ -828,14 +847,15 @@ async function main() {
              ...providers.missingHandlers.length ? `missing registrations: ${providers.missingHandlers.join(", ")}` : []].join("; "),
         "Register exactly the five canonical providers (docs/release-runbook-v0.8.0.md registry order).");
     }
-    if (providers.claudeRegistered && !options.allowClaude) {
+    const claudeIssues = auditClaudeCli(mainRs, readAtTree);
+    if ((providers.claudeRegistered || claudeIssues.length > 0) && !options.allowClaude) {
       fail(checks, "S8", "experimental Claude registration absent",
-        "main.rs registers Claude (mod declaration or command wiring)",
-        "Claude is not a production provider; remove the registration or re-run with --allow-experimental-claude if explicitly enabled.");
+        ["forbidden Claude module or command wiring", ...claudeIssues].join("; "),
+        "Keep only the reviewed passive statusLine and manual CLI commands.");
     } else if (options.allowClaude) {
       checks.add("S8", "experimental Claude registration absent", "SKIP", "allowed by --allow-experimental-claude");
     } else {
-      checks.add("S8", "experimental Claude registration absent", "PASS", "no Claude registration in main.rs");
+      checks.add("S8", "experimental Claude registration absent", "PASS", "only reviewed Claude registrations permitted");
     }
 
     if (options.sourceOnly) {
