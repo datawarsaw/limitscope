@@ -2,7 +2,7 @@
 Validate an opt-in manual Claude quota observation with separate native attribution on v0.8.43.
 Two control-only reads succeeded on Claude Code 2.1.330. The second has an incomplete five-hour window.
 The local v0.8.44 candidate keeps passive history, notifications and paid Ping separate. No application installation.
-NEXT ACTION: Verify the correction commit through the focused native Antigravity Neon review and the applicable release gates.
+NEXT ACTION: Verify the S8 graph correction and complete the applicable release gates for PR #58.
 
 ## STATUS
 PARTIAL. Local v0.8.44 candidate. Public stable remains v0.8.43.
@@ -66,4 +66,21 @@ No CI or publication is recorded for this candidate.
 
 ## NEXT ACTION
 
-Verify the correction commit through the focused native Antigravity Neon review and the applicable release gates.
+Verify the S8 graph correction and complete the applicable release gates for PR #58.
+
+## Release acceptance and S8 follow-up
+
+The operator recorded release-specific acceptance on 2026-12-01 for the
+seven nonpassing REQUIRED provider results reproduced on both v0.8.43
+(2026-11-30T10:55:49.420Z) and candidate v0.8.44
+(2026-11-30T10:25:54.906Z). Results and dates remain intact, including
+Mistral's baseline network failure and candidate PASS. No inactive scope
+was declared. The decision covers those existing results and keeps the
+release's security and regression gates in force.
+[Decision and dated results](https://app.notion.com/p/4187a62a203c816d95c9e9d8fb018f0f)
+
+The S8 follow-up for PR #58 fingerprints the reviewed reachable Rust
+sources and requires direct root bindings. A changed import, nested module
+or path replacement fails until reviewed. Regression fixtures cover new
+nested dependencies, path indirection and delegation through shared Rust
+code. The diagnostic policy improvement remains separate backlog.

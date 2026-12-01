@@ -379,22 +379,52 @@ export function extractProviderStatus(mainRs) {
   return { missingMods, missingHandlers, claudeRegistered };
 }
 
-/** The allow-listed CLI wrappers must delegate auth and network access to Claude Code. */
+// Closed first-party source graph for S8. claude_cli -> native -> windows
+// loops back to claude_cli and calls claude_statusline::data_dir. The passive
+// module also uses durable_file. Fingerprint complete files so new Rust
+// module declarations, imports, macros, and delegation need a reviewed graph
+// update. The verifier never attempts to parse or expand arbitrary Rust.
+const CLAUDE_S8_GRAPH = {
+  claude_cli: [
+    ["claude_cli", "aaf447aef216a5960dd611af67d5709da0791a74e76f75d833631946d882e5e4"],
+    ["claude_native", "951e6313966cc231282b4f49b116b15cd5f92dc328a418a6f9a20bc207ad692b"],
+    ["claude_native_windows", "03cea865053a325530ce0e54258aedac7af14ea40f3a8a8b04f0b391571caffc"],
+  ],
+  claude_statusline: [
+    ["claude_statusline", "97e473bb0da47c5486c86f44f193d3328df34243c59befcbd821ee128cbca8c9"],
+    ["durable_file", "cc0e0a26d9f9e1de43ea7c5789419d34cd9b69d90d835bbc068c3744847ec5c1"],
+  ],
+};
+
+/** Audit the pinned source graph and reject unreviewed module indirection. */
 export function auditClaudeCli(mainRs, readAtTree) {
-  if (!/\bmod\s+claude_cli\s*;/.test(mainRs)) return [];
-  const files = ["claude_cli.rs"];
-  if (/\bclaude_cli::refresh_claude_native_quota\b/.test(mainRs)) {
-    files.push("claude_native.rs", "claude_native_windows.rs");
+  const main = mainRs.replace(/\/\*[\s\S]*?\*\//g, " ").replace(/\/\/[^\n]*/g, " ");
+  const modulePrelude = main.match(/^\s*(?:#!\[[^\n]*\]\s*|(?:#\[[^\n]*\]\s*)*mod\s+\w+\s*;\s*)*/)[0];
+  const declarations = (name) => [...main.matchAll(new RegExp(`\\bmod\\s+(?:r#)?${name}\\b\\s*(;)?`, "g"))];
+  const hasDirectBinding = (name) => {
+    const matches = declarations(name);
+    return matches.length === 1 && matches[0][1] === ";"
+      && matches[0].index < modulePrelude.length
+      && !main.slice(0, matches[0].index).trimEnd().endsWith("]");
+  };
+  const cli = /\bclaude_cli\b/.test(main);
+  const passive = /\bclaude_statusline\b/.test(main);
+  const bindings = [...(cli ? ["claude_cli"] : []),
+    ...(cli || passive ? ["claude_statusline", "durable_file"] : [])];
+  const issues = bindings.filter((name) => !hasDirectBinding(name))
+    .map((name) => `unreviewed Claude module binding in main.rs: ${name}`);
+  const files = [...(cli ? CLAUDE_S8_GRAPH.claude_cli : []),
+    ...(cli || passive ? CLAUDE_S8_GRAPH.claude_statusline : [])];
+  for (const [module, expected] of files) {
+    const file = `src-tauri/src/${module}.rs`;
+    const source = readAtTree(file);
+    if (source === null) {
+      issues.push(`missing Claude source ${file}`);
+    } else if (createHash("sha256").update(source.replace(/\r\n/g, "\n")).digest("hex") !== expected) {
+      issues.push(`unreviewed Claude source ${file}`);
+    }
   }
-  const forbidden = /reqwest|hyper|ureq|https?:\/\/|api\.anthropic|\.credentials|access_token|bearer|authorization|settings\.json|~\/\.claude|Win32_Security_Credentials/i;
-  return files.flatMap((file) => {
-    const source = readAtTree(`src-tauri/src/${file}`);
-    if (source === null) return [`missing Claude CLI source ${file}`];
-    const shipped = source.split(/^#\[cfg\(test\)\]/m)[0]
-      .replace(/\/\*[\s\S]*?\*\//g, "")
-      .replace(/^\s*\/\/.*$/gm, "");
-    return forbidden.test(shipped) ? [`forbidden credential, settings or HTTP access in ${file}`] : [];
-  });
+  return issues;
 }
 
 /** R3/R4: feed version and canonical artifact URL. */
