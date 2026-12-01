@@ -41,6 +41,7 @@ const IPC_SURFACE = new Set([
   "claude_statusline::get_claude_statusline_setup",
   // Claude Code on-demand ping: starts the installed Claude CLI once, with one fixed prompt, for an explicit user action. It reads no file, clears nothing and never runs on a timer.
   "claude_cli::refresh_claude_usage",
+  "claude_cli::refresh_claude_native_quota",
   "open_main_window",
   "runtime::get_codex_accounts",
   "runtime::get_operational_settings",

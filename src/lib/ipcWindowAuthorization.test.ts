@@ -78,6 +78,7 @@ const MAIN_COMMANDS = new Set([
   "refresh_opendesign_usage",
   "get_claude_statusline_setup",
   "refresh_claude_usage",
+  "refresh_claude_native_quota",
 ]);
 
 /**
@@ -109,6 +110,7 @@ const FLOATING_DENIED_SAMPLE = [
   "pick_usage_export_directory",
   "export_usage_history",
   "refresh_claude_usage",
+  "refresh_claude_native_quota",
   ...LEGACY_PROVIDER_FETCHES,
 ];
 

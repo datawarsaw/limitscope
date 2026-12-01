@@ -27,6 +27,7 @@
     "allow-manual-provider-refresh",
     "allow-claude-statusline-setup-read",
     "allow-claude-cli-ping",
+    "allow-claude-native-quota",
     "autostart:default",
     "notification:default",
     "updater:default",

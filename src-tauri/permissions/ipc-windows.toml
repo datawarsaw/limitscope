@@ -99,6 +99,11 @@ description = "Start the installed Claude CLI once, with one fixed prompt, for a
 commands.allow = ["refresh_claude_usage"]
 
 [[permission]]
+identifier = "allow-claude-native-quota"
+description = "Read one native Claude subscription quota response on demand."
+commands.allow = ["refresh_claude_native_quota"]
+
+[[permission]]
 identifier = "allow-open-main-window"
 description = "Show and focus the main dashboard window."
 commands.allow = ["open_main_window"]

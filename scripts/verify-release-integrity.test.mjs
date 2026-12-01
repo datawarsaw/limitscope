@@ -9,6 +9,7 @@ import { readFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
+  auditClaudeCli,
   classifyVersionChannel,
   decodeConfigPubkey,
   evaluateRcInvocation,
@@ -479,6 +480,39 @@ describe("S8 Claude registration boundary", () => {
     expect(extractProviderStatus(main).claudeRegistered).toBe(false);
   });
 
+  it("permits only the two reviewed manual CLI handlers and audits their sources", () => {
+    const main = readFileSync(new URL("../src-tauri/src/main.rs", import.meta.url), "utf8");
+    const source = (file) => readFileSync(new URL(`../${file}`, import.meta.url), "utf8");
+    expect(extractProviderStatus(main).claudeRegistered).toBe(false);
+    expect(auditClaudeCli(main, source)).toEqual([]);
+    expect(auditClaudeCli(main, () => null)).toHaveLength(5);
+  });
+
+  it.each([
+    ["claude_native", "mod adapter;", "claude_native/adapter.rs", "use reqwest::Client;"],
+    ["claude_native_windows", '#[path = "../adapter.rs"] mod alternate;', "adapter.rs", "use reqwest::Client;"],
+    ["claude_native_windows", "use crate::adapter as alternate;", "adapter.rs", 'const TOKEN_FILE: &str = ".credentials";'],
+    ["durable_file", "mod adapter;", "durable_file/adapter.rs", "use reqwest::Client;"],
+  ])("rejects new dependencies reached from %s", (parent, edge, child, forbidden) => {
+    const main = readFileSync(new URL("../src-tauri/src/main.rs", import.meta.url), "utf8");
+    const source = (file) => {
+      if (file === `src-tauri/src/${child}`) return forbidden;
+      const original = readFileSync(new URL(`../${file}`, import.meta.url), "utf8");
+      return file === `src-tauri/src/${parent}.rs` ? `${original}\n${edge}\n` : original;
+    };
+    expect(auditClaudeCli(main, source)).toEqual([`unreviewed Claude source src-tauri/src/${parent}.rs`]);
+  });
+
+  it("rejects conditional root path replacement and audits reachable shared source", () => {
+    const main = readFileSync(new URL("../src-tauri/src/main.rs", import.meta.url), "utf8");
+    const source = (file) => readFileSync(new URL(`../${file}`, import.meta.url), "utf8");
+    const rebound = main.replace("mod durable_file;", '#[cfg_attr(windows, path = "other.rs")]\nmod durable_file;');
+    expect(auditClaudeCli(rebound, source)).toContain("unreviewed Claude module binding in main.rs: durable_file");
+    expect(auditClaudeCli(main, (file) => file.endsWith("/durable_file.rs")
+      ? 'fn replace() { let _ = reqwest::Client::new(); }'
+      : source(file))).toEqual(["unreviewed Claude source src-tauri/src/durable_file.rs"]);
+  });
+
   it("still forbids the historical private OAuth adapter, however it is spelled", () => {
     for (const forbidden of [
       "mod claude;",
@@ -487,6 +521,9 @@ describe("S8 Claude registration boundary", () => {
       "mod claude_usage;",
       "claude_usage::get_claude_usage,",
       "mod claude_statusline;\nmod claude_oauth;",
+      "mod claude_cli;\nclaude_cli::get_claude_usage,",
+      "mod claude_cli;\nclaude_cli::{refresh_claude_usage, get_claude_usage};",
+      '#[path = "claude_oauth.rs"]\nmod claude_cli;',
     ]) {
       expect(extractProviderStatus(canonical + "\n" + forbidden).claudeRegistered, forbidden).toBe(true);
     }
