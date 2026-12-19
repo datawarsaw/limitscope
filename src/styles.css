@@ -3486,6 +3486,7 @@ body {
 .claude-refresh-button[aria-disabled="true"] {
   cursor: default;
   opacity: 0.6;
+}
 
 /* Expired Codex account re-login control (main window only). */
 .codex-relogin {
