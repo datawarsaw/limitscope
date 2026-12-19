@@ -13,6 +13,8 @@ import type { ProviderUsage } from "./types";
 const mocks = vi.hoisted(() => ({
   invoke: vi.fn(),
   refresh: vi.fn(),
+  resetPreferences: vi.fn(async () => ({ ok: true, removed: true })),
+  setCodexAccount: vi.fn(),
   usages: [] as ProviderUsage[],
   loading: false,
 }));
@@ -62,9 +64,9 @@ vi.mock("./hooks/useSettings", () => ({
     moveProvider: vi.fn(),
     setWalletMonitored: vi.fn(),
     setWalletInFloatingBar: vi.fn(),
-    setCodexAccount: vi.fn(),
+    setCodexAccount: mocks.setCodexAccount,
     setQuotaPerspective: vi.fn(),
-    resetPreferences: vi.fn(async () => ({ ok: true, removed: true })),
+    resetPreferences: mocks.resetPreferences,
     syncRefreshInterval: vi.fn(),
     startupPending: false,
     startupError: null,
@@ -302,5 +304,62 @@ describe("App Codex re-login across Status and Settings", () => {
         .hasAttribute("readonly"),
     ).toBe(false);
     expect(screen.queryByText(/Codex home folders cannot change/i)).toBeNull();
+  });
+
+  it("refuses to reset preferences during a login without calling the real reset", async () => {
+    const inflight = deferred<void>();
+    mocks.invoke.mockImplementation((cmd: string) =>
+      cmd === "relogin_codex_account" ? inflight.promise : Promise.resolve([]),
+    );
+
+    render(<App />);
+
+    // Start CoWork's login, then open Settings -> Providers & Wallets.
+    fireEvent.click(screen.getByRole("button", { name: /Codex · CoWork/i }));
+    fireEvent.click(screen.getByRole("button", { name: "Re-login CoWork" }));
+    fireEvent.click(screen.getByRole("button", { name: "Settings" }));
+    fireEvent.click(screen.getByRole("button", { name: "Providers & Wallets" }));
+
+    // The pending notice is a status region linked to both Codex home inputs.
+    const notice = document.getElementById("codex-login-pending-notice");
+    expect(notice).not.toBeNull();
+    expect(notice!.getAttribute("role")).toBe("status");
+    expect(notice!.textContent).toContain("Codex login is in progress");
+    for (const name of [
+      "Codex home of the Main OpenAI / Codex account",
+      "Codex home of the CoWork OpenAI / Codex account",
+    ]) {
+      expect(
+        screen.getByRole("textbox", { name }).getAttribute("aria-describedby"),
+      ).toBe("codex-login-pending-notice");
+    }
+
+    // The Codex home inputs ignore edits while pending.
+    fireEvent.change(
+      screen.getByRole("textbox", {
+        name: "Codex home of the CoWork OpenAI / Codex account",
+      }),
+      { target: { value: "C:\\elsewhere" } },
+    );
+    expect(mocks.setCodexAccount).not.toHaveBeenCalled();
+
+    // Reset preferences is refused: the real reset is never called and the
+    // fixed refusal text is shown.
+    fireEvent.click(screen.getByRole("button", { name: "Data & Privacy" }));
+    fireEvent.click(screen.getByRole("button", { name: "Reset preferences" }));
+    expect(screen.getByText("Reset preferences?")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Reset preferences" }));
+
+    await waitFor(() =>
+      expect(
+        screen.getByText("Finish the Codex login first, then reset preferences."),
+      ).toBeTruthy(),
+    );
+    expect(mocks.resetPreferences).not.toHaveBeenCalled();
+
+    await act(async () => {
+      inflight.resolve();
+      await inflight.promise;
+    });
   });
 });

@@ -1065,6 +1065,13 @@ body {
   outline-offset: 1px;
 }
 
+.codex-account-input:read-only {
+  color: var(--text-dim);
+  background: var(--card);
+  border-color: var(--divider);
+  cursor: default;
+}
+
 /* v0.6 provider presentation preferences: compact rows that stay inside
    the drawer at 360px. Name flexes and ellipsizes; the visibility switch
    and reorder buttons are fixed-width so the list never overflows. */
@@ -3595,6 +3602,13 @@ body {
   font-size: 10.5px;
   line-height: 1.4;
   color: var(--text-dim);
+}
+
+/* An empty guidance line stays in the accessibility tree (role="status")
+   but must not add a double flex gap between its neighbours: cancel half
+   the container's 6px gap on each side. */
+.codex-relogin-guidance:empty {
+  margin: -3px 0;
 }
 
 .codex-relogin-error {

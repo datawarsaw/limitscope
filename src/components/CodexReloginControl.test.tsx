@@ -275,13 +275,16 @@ describe("CodexReloginControl and useCodexAccountRelogin", () => {
     render(<DualAccountHarness usages={[expiredCoWork()]} invoker={invoker} />);
 
     const group = screen.getByRole("group", { name: "Re-login for CoWork" });
-    expect(within(group).getByRole("status")).toBeTruthy();
+    const statusBefore = within(group).getByRole("status");
+    expect(statusBefore).toBeTruthy();
 
     fireEvent.click(screen.getByRole("button", { name: "Re-login CoWork" }));
     await waitFor(() => expect(within(group).getByRole("alert")).toBeTruthy());
 
-    // The error phase shows the alert; the status region stays mounted.
-    expect(within(group).getByRole("status")).toBeTruthy();
+    // The error phase shows the alert; the status region stays mounted as
+    // the SAME DOM node (never unmounted and recreated).
+    const statusAfter = within(group).getByRole("status");
+    expect(statusAfter).toBe(statusBefore);
   });
 
   it("surfaces a still-expired warning and retry button when the post-login refresh still reports auth_expired", async () => {

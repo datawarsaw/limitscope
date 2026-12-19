@@ -8,7 +8,8 @@ Follow-up to v0.8.45, based on independent reviews of Codex Re-login.
   differently (`\\?\C:\...`, `\\localhost\C$\...`, a junction or a substituted
   drive). Before, a Re-login of the second account could then replace the
   primary account's login.
-- A Codex home folder cannot be changed while a Codex login is running.
+- A Codex home folder cannot be changed, and preferences cannot be reset,
+  while a Codex login is running.
 - Closing, updating or losing LimitScope during a login also ends the Codex
   CLI process. The browser stays open.
 - The message shown after a login no longer disappears when one status read
@@ -26,6 +27,7 @@ it and needs its own folder.
 
 ## Known limitations
 
+- A Codex home on an unreachable network drive can still slow LimitScope down.
 - Automated tests use a mock CLI and do not exercise the real browser sign-in.
 - A `codex.exe` launcher from Scoop, Volta or Bun may leave the CLI it started
   running after a timeout.

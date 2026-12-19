@@ -215,4 +215,75 @@ describe("useCodexAccountRelogin — missing usage slot", () => {
     });
     expect(result.current.entryFor(id).phase).toBe("idle");
   });
+
+  it("a cycle that runs and finishes while the slot is missing settles as soon as the slot returns still expired", async () => {
+    const invoker = vi.fn().mockResolvedValue(undefined);
+    const id = "openai-codex:secondary";
+    const expired = [expiredUsage(id, "CoWork")];
+
+    const { result, rerender } = renderHook(
+      ({ usages, loading }) =>
+        useCodexAccountRelogin({ usages, accounts: ACCOUNTS, loading, invoker }),
+      { initialProps: { usages: expired, loading: false } },
+    );
+
+    await act(async () => {
+      await result.current.startRelogin(id);
+    });
+    expect(result.current.entryFor(id).phase).toBe("refreshing");
+    expect(result.current.entryFor(id).baselineCheckedAt).toBe(NOW);
+
+    // The slot disappears: the entry survives (unknown, not recovered).
+    await act(async () => {
+      rerender({ usages: [], loading: false });
+    });
+    expect(result.current.entryFor(id).phase).toBe("refreshing");
+
+    // A refresh cycle runs and finishes entirely while the slot is missing.
+    // sawCycleLoading must still be tracked during the gap.
+    await act(async () => {
+      rerender({ usages: [], loading: true });
+    });
+    expect(result.current.entryFor(id).sawCycleLoading).toBe(true);
+    await act(async () => {
+      rerender({ usages: [], loading: false });
+    });
+    expect(result.current.entryFor(id).phase).toBe("refreshing");
+
+    // The slot returns still expired with the same stamp: the cycle that
+    // already ran and finished settles the verdict immediately.
+    await act(async () => {
+      rerender({ usages: expired, loading: false });
+    });
+    expect(result.current.entryFor(id).phase).toBe("refresh-still-expired");
+  });
+
+  it("deletes the entry when the folder is cleared while the expired usage is still present", async () => {
+    const invoker = vi.fn().mockResolvedValue(undefined);
+    const id = "openai-codex:secondary";
+    const expired = [expiredUsage(id, "CoWork")];
+
+    const { result, rerender } = renderHook(
+      ({ usages, accounts }) =>
+        useCodexAccountRelogin({ usages, accounts, loading: false, invoker }),
+      { initialProps: { usages: expired, accounts: ACCOUNTS } },
+    );
+
+    await act(async () => {
+      await result.current.startRelogin(id);
+    });
+    expect(result.current.entryFor(id).phase).toBe("refreshing");
+
+    // The folder is cleared but the expired usage slot is still present:
+    // the account is no longer configured, so the entry must go.
+    await act(async () => {
+      rerender({
+        usages: expired,
+        accounts: ACCOUNTS.map((a) =>
+          a.accountId === id ? { ...a, codexHome: "" } : a,
+        ),
+      });
+    });
+    expect(result.current.entryFor(id).phase).toBe("idle");
+  });
 });
