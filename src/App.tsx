@@ -20,6 +20,7 @@ import { useQuotaPredictions } from "./hooks/useQuotaPredictions";
 import { attachMainWindowBounds } from "./lib/mainWindowBounds";
 import { clearExecutionRuns } from "./lib/localData";
 import { useProviderUsage } from "./hooks/useProviderUsage";
+import { useCodexAccountRelogin } from "./hooks/useCodexAccountRelogin";
 import { useSettings } from "./hooks/useSettings";
 import { useUpdater } from "./hooks/useUpdater";
 import { formatTime } from "./lib/format";
@@ -118,6 +119,12 @@ export default function App() {
   const usages = devFixture?.usages ?? runtimeUsages;
   // An older runtime (or a test surface without the field) yields no wallets.
   const wallets = runtimeWallets ?? [];
+  const codexAccounts = settings.codexAccounts?.accounts ?? [];
+  const codexRelogin = useCodexAccountRelogin({
+    usages,
+    accounts: codexAccounts,
+    loading,
+  });
   // Local wall clock for the reset countdowns; no provider refetch involved.
   const nowMs = useNow();
   const now = new Date(nowMs);
@@ -380,6 +387,8 @@ export default function App() {
               onInstallUpdate={() => void installUpdate()}
               onDismissUpdate={dismissUpdate}
               now={now}
+              codexRelogin={codexRelogin}
+              refreshingQuota={loading}
             />
           </main>
         ) : (
@@ -433,6 +442,10 @@ export default function App() {
                         now={now}
                         predictionFor={predictionFor}
                         perspective="remaining"
+                        codexAccounts={codexAccounts}
+                        codexRelogin={codexRelogin}
+                        refreshingQuota={loading}
+                        onOpenSettings={() => setView("settings")}
                       />
                       <StatusHistoryChart
                         usage={selectedUsage}

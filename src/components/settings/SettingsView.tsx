@@ -37,6 +37,9 @@ import {
   isCodexAccountConfigured,
   type CodexAccountSettings,
 } from "../../lib/codexAccounts";
+import { isCodexAuthExpired } from "../../lib/codexAccountRelogin";
+import type { CodexAccountReloginController } from "../../hooks/useCodexAccountRelogin";
+import { CodexReloginControl } from "../CodexReloginControl";
 import { CODEX_PROVIDER_ID } from "../../lib/providerIds";
 import {
   preferenceScopeUnverifiedNote,
@@ -109,6 +112,8 @@ export type SettingsViewProps = {
   onDismissUpdate: () => void;
   /** Local wall clock for source ages; defaults to render time. */
   now?: Date;
+  codexRelogin?: CodexAccountReloginController;
+  refreshingQuota?: boolean;
 };
 
 export function SettingsView({
@@ -145,6 +150,8 @@ export function SettingsView({
   onInstallUpdate,
   onDismissUpdate,
   now,
+  codexRelogin,
+  refreshingQuota = false,
 }: SettingsViewProps) {
   const [section, setSection] = useState<"general" | "providers" | "data">("general");
 
@@ -564,6 +571,9 @@ export function SettingsView({
           <ul className="providers-prefs-list">
             {settings.codexAccounts.accounts.map((account) => {
               const configured = isCodexAccountConfigured(account);
+              const accountUsage = usages.find(
+                (item) => item.id === account.accountId,
+              );
               const fallbackName =
                 account.accountId === CODEX_PROVIDER_ID
                   ? "Primary account"
@@ -639,6 +649,17 @@ export function SettingsView({
                     />
                   </label>
                   <p className="setting-note">{status}</p>
+                  {codexRelogin &&
+                  accountUsage &&
+                  isCodexAuthExpired(accountUsage) ? (
+                    <CodexReloginControl
+                      usage={accountUsage}
+                      accounts={settings.codexAccounts.accounts}
+                      relogin={codexRelogin}
+                      refreshingQuota={refreshingQuota}
+                      compact
+                    />
+                  ) : null}
                 </li>
               );
             })}

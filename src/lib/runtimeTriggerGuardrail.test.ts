@@ -32,6 +32,10 @@ const ALLOWED_COMMANDS = new Set([
   // registered and which are still polled. TS never fetches.
   "set_codex_accounts",
   "get_codex_accounts",
+  // User-initiated Codex CLI browser login for one configured account (main
+  // window only; see docs/codex-relogin-contract.md). Never scheduled, never
+  // called from the floating bar, and never a direct provider fetch.
+  "relogin_codex_account",
   "get_operational_settings",
   "request_refresh",
   "request_refresh_on_reconnect",

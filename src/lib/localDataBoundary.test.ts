@@ -24,6 +24,7 @@ const TS_LOCAL_DATA = join(REPO_ROOT, "src/lib/localData.ts");
 /** The complete IPC surface. Growing it is a deliberate, reviewed act. */
 const IPC_SURFACE = new Set([
   "codex::get_codex_usage",
+  "codex_login::relogin_codex_account",
   "opencode_go::get_opencode_go_usage",
   "zai::get_zai_usage",
   "antigravity::get_antigravity_usage",

@@ -8,6 +8,14 @@
 
 ## Current status
 
+- Codex Re-login v0.8.45 local candidate (2026-12-19, not released): the main
+  window can start the official Codex CLI browser login for one configured
+  account in that account's own Codex home, then refreshes quota once. Based
+  on released v0.8.44. The unsigned local installer is not published or
+  installed, and no real login was exercised. See
+  [release notes](../docs/release-notes-v0.8.45.md) and the
+  [re-login contract](../docs/codex-relogin-contract.md).
+
 - Claude native quota v0.8.44 candidate (2026-11-30): an opt-in manual read
   from the verified Windows x64 Claude Code 2.1.330 binary. The Claude detail
   panel retains the response only while open, presents each window through its
