@@ -50,3 +50,29 @@ displays the received `message`.
 
 Logins are serialized across accounts because the CLI's browser callback uses
 one fixed local port. Disable Re-login on both accounts while one is pending.
+
+## Folder changes during a login
+
+- Starting a login takes the login slot before reading the configured accounts.
+- While a login is running, `set_codex_accounts` rejects any change to either
+  account's `codexHome` with a fixed, display-safe error message
+  (`"Codex home folders cannot be changed while a Codex login is in progress."`)
+  before anything is persisted or applied.
+- Changing an account's `alias` or `monitored` flag remains allowed while a
+  login is running.
+- Account updates and login start share the same gate so there is no race:
+  either the login sees the newly saved folders, or the folder change is
+  rejected.
+
+## App exit behavior
+
+- On Windows, the CLI child process runs inside a non-inheritable Windows Job
+  Object configured with `KILL_ON_JOB_CLOSE` and `SILENT_BREAKAWAY_OK`, owned
+  by LimitScope.
+- If LimitScope exits while a login is pending (tray quit, update restart, or
+  crash), the OS closes the job handle and terminates the CLI process instead
+  of leaving `codex.exe` orphaned.
+- `SILENT_BREAKAWAY_OK` ensures any browser process launched by the CLI is not
+  assigned to the job and stays open when the login ends or LimitScope exits.
+- If the job cannot be created or assigned, the child is terminated and reaped
+  and `relogin_codex_account` rejects with `login_failed`.

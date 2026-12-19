@@ -182,6 +182,27 @@ export function SettingsView({
       </span>
     ) : null;
 
+  // While a Codex login runs, the backend rejects Codex home changes, so the
+  // folder inputs stay read-only until it finishes.
+  const codexLoginPending =
+    codexRelogin !== undefined && codexRelogin.activeAccountId !== null;
+
+  // Reset preferences is refused while a Codex login runs: the backend
+  // rejects the folder part and the reset would apply only partly.
+  const [resetRefusedNote, setResetRefusedNote] = useState<string | null>(
+    null,
+  );
+  const handleResetPreferences = useCallback((): Promise<LocalDataClearResult> | LocalDataClearResult => {
+    if (codexLoginPending) {
+      setResetRefusedNote(
+        "Finish the Codex login first, then reset preferences.",
+      );
+      return { ok: false };
+    }
+    setResetRefusedNote(null);
+    return resetPreferences();
+  }, [codexLoginPending, resetPreferences]);
+
   const handleDiagnosticsExport = useCallback(async () => {
     setDiagnosticsSaving(true);
     setDiagnosticsMessage(null);
@@ -568,6 +589,16 @@ export function SettingsView({
             read separately; limits are never combined.
           </p>
           {unverifiedNote("codexAccounts")}
+          {codexLoginPending ? (
+            <p
+              className="setting-note"
+              id="codex-login-pending-notice"
+              role="status"
+            >
+              A Codex login is in progress — Codex home folders cannot change
+              until it finishes.
+            </p>
+          ) : null}
           <ul className="providers-prefs-list">
             {settings.codexAccounts.accounts.map((account) => {
               const configured = isCodexAccountConfigured(account);
@@ -633,6 +664,7 @@ export function SettingsView({
                       type="text"
                       className="codex-account-input"
                       value={account.codexHome}
+                      readOnly={codexLoginPending}
                       placeholder={
                         account.accountId === CODEX_PROVIDER_ID
                           ? "default Codex home"
@@ -641,11 +673,17 @@ export function SettingsView({
                       aria-label={
                         "Codex home of the " + name + " OpenAI / Codex account"
                       }
-                      onChange={(event) =>
+                      aria-describedby={
+                        codexLoginPending
+                          ? "codex-login-pending-notice"
+                          : undefined
+                      }
+                      onChange={(event) => {
+                        if (codexLoginPending) return;
                         setCodexAccount(account.accountId, {
                           codexHome: event.target.value,
-                        })
-                      }
+                        });
+                      }}
                     />
                   </label>
                   <p className="setting-note">{status}</p>
@@ -702,9 +740,14 @@ export function SettingsView({
           onClearProviderCache={clearProviderCacheAction}
           onClearUsageIntelligence={clearUsageIntelligenceData}
           onClearExecutionRuns={onClearExecutionRuns}
-          onResetPreferences={resetPreferences}
+          onResetPreferences={handleResetPreferences}
           activeExecutionRun={activeExecutionRun}
         />
+        {resetRefusedNote && codexLoginPending ? (
+          <p className="setting-error" role="alert">
+            {resetRefusedNote}
+          </p>
+        ) : null}
         <UsageExportSection
           onPickDirectory={handleUsageExportPick}
           onExport={handleUsageExport}

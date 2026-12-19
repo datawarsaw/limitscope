@@ -1,5 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import type { CodexAccountSettings } from "../lib/codexAccounts";
+import {
+  isCodexAccountConfigured,
+  type CodexAccountSettings,
+} from "../lib/codexAccounts";
 import {
   codexReloginTarget,
   invokeCodexAccountRelogin,
@@ -109,46 +112,69 @@ export function useCodexAccountRelogin({
           continue;
         }
         const usage = usages.find((item) => item.id === accountId);
-        if (!isCodexAuthExpired(usage)) {
+        const account = accounts.find((item) => item.accountId === accountId);
+
+        // 1. The account is gone or no longer configured: drop the entry,
+        //    whether or not its usage slot is present.
+        if (account === undefined || !isCodexAccountConfigured(account)) {
           delete next[accountId];
           changed = true;
           continue;
         }
-        const account = accounts.find((item) => item.accountId === accountId);
-        const paused =
-          usage?.monitoringPaused === true || account?.monitored === false;
+        // 2. A present slot that is no longer expired means the account
+        //    recovered: drop the entry.
+        if (usage !== undefined && !isCodexAuthExpired(usage)) {
+          delete next[accountId];
+          changed = true;
+          continue;
+        }
+        // 3. Paused means the account setting only; usage.monitoringPaused
+        //    lags behind the setting and must not drive this.
+        const paused = account.monitored === false;
 
         if (entry.phase === "refreshing") {
-          if (loading && !entry.sawCycleLoading) {
-            next[accountId] = { ...entry, sawCycleLoading: true };
+          // 4. Pausing mid-refresh parks the entry until monitoring resumes.
+          if (paused) {
+            next[accountId] = { ...entry, phase: "completed-paused" };
             changed = true;
-          } else {
-            const checkedAtMoved =
-              entry.baselineCheckedAt !== null &&
-              usage !== undefined &&
-              usage.checkedAt !== entry.baselineCheckedAt;
-            const cycleSettled = entry.sawCycleLoading && !loading;
-            // While a chain is still running, a moved stamp can belong to a
-            // cycle that began before the login finished.
-            if (!loading && (checkedAtMoved || cycleSettled)) {
-              next[accountId] = {
-                ...entry,
-                phase: "refresh-still-expired",
-              };
-              changed = true;
-            }
+            continue;
+          }
+          // 5. Track the cycle even while the slot is missing, and adopt the
+          //    first returning stamp as the baseline when none was set.
+          const sawCycleLoading = entry.sawCycleLoading || loading;
+          const baselineCheckedAt =
+            entry.baselineCheckedAt ?? usage?.checkedAt ?? null;
+          const checkedAtMoved =
+            entry.baselineCheckedAt !== null &&
+            usage !== undefined &&
+            usage.checkedAt !== entry.baselineCheckedAt;
+          // Settle only on a present slot with no cycle in flight, when the
+          // stamp moved from a non-null baseline or a cycle was already seen.
+          // A cycle that ran and finished while the slot was missing settles
+          // as soon as the slot returns still expired.
+          if (
+            usage !== undefined &&
+            !loading &&
+            (checkedAtMoved || entry.sawCycleLoading)
+          ) {
+            next[accountId] = { ...entry, phase: "refresh-still-expired" };
+            changed = true;
+          } else if (
+            baselineCheckedAt !== entry.baselineCheckedAt ||
+            sawCycleLoading !== entry.sawCycleLoading
+          ) {
+            next[accountId] = { ...entry, baselineCheckedAt, sawCycleLoading };
+            changed = true;
           }
         } else if (entry.phase === "completed-paused" && !paused) {
-          if (loading) {
-            next[accountId] = {
-              phase: "refreshing",
-              error: null,
-              baselineCheckedAt: usage?.checkedAt ?? null,
-              sawCycleLoading: true,
-            };
-          } else {
-            delete next[accountId];
-          }
+          // 6. Monitoring resumed: wait for the next refresh cycle, whether
+          //    or not the slot is present or a cycle is already running.
+          next[accountId] = {
+            phase: "refreshing",
+            error: null,
+            baselineCheckedAt: usage?.checkedAt ?? entry.baselineCheckedAt,
+            sawCycleLoading: loading,
+          };
           changed = true;
         }
       }
@@ -185,13 +211,19 @@ export function useCodexAccountRelogin({
         );
         setEntries((previous) => {
           const next = { ...previous };
-          if (!isCodexAuthExpired(usage)) {
+          // Same ordered rules as the reconcile effect: drop the entry when
+          // the account is gone or unconfigured, or when a present slot is
+          // no longer expired; otherwise park on the account's own monitored
+          // setting (usage.monitoringPaused lags behind it).
+          if (account === undefined || !isCodexAccountConfigured(account)) {
             delete next[accountId];
             return next;
           }
-          const paused =
-            usage?.monitoringPaused === true || account?.monitored === false;
-          if (paused) {
+          if (usage !== undefined && !isCodexAuthExpired(usage)) {
+            delete next[accountId];
+            return next;
+          }
+          if (account.monitored === false) {
             next[accountId] = {
               phase: "completed-paused",
               error: null,

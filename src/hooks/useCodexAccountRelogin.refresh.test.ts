@@ -143,7 +143,7 @@ describe("useCodexAccountRelogin — refresh reconciliation", () => {
     );
   });
 
-  it("a cycle that began before the login finished does not report still-expired", async () => {
+  it("a snapshot that moves while the cycle chain is still running settles only when the chain ends", async () => {
     const invoker = vi.fn().mockResolvedValue(undefined);
     const id = "openai-codex:secondary";
     const { result, rerender } = renderHook(
@@ -198,26 +198,167 @@ describe("useCodexAccountRelogin — refresh reconciliation", () => {
     const pausedAccounts = ACCOUNTS.map((a) =>
       a.accountId === "openai-codex:secondary" ? { ...a, monitored: false } : a,
     );
-    const expired = [expiredUsage("openai-codex:secondary", "CoWork")];
+    const id = "openai-codex:secondary";
+    const expired = [expiredUsage(id, "CoWork")];
 
     const { result, rerender } = renderHook(
-      ({ accounts, loading }) =>
-        useCodexAccountRelogin({ usages: expired, accounts, loading, invoker }),
-      { initialProps: { accounts: pausedAccounts, loading: false } },
+      ({ accounts, usages, loading }) =>
+        useCodexAccountRelogin({ usages, accounts, loading, invoker }),
+      {
+        initialProps: {
+          accounts: pausedAccounts,
+          usages: expired,
+          loading: false,
+        },
+      },
     );
 
     await act(async () => {
-      await result.current.startRelogin("openai-codex:secondary");
+      await result.current.startRelogin(id);
     });
-    expect(result.current.entryFor("openai-codex:secondary").phase).toBe(
-      "completed-paused",
-    );
+    expect(result.current.entryFor(id).phase).toBe("completed-paused");
 
     // Monitoring resumes and a refresh cycle starts.
     await act(async () => {
-      rerender({ accounts: ACCOUNTS, loading: true });
+      rerender({ accounts: ACCOUNTS, usages: expired, loading: true });
     });
-    expect(result.current.entryFor("openai-codex:secondary").phase).toBe("refreshing");
+    expect(result.current.entryFor(id).phase).toBe("refreshing");
+    expect(result.current.entryFor(id).sawCycleLoading).toBe(true);
+
+    // The cycle finishes but the snapshot still reports expired: the entry
+    // settles to refresh-still-expired, proving the full cycle ran.
+    await act(async () => {
+      rerender({ accounts: ACCOUNTS, usages: expired, loading: false });
+    });
+    expect(result.current.entryFor(id).phase).toBe("refresh-still-expired");
+  });
+
+  it("completed-paused goes to refreshing when monitoring resumes before any cycle runs", async () => {
+    const invoker = vi.fn().mockResolvedValue(undefined);
+    const pausedAccounts = ACCOUNTS.map((a) =>
+      a.accountId === "openai-codex:secondary" ? { ...a, monitored: false } : a,
+    );
+    const id = "openai-codex:secondary";
+    const expired = [expiredUsage(id, "CoWork")];
+
+    const { result, rerender } = renderHook(
+      ({ accounts, usages, loading }) =>
+        useCodexAccountRelogin({ usages, accounts, loading, invoker }),
+      {
+        initialProps: {
+          accounts: pausedAccounts,
+          usages: expired,
+          loading: false,
+        },
+      },
+    );
+
+    await act(async () => {
+      await result.current.startRelogin(id);
+    });
+    expect(result.current.entryFor(id).phase).toBe("completed-paused");
+
+    // Monitoring resumes while no refresh cycle is running: the entry waits
+    // for the next cycle instead of being deleted.
+    await act(async () => {
+      rerender({ accounts: ACCOUNTS, usages: expired, loading: false });
+    });
+    const entry = result.current.entryFor(id);
+    expect(entry.phase).toBe("refreshing");
+    expect(entry.baselineCheckedAt).toBe(NOW);
+
+    // The entry still settles: a cycle that ends still expired reports it.
+    await act(async () => {
+      rerender({ accounts: ACCOUNTS, usages: expired, loading: true });
+    });
+    await act(async () => {
+      rerender({ accounts: ACCOUNTS, usages: expired, loading: false });
+    });
+    expect(result.current.entryFor(id).phase).toBe("refresh-still-expired");
+  });
+
+  it("resuming monitoring goes to refreshing even while usage.monitoringPaused still lags true, and settles on a moved stamp", async () => {
+    const invoker = vi.fn().mockResolvedValue(undefined);
+    const pausedAccounts = ACCOUNTS.map((a) =>
+      a.accountId === "openai-codex:secondary" ? { ...a, monitored: false } : a,
+    );
+    const id = "openai-codex:secondary";
+    // Realistic: the runtime snapshot's monitoringPaused lags behind the
+    // account setting and only clears in the closing snapshot.
+    const laggingExpired: ProviderUsage[] = [
+      { ...expiredUsage(id, "CoWork", NOW), monitoringPaused: true },
+    ];
+
+    const { result, rerender } = renderHook(
+      ({ accounts, usages, loading }) =>
+        useCodexAccountRelogin({ usages, accounts, loading, invoker }),
+      {
+        initialProps: {
+          accounts: pausedAccounts,
+          usages: laggingExpired,
+          loading: false,
+        },
+      },
+    );
+
+    await act(async () => {
+      await result.current.startRelogin(id);
+    });
+    expect(result.current.entryFor(id).phase).toBe("completed-paused");
+
+    // Monitoring resumes in Settings (account.monitored=true) but the
+    // snapshot still says monitoringPaused=true with a moved checkedAt.
+    // Paused must follow the account setting only, so the entry resumes.
+    await act(async () => {
+      rerender({
+        accounts: ACCOUNTS,
+        usages: [{ ...expiredUsage(id, "CoWork", LATER), monitoringPaused: true }],
+        loading: false,
+      });
+    });
+    const resumed = result.current.entryFor(id);
+    expect(resumed.phase).toBe("refreshing");
+    expect(resumed.baselineCheckedAt).toBe(LATER);
+
+    // The closing snapshot clears monitoringPaused and moves the stamp
+    // again: the entry settles as still expired.
+    await act(async () => {
+      rerender({
+        accounts: ACCOUNTS,
+        usages: [expiredUsage(id, "CoWork", "2026-11-29T12:10:00Z")],
+        loading: false,
+      });
+    });
+    expect(result.current.entryFor(id).phase).toBe("refresh-still-expired");
+  });
+
+  it("pausing during refreshing parks the entry as completed-paused", async () => {
+    const invoker = vi.fn().mockResolvedValue(undefined);
+    const id = "openai-codex:secondary";
+    const expired = [expiredUsage(id, "CoWork")];
+
+    const { result, rerender } = renderHook(
+      ({ accounts, usages }) =>
+        useCodexAccountRelogin({ usages, accounts, loading: false, invoker }),
+      { initialProps: { accounts: ACCOUNTS, usages: expired } },
+    );
+
+    await act(async () => {
+      await result.current.startRelogin(id);
+    });
+    expect(result.current.entryFor(id).phase).toBe("refreshing");
+
+    // The user pauses monitoring mid-refresh: the entry parks instead of
+    // settling or staying in refreshing.
+    await act(async () => {
+      rerender({
+        accounts: ACCOUNTS.map((a) =>
+          a.accountId === id ? { ...a, monitored: false } : a,
+        ),
+        usages: expired,
+      });
+    });
+    expect(result.current.entryFor(id).phase).toBe("completed-paused");
   });
 
   it("the hook never calls request_refresh itself — the backend owns that", async () => {

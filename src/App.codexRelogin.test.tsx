@@ -13,6 +13,8 @@ import type { ProviderUsage } from "./types";
 const mocks = vi.hoisted(() => ({
   invoke: vi.fn(),
   refresh: vi.fn(),
+  resetPreferences: vi.fn(async () => ({ ok: true, removed: true })),
+  setCodexAccount: vi.fn(),
   usages: [] as ProviderUsage[],
   loading: false,
 }));
@@ -62,9 +64,9 @@ vi.mock("./hooks/useSettings", () => ({
     moveProvider: vi.fn(),
     setWalletMonitored: vi.fn(),
     setWalletInFloatingBar: vi.fn(),
-    setCodexAccount: vi.fn(),
+    setCodexAccount: mocks.setCodexAccount,
     setQuotaPerspective: vi.fn(),
-    resetPreferences: vi.fn(async () => ({ ok: true, removed: true })),
+    resetPreferences: mocks.resetPreferences,
     syncRefreshInterval: vi.fn(),
     startupPending: false,
     startupError: null,
@@ -190,15 +192,17 @@ describe("App Codex re-login across Status and Settings", () => {
     fireEvent.click(screen.getByRole("button", { name: "Settings" }));
     fireEvent.click(screen.getByRole("button", { name: "Providers & Wallets" }));
 
-    // CoWork keeps its pending state in Settings and Main is disabled.
+    // CoWork keeps its pending state in Settings and Main is blocked.
     const settingsPendingBtn = screen.getByRole("button", {
       name: "Waiting for browser sign-in for CoWork",
     });
-    expect(settingsPendingBtn.hasAttribute("disabled")).toBe(true);
+    expect(settingsPendingBtn.hasAttribute("disabled")).toBe(false);
+    expect(settingsPendingBtn.getAttribute("aria-disabled")).toBe("true");
     const settingsMainBtn = screen.getByRole("button", {
       name: "Re-login Main",
     });
-    expect(settingsMainBtn.hasAttribute("disabled")).toBe(true);
+    expect(settingsMainBtn.hasAttribute("disabled")).toBe(false);
+    expect(settingsMainBtn.getAttribute("aria-disabled")).toBe("true");
 
     // Finish the mocked login promise.
     await act(async () => {
@@ -239,7 +243,123 @@ describe("App Codex re-login across Status and Settings", () => {
     expect(screen.queryByRole("group", { name: "Re-login for CoWork" })).toBeNull();
     // Main is still expired and now enabled for its own re-login.
     expect(
-      screen.getByRole("button", { name: "Re-login Main" }).hasAttribute("disabled"),
+      screen.getByRole("button", { name: "Re-login Main" }).getAttribute("aria-disabled"),
+    ).toBeNull();
+  });
+
+  it("makes both Codex home inputs read-only while a login is pending", async () => {
+    const inflight = deferred<void>();
+    mocks.invoke.mockImplementation((cmd: string) =>
+      cmd === "relogin_codex_account" ? inflight.promise : Promise.resolve([]),
+    );
+
+    render(<App />);
+
+    // Start CoWork's login, then open Settings -> Providers & Wallets.
+    fireEvent.click(screen.getByRole("button", { name: /Codex · CoWork/i }));
+    fireEvent.click(screen.getByRole("button", { name: "Re-login CoWork" }));
+    fireEvent.click(screen.getByRole("button", { name: "Settings" }));
+    fireEvent.click(screen.getByRole("button", { name: "Providers & Wallets" }));
+
+    const mainHome = screen.getByRole("textbox", {
+      name: "Codex home of the Main OpenAI / Codex account",
+    });
+    const coWorkHome = screen.getByRole("textbox", {
+      name: "Codex home of the CoWork OpenAI / Codex account",
+    });
+    expect(mainHome.hasAttribute("readonly")).toBe(true);
+    expect(coWorkHome.hasAttribute("readonly")).toBe(true);
+    expect(screen.getByText(/Codex home folders cannot change/i)).toBeTruthy();
+
+    // Alias and monitoring stay editable.
+    expect(
+      screen
+        .getByRole("textbox", { name: "Name of the Main OpenAI / Codex account" })
+        .hasAttribute("readonly"),
     ).toBe(false);
+    expect(
+      screen.getByRole("switch", {
+        name: "Monitor the CoWork OpenAI / Codex account",
+      }),
+    ).toBeTruthy();
+
+    await act(async () => {
+      inflight.resolve();
+      await inflight.promise;
+    });
+
+    // Once the login finishes, the folders are editable again.
+    expect(
+      screen
+        .getByRole("textbox", {
+          name: "Codex home of the Main OpenAI / Codex account",
+        })
+        .hasAttribute("readonly"),
+    ).toBe(false);
+    expect(
+      screen
+        .getByRole("textbox", {
+          name: "Codex home of the CoWork OpenAI / Codex account",
+        })
+        .hasAttribute("readonly"),
+    ).toBe(false);
+    expect(screen.queryByText(/Codex home folders cannot change/i)).toBeNull();
+  });
+
+  it("refuses to reset preferences during a login without calling the real reset", async () => {
+    const inflight = deferred<void>();
+    mocks.invoke.mockImplementation((cmd: string) =>
+      cmd === "relogin_codex_account" ? inflight.promise : Promise.resolve([]),
+    );
+
+    render(<App />);
+
+    // Start CoWork's login, then open Settings -> Providers & Wallets.
+    fireEvent.click(screen.getByRole("button", { name: /Codex · CoWork/i }));
+    fireEvent.click(screen.getByRole("button", { name: "Re-login CoWork" }));
+    fireEvent.click(screen.getByRole("button", { name: "Settings" }));
+    fireEvent.click(screen.getByRole("button", { name: "Providers & Wallets" }));
+
+    // The pending notice is a status region linked to both Codex home inputs.
+    const notice = document.getElementById("codex-login-pending-notice");
+    expect(notice).not.toBeNull();
+    expect(notice!.getAttribute("role")).toBe("status");
+    expect(notice!.textContent).toContain("Codex login is in progress");
+    for (const name of [
+      "Codex home of the Main OpenAI / Codex account",
+      "Codex home of the CoWork OpenAI / Codex account",
+    ]) {
+      expect(
+        screen.getByRole("textbox", { name }).getAttribute("aria-describedby"),
+      ).toBe("codex-login-pending-notice");
+    }
+
+    // The Codex home inputs ignore edits while pending.
+    fireEvent.change(
+      screen.getByRole("textbox", {
+        name: "Codex home of the CoWork OpenAI / Codex account",
+      }),
+      { target: { value: "C:\\elsewhere" } },
+    );
+    expect(mocks.setCodexAccount).not.toHaveBeenCalled();
+
+    // Reset preferences is refused: the real reset is never called and the
+    // fixed refusal text is shown.
+    fireEvent.click(screen.getByRole("button", { name: "Data & Privacy" }));
+    fireEvent.click(screen.getByRole("button", { name: "Reset preferences" }));
+    expect(screen.getByText("Reset preferences?")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Reset preferences" }));
+
+    await waitFor(() =>
+      expect(
+        screen.getByText("Finish the Codex login first, then reset preferences."),
+      ).toBeTruthy(),
+    );
+    expect(mocks.resetPreferences).not.toHaveBeenCalled();
+
+    await act(async () => {
+      inflight.resolve();
+      await inflight.promise;
+    });
   });
 });
