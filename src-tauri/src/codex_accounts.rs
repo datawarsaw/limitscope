@@ -173,11 +173,60 @@ pub fn normalize_accounts(accounts: &[CodexAccountConfig]) -> Vec<CodexAccountCo
 /// defaults, an older persisted file, or an ambient `CODEX_HOME` set after
 /// the save) can never read one login under two account names.
 pub fn secondary_collides_with_primary(accounts: &[CodexAccountConfig]) -> bool {
-    let ambient = std::env::var("CODEX_HOME").ok();
-    let (Some(user_home), Ok(current_dir)) = (std::env::home_dir(), std::env::current_dir()) else {
+    secondary_collides_in(
+        accounts,
+        std::env::var("CODEX_HOME").ok().as_deref(),
+        std::env::home_dir().as_deref(),
+        std::env::current_dir().ok().as_deref(),
+    )
+}
+
+/// The runtime guard with its environment supplied by the caller. A location
+/// that is needed to resolve a home but is unavailable counts as a collision:
+/// the two homes cannot be proven different.
+fn secondary_collides_in(
+    accounts: &[CodexAccountConfig],
+    ambient_codex_home: Option<&str>,
+    user_home: Option<&Path>,
+    current_dir: Option<&Path>,
+) -> bool {
+    let home_of = |id: &str| {
+        accounts
+            .iter()
+            .find(|account| account.account_id == id)
+            .map(|account| account.codex_home.trim())
+    };
+    let (Some(primary), Some(secondary)) =
+        (home_of(PRIMARY_ACCOUNT_ID), home_of(SECONDARY_ACCOUNT_ID))
+    else {
         return false;
     };
-    validate_codex_home_collisions_in(accounts, ambient.as_deref(), &user_home, &current_dir).is_err()
+    if secondary.is_empty() {
+        return false;
+    }
+    let ambient = ambient_codex_home
+        .map(str::trim)
+        .filter(|home| primary.is_empty() && !home.is_empty());
+    let needs_current_dir = [Some(primary), Some(secondary), ambient]
+        .into_iter()
+        .flatten()
+        .any(|home| !home.is_empty() && !Path::new(home).is_absolute());
+    if needs_current_dir && current_dir.is_none() {
+        return true;
+    }
+    let current_dir = current_dir.unwrap_or(Path::new(""));
+    let ambient_usable = ambient
+        .is_some_and(|home| absolute_codex_home_path(Path::new(home), current_dir).is_dir());
+    if primary.is_empty() && !ambient_usable && user_home.is_none() {
+        return true;
+    }
+    validate_codex_home_collisions_in(
+        accounts,
+        ambient_codex_home,
+        user_home.unwrap_or(Path::new("")),
+        current_dir,
+    )
+    .is_err()
 }
 
 /// Rejects a configuration in which both Codex accounts resolve to the same
@@ -251,14 +300,87 @@ fn absolute_codex_home_path(path: &Path, current_dir: &Path) -> PathBuf {
     }
 }
 
+/// The filesystem identity of a directory: the volume serial number together
+/// with the file id unique on that volume. Two paths that resolve to the same
+/// directory always share one identity, however they are spelled (`C:\x`,
+/// `\\?\C:\x`, `\\localhost\C$\x`, a junction, a subst drive). Two genuinely
+/// different directories never share one.
+#[cfg(windows)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FileIdentity {
+    volume_serial: u64,
+    file_id: u128,
+}
+
+#[cfg(not(windows))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FileIdentity;
+
+/// Reads the filesystem identity of the directory at `path` without opening
+/// anything inside it. Returns `None` when the directory cannot be opened or
+/// its identity cannot be read; the caller then falls back to the canonical
+/// path comparison.
+#[cfg(windows)]
+fn file_identity(path: &Path) -> Option<FileIdentity> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::Storage::FileSystem::{
+        GetFileInformationByHandle, GetFileInformationByHandleEx, FileIdInfo,
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    };
+
+    let file = fs::OpenOptions::new()
+        .access_mode(0)
+        .share_mode(FILE_SHARE_READ.0 | FILE_SHARE_WRITE.0 | FILE_SHARE_DELETE.0)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0)
+        .open(path)
+        .ok()?;
+    let handle = windows::Win32::Foundation::HANDLE(file.as_raw_handle() as *mut core::ffi::c_void);
+
+    unsafe {
+        // Preferred: FileIdInfo carries a 128-bit file id and a 64-bit volume
+        // serial number.
+        let mut info: windows::Win32::Storage::FileSystem::FILE_ID_INFO = std::mem::zeroed();
+        if GetFileInformationByHandleEx(
+            handle,
+            FileIdInfo,
+            &mut info as *mut _ as *mut core::ffi::c_void,
+            std::mem::size_of::<windows::Win32::Storage::FileSystem::FILE_ID_INFO>() as u32,
+        )
+        .is_ok()
+        {
+            return Some(FileIdentity {
+                volume_serial: info.VolumeSerialNumber,
+                file_id: u128::from_le_bytes(info.FileId.Identifier),
+            });
+        }
+        // Fallback: the classic BY_HANDLE_FILE_INFORMATION pair.
+        let mut classic: windows::Win32::Storage::FileSystem::BY_HANDLE_FILE_INFORMATION =
+            std::mem::zeroed();
+        if GetFileInformationByHandle(handle, &mut classic).is_ok() {
+            return Some(FileIdentity {
+                volume_serial: classic.dwVolumeSerialNumber as u64,
+                file_id: ((classic.nFileIndexHigh as u128) << 32)
+                    | (classic.nFileIndexLow as u128),
+            });
+        }
+    }
+    None
+}
+
+#[cfg(not(windows))]
+fn file_identity(_path: &Path) -> Option<FileIdentity> {
+    None
+}
+
 /// A Codex home resolved for a collision comparison.
 ///
 /// The comparison is deliberately split in two. The part of the path that
-/// exists on disk is compared through its canonical path: the canonical form
-/// carries the spelling the filesystem actually uses, so one directory keeps
-/// one identity however it is written, while two real directories that differ
-/// only in case inside a case-sensitive directory keep their own identity.
-/// The part that does not exist yet is compared component by component.
+/// exists on disk is compared through its filesystem identity (volume serial
+/// number and file id) when it can be read, and through its canonical path as
+/// an additional positive signal and as the fallback when the identity is
+/// unavailable. The part that does not exist yet is compared component by
+/// component.
 struct ResolvedCodexHome {
     /// The volume or share the home lives on. Volume names are not
     /// case-sensitive, so this is compared in lower case.
@@ -266,6 +388,9 @@ struct ResolvedCodexHome {
     /// The canonical path of the deepest existing ancestor, empty when no
     /// component of the path exists.
     existing: PathBuf,
+    /// The filesystem identity of the deepest existing ancestor, when it
+    /// could be read.
+    identity: Option<FileIdentity>,
     /// The components below `existing` that do not exist yet.
     pending: Vec<String>,
 }
@@ -275,7 +400,20 @@ fn resolve_codex_home(path: &Path, current_dir: &Path) -> ResolvedCodexHome {
     let (root, components) = lexical_codex_home_components(&absolute);
 
     let mut existing = PathBuf::new();
+    let mut identity = None;
     let mut existing_len = 0usize;
+
+    // The bare volume or share root (`C:\`, `\\?\C:\`, `\\server\share`) is
+    // itself an existing ancestor: identifying it lets `C:\new` and
+    // `\\?\C:\new` collide even when `new` does not exist yet.
+    if !root.is_empty() {
+        let root_path = PathBuf::from(&root);
+        if let Ok(canonical) = fs::canonicalize(&root_path) {
+            existing = canonical;
+            identity = file_identity(&root_path);
+        }
+    }
+
     for index in 0..components.len() {
         let mut candidate = PathBuf::new();
         if !root.is_empty() {
@@ -290,12 +428,14 @@ fn resolve_codex_home(path: &Path, current_dir: &Path) -> ResolvedCodexHome {
             break;
         };
         existing = canonical;
+        identity = file_identity(&candidate);
         existing_len = index + 1;
     }
 
     ResolvedCodexHome {
         root,
         existing,
+        identity,
         pending: components[existing_len..].to_vec(),
     }
 }
@@ -343,12 +483,17 @@ fn normalize_codex_home_component(component: &str) -> String {
     component.to_string()
 }
 
-/// Whether both accounts would end up using the same credential home.
+/// Whether both accounts would end up using the same credential home: the same
+/// deepest existing ancestor with the same remaining components.
+///
+/// Equal filesystem identities or equal canonical paths prove the same
+/// ancestor, whatever the lexical root. The root itself decides only when
+/// nothing of either path exists.
 fn codex_homes_collide(primary: &ResolvedCodexHome, secondary: &ResolvedCodexHome) -> bool {
-    if primary.root != secondary.root {
-        return false;
-    }
-    if primary.existing != secondary.existing {
+    let same_identity = primary.identity.is_some() && primary.identity == secondary.identity;
+    let same_path = primary.existing == secondary.existing
+        && (!primary.existing.as_os_str().is_empty() || primary.root == secondary.root);
+    if !same_identity && !same_path {
         return false;
     }
     match compare_pending_paths(&primary.pending, &secondary.pending) {
@@ -1287,5 +1432,226 @@ mod tests {
         );
         remove_store(&path);
         let _ = fs::remove_dir_all(root);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn verbatim_prefix_collides_with_plain_drive_path() {
+        let root = temp_dir("home-verbatim-prefix");
+        let shared = root.join("shared");
+        fs::create_dir_all(&shared).unwrap();
+        let canonical = fs::canonicalize(&shared).unwrap();
+        // canonical is already \\?\-prefixed; strip it for the plain spelling.
+        let plain = canonical.to_string_lossy()
+            .strip_prefix("\\\\?\\")
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| shared.to_string_lossy().into_owned());
+        let verbatim = format!("\\\\?\\{}", plain);
+
+        let mut accounts = default_accounts();
+        accounts[0].codex_home = plain.clone();
+        accounts[1].codex_home = verbatim.clone();
+        let error = validate_codex_home_collisions_in(
+            &accounts,
+            None,
+            &root.join("user"),
+            &root,
+        )
+        .expect_err("C:\\x and \\\\?\\C:\\x are the same directory");
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn verbatim_prefix_with_not_yet_existing_tail_collides() {
+        let root = temp_dir("home-verbatim-pending");
+        // Use the drive root of the temp dir so the root itself exists but the
+        // tail does not.
+        let canonical_root = fs::canonicalize(&root).unwrap();
+        let drive_root = {
+            let s = canonical_root.to_string_lossy();
+            // \\?\C:\... -> C:\
+            let stripped = s.strip_prefix("\\\\?\\").unwrap_or(&s);
+            let mut parts = stripped.splitn(2, '\\');
+            format!("{}\\", parts.next().unwrap_or("C:"))
+        };
+        let missing = format!("{}-definitely-missing-{}", drive_root, std::process::id());
+        let verbatim_missing = format!("\\\\?\\{}", missing.trim_start_matches("\\\\?\\"));
+
+        // Both spellings resolve to the same (existing) drive root with the
+        // same non-existent tail.
+        let mut accounts = default_accounts();
+        accounts[0].codex_home = missing.clone();
+        accounts[1].codex_home = verbatim_missing.clone();
+        let error = validate_codex_home_collisions_in(
+            &accounts,
+            None,
+            &root.join("user"),
+            &root,
+        )
+        .expect_err("C:\\new and \\\\?\\C:\\new collide when new does not exist yet");
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn directory_junction_collides_with_its_target() {
+        let root = temp_dir("home-junction");
+        let target = root.join("target");
+        fs::create_dir_all(&target).unwrap();
+        let junction = root.join("junction");
+        let status = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&junction)
+            .arg(&target)
+            .status()
+            .expect("cmd must be available to create a junction");
+        if !status.success() {
+            let _ = fs::remove_dir_all(root);
+            eprintln!("skipping junction test: mklink /J failed");
+            return;
+        }
+
+        let mut accounts = default_accounts();
+        accounts[0].codex_home = target.to_string_lossy().into_owned();
+        accounts[1].codex_home = junction.to_string_lossy().into_owned();
+        let error = validate_codex_home_collisions_in(
+            &accounts,
+            None,
+            &root.join("user"),
+            &root,
+        )
+        .expect_err("a junction and its target are the same directory");
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+
+        // Remove the junction without touching the target.
+        let _ = std::process::Command::new("cmd")
+            .args(["/C", "rmdir"])
+            .arg(&junction)
+            .status();
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn localhost_admin_share_collides_when_reachable() {
+        let root = temp_dir("home-localhost-share");
+        let shared = root.join("shared");
+        fs::create_dir_all(&shared).unwrap();
+        let canonical = fs::canonicalize(&shared).unwrap();
+        let canonical_str = canonical.to_string_lossy();
+        // canonical looks like \\?\C:\...; extract the drive letter.
+        let Some(stripped) = canonical_str.strip_prefix("\\\\?\\") else {
+            let _ = fs::remove_dir_all(root);
+            eprintln!("skipping localhost share test: unexpected canonical form");
+            return;
+        };
+        let Some(drive) = stripped.chars().next() else {
+            let _ = fs::remove_dir_all(root);
+            return;
+        };
+        if !drive.is_ascii_alphabetic() {
+            let _ = fs::remove_dir_all(root);
+            return;
+        }
+        let rest = &stripped[2..]; // skip "C:"
+        let admin_share = format!("\\\\localhost\\{}${}", drive, rest);
+        // Only run when the admin share is actually reachable.
+        if fs::canonicalize(&admin_share).is_err() {
+            let _ = fs::remove_dir_all(root);
+            eprintln!("skipping localhost share test: \\\\localhost\\{}$ is not reachable", drive);
+            return;
+        }
+
+        let mut accounts = default_accounts();
+        accounts[0].codex_home = shared.to_string_lossy().into_owned();
+        accounts[1].codex_home = admin_share.clone();
+        let error = validate_codex_home_collisions_in(
+            &accounts,
+            None,
+            &root.join("user"),
+            &root,
+        )
+        .expect_err("\\\\localhost\\C$\\x and C:\\x are the same directory");
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn different_directories_stay_allowed_with_identity_comparison() {
+        let root = temp_dir("home-identity-distinct");
+        let alpha = root.join("alpha");
+        let beta = root.join("beta");
+        fs::create_dir_all(&alpha).unwrap();
+        fs::create_dir_all(&beta).unwrap();
+
+        let mut accounts = default_accounts();
+        accounts[0].codex_home = alpha.to_string_lossy().into_owned();
+        accounts[1].codex_home = beta.to_string_lossy().into_owned();
+        validate_codex_home_collisions_in(&accounts, None, &root.join("user"), &root)
+            .expect("sibling directories are different homes");
+
+        // Different drives (when a second drive is available) also stay allowed.
+        // We approximate with a verbatim path to a different directory.
+        let canonical_alpha = fs::canonicalize(&alpha).unwrap();
+        let verbatim_alpha = format!("\\\\?\\{}", canonical_alpha.to_string_lossy()
+            .strip_prefix("\\\\?\\")
+            .unwrap_or(&canonical_alpha.to_string_lossy()));
+        accounts[0].codex_home = verbatim_alpha;
+        accounts[1].codex_home = beta.to_string_lossy().into_owned();
+        validate_codex_home_collisions_in(&accounts, None, &root.join("user"), &root)
+            .expect("verbatim spelling of a different directory is still different");
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn the_runtime_guard_fails_closed_only_when_a_needed_location_is_unavailable() {
+        let root = temp_dir("home-fail-closed");
+        let (one, two) = (root.join("one"), root.join("two"));
+        fs::create_dir_all(&one).unwrap();
+        fs::create_dir_all(&two).unwrap();
+        let (one, two) = (one.to_str().unwrap(), two.to_str().unwrap());
+        let missing = root.join("missing");
+        let missing = missing.to_str().unwrap();
+        let collides = |primary: &str, secondary: &str, ambient: Option<&str>| {
+            let mut accounts = default_accounts();
+            accounts[0].codex_home = primary.to_string();
+            accounts[1].codex_home = secondary.to_string();
+            secondary_collides_in(&accounts, ambient, None, None)
+        };
+
+        // Absolute homes need neither location and are still compared.
+        assert!(!collides(one, two, None));
+        assert!(collides(one, one, None));
+        // A usable ambient home stands in for the user home.
+        assert!(!collides("", two, Some(one)));
+        assert!(collides("", one, Some(one)));
+        // Without one, or with one that does not exist, the user home decides.
+        assert!(collides("", two, None));
+        assert!(collides("", two, Some(missing)));
+        // A relative path needs the current directory.
+        assert!(collides(one, "relative", None));
+        assert!(collides("relative", two, None));
+        assert!(collides("", two, Some("relative")));
+        // An unconfigured second account has nothing to collide with.
+        assert!(!collides("", "", None));
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn an_unreadable_identity_falls_back_to_the_canonical_path() {
+        let home = |root: &str, existing: &str| ResolvedCodexHome {
+            root: root.to_string(),
+            existing: PathBuf::from(existing),
+            identity: None,
+            pending: Vec::new(),
+        };
+        assert!(codex_homes_collide(&home("c:\\", "same"), &home("\\\\?\\c:\\", "same")));
+        assert!(!codex_homes_collide(&home("c:\\", "one"), &home("c:\\", "two")));
+        assert!(codex_homes_collide(&home("x:\\", ""), &home("x:\\", "")));
+        assert!(!codex_homes_collide(&home("x:\\", ""), &home("y:\\", "")));
     }
 }

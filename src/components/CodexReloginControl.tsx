@@ -133,8 +133,13 @@ export function CodexReloginControl({
             className="codex-relogin-btn"
             aria-label={buttonAriaLabel}
             aria-busy={isPending || isRefreshBusy || undefined}
-            disabled={disabled}
-            onClick={() => void relogin.startRelogin(target.accountId)}
+            aria-disabled={disabled || undefined}
+            onClick={() => {
+              // Guard instead of the native disabled attribute so a focused
+              // button keeps keyboard focus while the login is in flight.
+              if (disabled) return;
+              void relogin.startRelogin(target.accountId);
+            }}
           >
             {buttonLabel}
           </button>
@@ -150,11 +155,10 @@ export function CodexReloginControl({
         </div>
       </div>
 
-      {guidance ? (
-        <p className="codex-relogin-guidance" role="status">
-          {guidance}
-        </p>
-      ) : null}
+      {/* Always mounted so guidance changes are announced by screen readers. */}
+      <p className="codex-relogin-guidance" role="status">
+        {guidance}
+      </p>
 
       {alertMessage ? (
         <p className="codex-relogin-error" role="alert">

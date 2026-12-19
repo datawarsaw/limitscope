@@ -6,6 +6,7 @@ import {
   render,
   screen,
   waitFor,
+  within,
 } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { CodexReloginControl } from "./CodexReloginControl";
@@ -154,13 +155,15 @@ describe("CodexReloginControl and useCodexAccountRelogin", () => {
     const pendingBtn = screen.getByRole("button", {
       name: "Waiting for browser sign-in for CoWork",
     });
-    expect(pendingBtn.hasAttribute("disabled")).toBe(true);
+    expect(pendingBtn.hasAttribute("disabled")).toBe(false);
+    expect(pendingBtn.getAttribute("aria-disabled")).toBe("true");
     expect(pendingBtn.getAttribute("aria-busy")).toBe("true");
     expect(coWorkGroup.textContent).toContain("Finish signing in to CoWork in your browser");
     expect(coWorkGroup.textContent).toContain("C:\\codex-home-second");
 
-    // Primary account must also be disabled while CoWork's browser callback is active.
-    expect(mainBtn.hasAttribute("disabled")).toBe(true);
+    // Primary account must also be blocked while CoWork's browser callback is active.
+    expect(mainBtn.hasAttribute("disabled")).toBe(false);
+    expect(mainBtn.getAttribute("aria-disabled")).toBe("true");
     expect(mainGroup.textContent).toContain("A Codex login for CoWork is in progress");
     fireEvent.click(mainBtn);
     expect(invoker).toHaveBeenCalledTimes(1);
@@ -171,13 +174,12 @@ describe("CodexReloginControl and useCodexAccountRelogin", () => {
     });
 
     // After CoWork CLI completes, Main is unlocked again.
-    expect(mainBtn.hasAttribute("disabled")).toBe(false);
+    expect(mainBtn.getAttribute("aria-disabled")).toBeNull();
   });
 
   it("keeps the expired card after CLI success until a refreshed snapshot arrives, then clears automatically", async () => {
     const inflight = deferred<void>();
     const invoker = vi.fn().mockImplementation(() => inflight.promise);
-    const requestRefreshSpy = vi.fn();
 
     const { rerender } = render(
       <DualAccountHarness usages={[expiredCoWork()]} invoker={invoker} />,
@@ -189,9 +191,6 @@ describe("CodexReloginControl and useCodexAccountRelogin", () => {
       inflight.resolve();
       await inflight.promise;
     });
-
-    // UI never calls request_refresh itself (backend already triggered it).
-    expect(requestRefreshSpy).not.toHaveBeenCalled();
 
     // Card stays in its expired state with refreshing-quota guidance until snapshot updates.
     const group = screen.getByRole("group", { name: "Re-login for CoWork" });
@@ -210,7 +209,8 @@ describe("CodexReloginControl and useCodexAccountRelogin", () => {
     const refreshingBtn = screen.getByRole("button", {
       name: "Refreshing quota for CoWork",
     });
-    expect(refreshingBtn.hasAttribute("disabled")).toBe(true);
+    expect(refreshingBtn.hasAttribute("disabled")).toBe(false);
+    expect(refreshingBtn.getAttribute("aria-disabled")).toBe("true");
 
     // Simulate refreshed healthy snapshot arriving from the runtime.
     const healthyCoWork: ProviderUsage = {
@@ -232,6 +232,56 @@ describe("CodexReloginControl and useCodexAccountRelogin", () => {
 
     expect(screen.queryByRole("group", { name: "Re-login for CoWork" })).toBeNull();
     expect(screen.getByText("82% remaining")).toBeTruthy();
+  });
+
+  it("keeps keyboard focus on the Re-login button while the login is pending", async () => {
+    const inflight = deferred<void>();
+    const invoker = vi.fn().mockImplementation(() => inflight.promise);
+
+    render(<DualAccountHarness usages={[expiredCoWork()]} invoker={invoker} />);
+
+    const button = screen.getByRole("button", { name: "Re-login CoWork" });
+    button.focus();
+    expect(document.activeElement).toBe(button);
+
+    fireEvent.click(button);
+
+    // aria-disabled instead of native disabled: the same button node keeps focus.
+    const pendingButton = screen.getByRole("button", {
+      name: "Waiting for browser sign-in for CoWork",
+    });
+    expect(pendingButton).toBe(button);
+    expect(pendingButton.hasAttribute("disabled")).toBe(false);
+    expect(pendingButton.getAttribute("aria-disabled")).toBe("true");
+    expect(document.activeElement).toBe(button);
+
+    // The click guard blocks activation while aria-disabled.
+    fireEvent.click(pendingButton);
+    expect(invoker).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      inflight.resolve();
+      await inflight.promise;
+    });
+  });
+
+  it("keeps the guidance status region mounted when a phase has no guidance text", async () => {
+    const invoker = vi.fn().mockRejectedValue({
+      code: "login_failed",
+      message: "no",
+      transient: false,
+    });
+
+    render(<DualAccountHarness usages={[expiredCoWork()]} invoker={invoker} />);
+
+    const group = screen.getByRole("group", { name: "Re-login for CoWork" });
+    expect(within(group).getByRole("status")).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: "Re-login CoWork" }));
+    await waitFor(() => expect(within(group).getByRole("alert")).toBeTruthy());
+
+    // The error phase shows the alert; the status region stays mounted.
+    expect(within(group).getByRole("status")).toBeTruthy();
   });
 
   it("surfaces a still-expired warning and retry button when the post-login refresh still reports auth_expired", async () => {

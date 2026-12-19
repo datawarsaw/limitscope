@@ -143,7 +143,7 @@ describe("useCodexAccountRelogin — refresh reconciliation", () => {
     );
   });
 
-  it("a cycle that began before the login finished does not report still-expired", async () => {
+  it("a snapshot that moves while the cycle chain is still running settles only when the chain ends", async () => {
     const invoker = vi.fn().mockResolvedValue(undefined);
     const id = "openai-codex:secondary";
     const { result, rerender } = renderHook(
@@ -218,6 +218,50 @@ describe("useCodexAccountRelogin — refresh reconciliation", () => {
       rerender({ accounts: ACCOUNTS, loading: true });
     });
     expect(result.current.entryFor("openai-codex:secondary").phase).toBe("refreshing");
+  });
+
+  it("completed-paused goes to refreshing when monitoring resumes before any cycle runs", async () => {
+    const invoker = vi.fn().mockResolvedValue(undefined);
+    const pausedAccounts = ACCOUNTS.map((a) =>
+      a.accountId === "openai-codex:secondary" ? { ...a, monitored: false } : a,
+    );
+    const id = "openai-codex:secondary";
+    const expired = [expiredUsage(id, "CoWork")];
+
+    const { result, rerender } = renderHook(
+      ({ accounts, usages, loading }) =>
+        useCodexAccountRelogin({ usages, accounts, loading, invoker }),
+      {
+        initialProps: {
+          accounts: pausedAccounts,
+          usages: expired,
+          loading: false,
+        },
+      },
+    );
+
+    await act(async () => {
+      await result.current.startRelogin(id);
+    });
+    expect(result.current.entryFor(id).phase).toBe("completed-paused");
+
+    // Monitoring resumes while no refresh cycle is running: the entry waits
+    // for the next cycle instead of being deleted.
+    await act(async () => {
+      rerender({ accounts: ACCOUNTS, usages: expired, loading: false });
+    });
+    const entry = result.current.entryFor(id);
+    expect(entry.phase).toBe("refreshing");
+    expect(entry.baselineCheckedAt).toBe(NOW);
+
+    // The entry still settles: a cycle that ends still expired reports it.
+    await act(async () => {
+      rerender({ accounts: ACCOUNTS, usages: expired, loading: true });
+    });
+    await act(async () => {
+      rerender({ accounts: ACCOUNTS, usages: expired, loading: false });
+    });
+    expect(result.current.entryFor(id).phase).toBe("refresh-still-expired");
   });
 
   it("the hook never calls request_refresh itself — the backend owns that", async () => {

@@ -3564,11 +3564,11 @@ body {
   color: var(--text);
 }
 
-.codex-relogin-btn:hover:not(:disabled) {
+.codex-relogin-btn:hover:not([aria-disabled="true"]) {
   border-color: var(--text);
 }
 
-.codex-relogin-btn:disabled {
+.codex-relogin-btn[aria-disabled="true"] {
   opacity: 0.55;
   cursor: not-allowed;
 }

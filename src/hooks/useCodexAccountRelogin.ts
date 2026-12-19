@@ -1,5 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import type { CodexAccountSettings } from "../lib/codexAccounts";
+import {
+  isCodexAccountConfigured,
+  type CodexAccountSettings,
+} from "../lib/codexAccounts";
 import {
   codexReloginTarget,
   invokeCodexAccountRelogin,
@@ -109,46 +112,58 @@ export function useCodexAccountRelogin({
           continue;
         }
         const usage = usages.find((item) => item.id === accountId);
-        if (!isCodexAuthExpired(usage)) {
+        const account = accounts.find((item) => item.accountId === accountId);
+        if (usage === undefined) {
+          // A missing slot means the snapshot read failed, not that the
+          // account recovered: keep the entry unchanged unless the account
+          // is no longer configured at all.
+          if (account === undefined || !isCodexAccountConfigured(account)) {
+            delete next[accountId];
+            changed = true;
+          }
+          continue;
+        }
+        if (account === undefined || !isCodexAuthExpired(usage)) {
           delete next[accountId];
           changed = true;
           continue;
         }
-        const account = accounts.find((item) => item.accountId === accountId);
         const paused =
-          usage?.monitoringPaused === true || account?.monitored === false;
+          usage.monitoringPaused === true || account.monitored === false;
 
         if (entry.phase === "refreshing") {
-          if (loading && !entry.sawCycleLoading) {
-            next[accountId] = { ...entry, sawCycleLoading: true };
+          // baselineCheckedAt is null when the slot was missing as the login
+          // resolved; the first snapshot that returns becomes the baseline.
+          const baselineCheckedAt = entry.baselineCheckedAt ?? usage.checkedAt;
+          const sawCycleLoading = entry.sawCycleLoading || loading;
+          const checkedAtMoved =
+            entry.baselineCheckedAt !== null &&
+            usage.checkedAt !== entry.baselineCheckedAt;
+          const cycleSettled = entry.sawCycleLoading && !loading;
+          // While a chain is still running, a moved stamp can belong to a
+          // cycle that began before the login finished.
+          if (!loading && (checkedAtMoved || cycleSettled)) {
+            next[accountId] = {
+              ...entry,
+              phase: "refresh-still-expired",
+            };
             changed = true;
-          } else {
-            const checkedAtMoved =
-              entry.baselineCheckedAt !== null &&
-              usage !== undefined &&
-              usage.checkedAt !== entry.baselineCheckedAt;
-            const cycleSettled = entry.sawCycleLoading && !loading;
-            // While a chain is still running, a moved stamp can belong to a
-            // cycle that began before the login finished.
-            if (!loading && (checkedAtMoved || cycleSettled)) {
-              next[accountId] = {
-                ...entry,
-                phase: "refresh-still-expired",
-              };
-              changed = true;
-            }
+          } else if (
+            baselineCheckedAt !== entry.baselineCheckedAt ||
+            sawCycleLoading !== entry.sawCycleLoading
+          ) {
+            next[accountId] = { ...entry, baselineCheckedAt, sawCycleLoading };
+            changed = true;
           }
         } else if (entry.phase === "completed-paused" && !paused) {
-          if (loading) {
-            next[accountId] = {
-              phase: "refreshing",
-              error: null,
-              baselineCheckedAt: usage?.checkedAt ?? null,
-              sawCycleLoading: true,
-            };
-          } else {
-            delete next[accountId];
-          }
+          // Monitoring resumed: wait for the next refresh cycle with the
+          // current stamp as baseline, whether or not one is already running.
+          next[accountId] = {
+            phase: "refreshing",
+            error: null,
+            baselineCheckedAt: usage.checkedAt,
+            sawCycleLoading: loading,
+          };
           changed = true;
         }
       }
@@ -185,17 +200,41 @@ export function useCodexAccountRelogin({
         );
         setEntries((previous) => {
           const next = { ...previous };
-          if (!isCodexAuthExpired(usage)) {
+          if (usage === undefined) {
+            // The slot is missing (a snapshot read failed), so the account's
+            // state is unknown rather than recovered: wait for the slot to
+            // return, unless the account is no longer configured.
+            if (account === undefined || !isCodexAccountConfigured(account)) {
+              delete next[accountId];
+              return next;
+            }
+            next[accountId] =
+              account.monitored === false
+                ? {
+                    phase: "completed-paused",
+                    error: null,
+                    baselineCheckedAt: null,
+                    sawCycleLoading: false,
+                  }
+                : {
+                    phase: "refreshing",
+                    error: null,
+                    baselineCheckedAt: null,
+                    sawCycleLoading: loadingRef.current,
+                  };
+            return next;
+          }
+          if (account === undefined || !isCodexAuthExpired(usage)) {
             delete next[accountId];
             return next;
           }
           const paused =
-            usage?.monitoringPaused === true || account?.monitored === false;
+            usage.monitoringPaused === true || account.monitored === false;
           if (paused) {
             next[accountId] = {
               phase: "completed-paused",
               error: null,
-              baselineCheckedAt: usage?.checkedAt ?? null,
+              baselineCheckedAt: usage.checkedAt,
               sawCycleLoading: false,
             };
             return next;
@@ -203,7 +242,7 @@ export function useCodexAccountRelogin({
           next[accountId] = {
             phase: "refreshing",
             error: null,
-            baselineCheckedAt: usage?.checkedAt ?? null,
+            baselineCheckedAt: usage.checkedAt,
             sawCycleLoading: loadingRef.current,
           };
           return next;

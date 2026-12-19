@@ -182,6 +182,11 @@ export function SettingsView({
       </span>
     ) : null;
 
+  // While a Codex login runs, the backend rejects Codex home changes, so the
+  // folder inputs stay read-only until it finishes.
+  const codexLoginPending =
+    codexRelogin !== undefined && codexRelogin.activeAccountId !== null;
+
   const handleDiagnosticsExport = useCallback(async () => {
     setDiagnosticsSaving(true);
     setDiagnosticsMessage(null);
@@ -568,6 +573,12 @@ export function SettingsView({
             read separately; limits are never combined.
           </p>
           {unverifiedNote("codexAccounts")}
+          {codexLoginPending ? (
+            <p className="setting-note">
+              A Codex login is in progress — Codex home folders cannot change
+              until it finishes.
+            </p>
+          ) : null}
           <ul className="providers-prefs-list">
             {settings.codexAccounts.accounts.map((account) => {
               const configured = isCodexAccountConfigured(account);
@@ -633,6 +644,7 @@ export function SettingsView({
                       type="text"
                       className="codex-account-input"
                       value={account.codexHome}
+                      readOnly={codexLoginPending}
                       placeholder={
                         account.accountId === CODEX_PROVIDER_ID
                           ? "default Codex home"

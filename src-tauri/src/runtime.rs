@@ -5003,9 +5003,11 @@ impl RuntimeHandle {
     /// the same accounts.
     pub fn set_codex_accounts(&self, accounts: Vec<CodexAccountConfig>) -> Result<bool, String> {
         let _settings = self.settings_revision.lock().unwrap();
-        self.core.codex_accounts_store.as_ref().ok_or("Account persistence unavailable")?
-            .set_accounts(&accounts).map_err(|_| "Could not persist account preferences")?;
-        let changed = self.core.set_codex_accounts(&accounts);
+        let changed = apply_codex_accounts_guarded(
+            &self.core,
+            &crate::codex_login::LOGIN_GATE,
+            &accounts,
+        )?;
         if changed {
             // Publish the identity-projected state before the caller queues
             // the network refresh. A switched or paused account must stop
@@ -5412,6 +5414,29 @@ pub fn get_codex_accounts(
         );
     }
     Ok(handle.codex_accounts())
+}
+
+/// Applies and persists Codex account updates while holding the login gate
+/// mutex so a concurrent login either sees the updated folders or rejects
+/// any `codex_home` change before anything is persisted.
+fn apply_codex_accounts_guarded(
+    core: &RuntimeCore,
+    login_gate: &crate::codex_login::LoginGate,
+    accounts: &[CodexAccountConfig],
+) -> Result<bool, String> {
+    login_gate.with_lock(|login_running| {
+        if login_running
+            && crate::codex_login::codex_homes_changed(&core.codex_accounts(), accounts)
+        {
+            return Err(crate::codex_login::CODEX_HOME_CHANGE_BLOCKED_MESSAGE.to_string());
+        }
+        core.codex_accounts_store
+            .as_ref()
+            .ok_or("Account persistence unavailable")?
+            .set_accounts(accounts)
+            .map_err(|_| "Could not persist account preferences")?;
+        Ok(core.set_codex_accounts(accounts))
+    })
 }
 
 /// Applies the OpenAI/Codex account configuration (settings drawer).
@@ -13384,6 +13409,95 @@ mod tests {
             false,
             "the paused flag is applied to the account configuration"
         );
+    }
+
+    #[test]
+    fn set_codex_accounts_rejects_codex_home_change_during_login_but_allows_alias_and_monitoring() {
+        let temp_root = std::env::temp_dir().join(format!(
+            "limitscope-runtime-set-codex-accounts-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let home_a = temp_root.join("home-a");
+        let home_b = temp_root.join("home-b");
+        let home_c = temp_root.join("home-c");
+        std::fs::create_dir_all(&home_a).unwrap();
+        std::fs::create_dir_all(&home_b).unwrap();
+        std::fs::create_dir_all(&home_c).unwrap();
+        let store_path = temp_root.join(codex_accounts::CODEX_ACCOUNTS_FILE_NAME);
+        let store = Arc::new(CodexAccountStore::open(store_path.clone()));
+        let core = Arc::new(
+            RuntimeCore::with_injections(
+                vec![],
+                5,
+                Box::new(|| 0),
+                Box::new(fixed_now),
+            )
+            .with_codex_accounts(Some(store.clone())),
+        );
+        let gate = crate::codex_login::LoginGate::new();
+
+        let initial = vec![
+            codex_account(PRIMARY_ACCOUNT_ID, "Personal", home_a.to_str().unwrap(), true),
+            codex_account(SECONDARY_ACCOUNT_ID, "Work", home_b.to_str().unwrap(), true),
+        ];
+        assert!(apply_codex_accounts_guarded(&core, &gate, &initial).unwrap());
+        let persisted_before = std::fs::read_to_string(&store_path).unwrap();
+
+        // While a login holds the gate, changing any account's codex_home is
+        // rejected with a fixed display-safe message before anything persists.
+        let slot = crate::codex_login::LoginSlot::acquire(&gate).unwrap();
+
+        let mut secondary_folder_change = initial.clone();
+        secondary_folder_change[1].codex_home = home_c.to_str().unwrap().to_string();
+        secondary_folder_change[1].alias = "ShouldNotPersist".to_string();
+        let err = apply_codex_accounts_guarded(&core, &gate, &secondary_folder_change).unwrap_err();
+        assert_eq!(err, crate::codex_login::CODEX_HOME_CHANGE_BLOCKED_MESSAGE);
+        assert!(!err.contains(home_c.to_str().unwrap()));
+        assert!(!err.contains("http"));
+        assert_eq!(
+            std::fs::read_to_string(&store_path).unwrap(),
+            persisted_before,
+            "rejected folder change must not persist anything"
+        );
+        assert_eq!(core.codex_accounts(), initial);
+
+        let mut primary_folder_change = initial.clone();
+        primary_folder_change[0].codex_home = home_c.to_str().unwrap().to_string();
+        let err = apply_codex_accounts_guarded(&core, &gate, &primary_folder_change).unwrap_err();
+        assert_eq!(err, crate::codex_login::CODEX_HOME_CHANGE_BLOCKED_MESSAGE);
+        assert_eq!(
+            std::fs::read_to_string(&store_path).unwrap(),
+            persisted_before
+        );
+        assert_eq!(core.codex_accounts(), initial);
+
+        // Alias and monitoring edits remain allowed during a login.
+        let mut alias_and_monitor = initial.clone();
+        alias_and_monitor[0].alias = "Primary Renamed".to_string();
+        alias_and_monitor[1].alias = "Secondary Renamed".to_string();
+        alias_and_monitor[1].monitored = false;
+        assert!(apply_codex_accounts_guarded(&core, &gate, &alias_and_monitor).unwrap());
+        assert_eq!(core.codex_accounts()[0].alias, "Primary Renamed");
+        assert_eq!(core.codex_accounts()[1].alias, "Secondary Renamed");
+        assert!(!core.codex_accounts()[1].monitored);
+        let reloaded = CodexAccountStore::open(store_path.clone()).accounts();
+        assert_eq!(reloaded[0].alias, "Primary Renamed");
+        assert_eq!(reloaded[1].alias, "Secondary Renamed");
+        assert!(!reloaded[1].monitored);
+
+        // Once the login finishes, folder changes are accepted again.
+        drop(slot);
+        let mut after_login = alias_and_monitor.clone();
+        after_login[1].codex_home = home_c.to_str().unwrap().to_string();
+        assert!(apply_codex_accounts_guarded(&core, &gate, &after_login).unwrap());
+        assert_eq!(
+            core.codex_accounts()[1].codex_home,
+            home_c.to_str().unwrap()
+        );
+        let reloaded = CodexAccountStore::open(store_path.clone()).accounts();
+        assert_eq!(reloaded[1].codex_home, home_c.to_str().unwrap());
+
+        let _ = std::fs::remove_dir_all(&temp_root);
     }
 
 }
