@@ -2642,7 +2642,7 @@ impl RuntimeCore {
         let kind = codex_kind_for(&account.account_id)?;
         let previous = lifecycle.providers.get(kind.id()).cloned();
         let collides = account.account_id == SECONDARY_ACCOUNT_ID
-            && codex_accounts::secondary_collides_with_primary(&self.inner.lock().unwrap().codex_accounts);
+            && codex_accounts::secondary_collides_with_primary(&self.codex_accounts());
         let identity = if collides { None } else { self.resolve_stable_codex_identity(account) };
         let observation = lifecycle.observe(kind.id(), identity).clone();
         if previous
@@ -3447,7 +3447,7 @@ impl RuntimeCore {
             .published
             .insert(kind.id(), current.identity_generation);
         let collides = kind == ProviderKind::CodexSecondary
-            && codex_accounts::secondary_collides_with_primary(&self.inner.lock().unwrap().codex_accounts);
+            && codex_accounts::secondary_collides_with_primary(&self.codex_accounts());
         if current != prepared.scope
             || matches!(prepared.payload, CodexJobPayload::Collision) != collides
             || observed_identity != prepared.scope.identity.as_deref()
@@ -3508,7 +3508,7 @@ impl RuntimeCore {
         let codex_scope = if is_codex {
             let mut lifecycle = self.codex_lifecycle.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
             collision = spec.kind == ProviderKind::CodexSecondary
-                && codex_accounts::secondary_collides_with_primary(&self.inner.lock().unwrap().codex_accounts);
+                && codex_accounts::secondary_collides_with_primary(&self.codex_accounts());
             match self.current_codex_job_scope_locked(&mut lifecycle, spec.kind.id()) {
                 Some(scope) => Some(scope),
                 None => return ProviderJobResult::Discarded,

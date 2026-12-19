@@ -28,7 +28,7 @@
 
 use std::fs;
 use std::io;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Component, Path, PathBuf, Prefix};
 use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
@@ -300,72 +300,89 @@ fn absolute_codex_home_path(path: &Path, current_dir: &Path) -> PathBuf {
     }
 }
 
-/// The filesystem identity of a directory: the volume serial number together
-/// with the file id unique on that volume. Two paths that resolve to the same
-/// directory always share one identity, however they are spelled (`C:\x`,
-/// `\\?\C:\x`, `\\localhost\C$\x`, a junction, a subst drive). Two genuinely
-/// different directories never share one.
-#[cfg(windows)]
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// The filesystem identity of a directory, which is the same however its path
+/// is written (`C:\x`, `\\?\C:\x`, `\\localhost\C$\x`, a junction, a subst
+/// drive). Each form is a volume serial number with a file id.
+#[derive(Debug, Clone, Copy)]
 struct FileIdentity {
-    volume_serial: u64,
-    file_id: u128,
+    /// 64-bit serial and 128-bit id, which not every filesystem reports.
+    extended: Option<(u64, u128)>,
+    /// 32-bit serial and 64-bit id.
+    classic: Option<(u32, u64)>,
 }
 
-#[cfg(not(windows))]
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct FileIdentity;
+impl FileIdentity {
+    /// Drops the placeholder values of filesystems without stable ids: two
+    /// different directories would share them.
+    fn from_raw(extended: Option<(u64, u128)>, classic: Option<(u32, u64)>) -> Option<Self> {
+        let extended = extended.filter(|&(serial, id)| {
+            serial != 0 && id != 0 && id != u128::from(u64::MAX) && id != u128::MAX
+        });
+        let classic =
+            classic.filter(|&(serial, id)| serial != 0 && id != 0 && id != u64::MAX);
+        (extended.is_some() || classic.is_some()).then_some(Self { extended, classic })
+    }
 
-/// Reads the filesystem identity of the directory at `path` without opening
-/// anything inside it. Returns `None` when the directory cannot be opened or
-/// its identity cannot be read; the caller then falls back to the canonical
-/// path comparison.
+    /// Only like forms are compared; the wider one decides when both have it.
+    fn same_directory(&self, other: &Self) -> bool {
+        match (self.extended, other.extended) {
+            (Some(left), Some(right)) => left == right,
+            _ => self.classic.is_some() && self.classic == other.classic,
+        }
+    }
+}
+
+/// Reads the identity of the directory at `path` without opening anything
+/// inside it. `None` leaves the decision to the canonical path.
 #[cfg(windows)]
 fn file_identity(path: &Path) -> Option<FileIdentity> {
-    use std::os::windows::fs::OpenOptionsExt;
-    use std::os::windows::io::AsRawHandle;
-    use windows::Win32::Storage::FileSystem::{
-        GetFileInformationByHandle, GetFileInformationByHandleEx, FileIdInfo,
-        FILE_FLAG_BACKUP_SEMANTICS, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
+    use windows::Win32::{
+        Foundation::HANDLE,
+        Storage::FileSystem::{
+            FileIdInfo, GetFileInformationByHandle, GetFileInformationByHandleEx,
+            BY_HANDLE_FILE_INFORMATION, FILE_FLAG_BACKUP_SEMANTICS, FILE_ID_INFO,
+            FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+        },
     };
 
-    let file = fs::OpenOptions::new()
+    let directory = fs::OpenOptions::new()
         .access_mode(0)
         .share_mode(FILE_SHARE_READ.0 | FILE_SHARE_WRITE.0 | FILE_SHARE_DELETE.0)
         .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0)
         .open(path)
         .ok()?;
-    let handle = windows::Win32::Foundation::HANDLE(file.as_raw_handle() as *mut core::ffi::c_void);
-
-    unsafe {
-        // Preferred: FileIdInfo carries a 128-bit file id and a 64-bit volume
-        // serial number.
-        let mut info: windows::Win32::Storage::FileSystem::FILE_ID_INFO = std::mem::zeroed();
-        if GetFileInformationByHandleEx(
-            handle,
-            FileIdInfo,
-            &mut info as *mut _ as *mut core::ffi::c_void,
-            std::mem::size_of::<windows::Win32::Storage::FileSystem::FILE_ID_INFO>() as u32,
+    let handle = HANDLE(directory.as_raw_handle());
+    let mut extended = FILE_ID_INFO::default();
+    let mut classic = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: `directory` keeps the handle open across both calls, and each
+    // buffer is a live value of the type and size its call expects.
+    let (has_extended, has_classic) = unsafe {
+        (
+            GetFileInformationByHandleEx(
+                handle,
+                FileIdInfo,
+                (&mut extended as *mut FILE_ID_INFO).cast(),
+                std::mem::size_of::<FILE_ID_INFO>() as u32,
+            )
+            .is_ok(),
+            GetFileInformationByHandle(handle, &mut classic).is_ok(),
         )
-        .is_ok()
-        {
-            return Some(FileIdentity {
-                volume_serial: info.VolumeSerialNumber,
-                file_id: u128::from_le_bytes(info.FileId.Identifier),
-            });
-        }
-        // Fallback: the classic BY_HANDLE_FILE_INFORMATION pair.
-        let mut classic: windows::Win32::Storage::FileSystem::BY_HANDLE_FILE_INFORMATION =
-            std::mem::zeroed();
-        if GetFileInformationByHandle(handle, &mut classic).is_ok() {
-            return Some(FileIdentity {
-                volume_serial: classic.dwVolumeSerialNumber as u64,
-                file_id: ((classic.nFileIndexHigh as u128) << 32)
-                    | (classic.nFileIndexLow as u128),
-            });
-        }
-    }
-    None
+    };
+    FileIdentity::from_raw(
+        has_extended.then(|| {
+            (
+                extended.VolumeSerialNumber,
+                u128::from_le_bytes(extended.FileId.Identifier),
+            )
+        }),
+        has_classic.then(|| {
+            (
+                classic.dwVolumeSerialNumber,
+                (u64::from(classic.nFileIndexHigh) << 32) | u64::from(classic.nFileIndexLow),
+            )
+        }),
+    )
 }
 
 #[cfg(not(windows))]
@@ -399,45 +416,47 @@ fn resolve_codex_home(path: &Path, current_dir: &Path) -> ResolvedCodexHome {
     let absolute = absolute_codex_home_path(path, current_dir);
     let (root, components) = lexical_codex_home_components(&absolute);
 
-    let mut existing = PathBuf::new();
-    let mut identity = None;
-    let mut existing_len = 0usize;
-
-    // The bare volume or share root (`C:\`, `\\?\C:\`, `\\server\share`) is
-    // itself an existing ancestor: identifying it lets `C:\new` and
-    // `\\?\C:\new` collide even when `new` does not exist yet.
-    if !root.is_empty() {
-        let root_path = PathBuf::from(&root);
-        if let Ok(canonical) = fs::canonicalize(&root_path) {
-            existing = canonical;
-            identity = file_identity(&root_path);
+    // From the full path upwards, down to the bare root: an existing home is
+    // answered by one lookup, and an unreachable share costs one timeout.
+    for existing_len in (0..=components.len()).rev() {
+        let mut candidate = PathBuf::from(&root);
+        candidate.extend(&components[..existing_len]);
+        match fs::canonicalize(&candidate) {
+            Ok(existing) => {
+                return ResolvedCodexHome {
+                    root,
+                    existing,
+                    identity: file_identity(&candidate),
+                    pending: components[existing_len..].to_vec(),
+                };
+            }
+            Err(error) if parent_may_exist(&error) => continue,
+            Err(_) => break,
         }
     }
-
-    for index in 0..components.len() {
-        let mut candidate = PathBuf::new();
-        if !root.is_empty() {
-            candidate.push(&root);
-        }
-        for component in &components[..=index] {
-            candidate.push(component);
-        }
-        // A component that does not exist rules out every deeper one, so the
-        // first failure ends the walk.
-        let Ok(canonical) = fs::canonicalize(&candidate) else {
-            break;
-        };
-        existing = canonical;
-        identity = file_identity(&candidate);
-        existing_len = index + 1;
-    }
-
     ResolvedCodexHome {
         root,
-        existing,
-        identity,
-        pending: components[existing_len..].to_vec(),
+        existing: PathBuf::new(),
+        identity: None,
+        pending: components,
     }
+}
+
+/// Whether a failed lookup says something about this path only, so that its
+/// parent is worth asking. An unreachable server or device is not.
+#[cfg(windows)]
+fn parent_may_exist(error: &io::Error) -> bool {
+    // File or path not found, access denied, invalid name, bad path name, not
+    // a directory. `ErrorKind::NotFound` also covers an unreachable server.
+    matches!(error.raw_os_error(), Some(2 | 3 | 5 | 123 | 161 | 267))
+}
+
+#[cfg(not(windows))]
+fn parent_may_exist(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory | io::ErrorKind::PermissionDenied
+    )
 }
 
 /// The lexical form of a path: absolute, with `.` and `..` resolved and with
@@ -450,7 +469,20 @@ fn lexical_codex_home_components(path: &Path) -> (String, Vec<String>) {
     for component in path.components() {
         match component {
             Component::Prefix(prefix) => {
-                root = prefix.as_os_str().to_string_lossy().to_lowercase();
+                // `C:` and `\\?\C:` name one volume, and so do the two
+                // spellings of a share.
+                root = match prefix.kind() {
+                    Prefix::Disk(letter) | Prefix::VerbatimDisk(letter) => {
+                        format!("{}:", char::from(letter))
+                    }
+                    Prefix::UNC(server, share) | Prefix::VerbatimUNC(server, share) => format!(
+                        r"\\{}\{}",
+                        server.to_string_lossy(),
+                        share.to_string_lossy()
+                    ),
+                    _ => prefix.as_os_str().to_string_lossy().into_owned(),
+                }
+                .to_lowercase();
             }
             Component::RootDir => {
                 root.push(std::path::MAIN_SEPARATOR);
@@ -490,7 +522,10 @@ fn normalize_codex_home_component(component: &str) -> String {
 /// ancestor, whatever the lexical root. The root itself decides only when
 /// nothing of either path exists.
 fn codex_homes_collide(primary: &ResolvedCodexHome, secondary: &ResolvedCodexHome) -> bool {
-    let same_identity = primary.identity.is_some() && primary.identity == secondary.identity;
+    let same_identity = primary
+        .identity
+        .zip(secondary.identity)
+        .is_some_and(|(left, right)| left.same_directory(&right));
     let same_path = primary.existing == secondary.existing
         && (!primary.existing.as_os_str().is_empty() || primary.root == secondary.root);
     if !same_identity && !same_path {
@@ -535,7 +570,7 @@ fn compare_pending_paths(primary: &[String], secondary: &[String]) -> PendingCom
     if primary
         .iter()
         .zip(secondary)
-        .all(|(left, right)| left.eq_ignore_ascii_case(right))
+        .all(|(left, right)| left.to_lowercase() == right.to_lowercase())
     {
         return PendingComparison::CaseOnly;
     }
@@ -1653,5 +1688,70 @@ mod tests {
         assert!(!codex_homes_collide(&home("c:\\", "one"), &home("c:\\", "two")));
         assert!(codex_homes_collide(&home("x:\\", ""), &home("x:\\", "")));
         assert!(!codex_homes_collide(&home("x:\\", ""), &home("y:\\", "")));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_directory_has_one_identity_however_it_is_written() {
+        let root = temp_dir("home-identity-values");
+        let (one, two) = (root.join("one"), root.join("two"));
+        fs::create_dir_all(&one).unwrap();
+        fs::create_dir_all(&two).unwrap();
+        let plain = file_identity(&one).expect("a local directory has an identity");
+        let verbatim = file_identity(&fs::canonicalize(&one).unwrap()).unwrap();
+        assert!(plain.same_directory(&verbatim));
+        assert!(!plain.same_directory(&file_identity(&two).unwrap()));
+        assert!(file_identity(&root.join("missing")).is_none());
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn placeholder_identities_never_prove_the_same_directory() {
+        for (extended, classic) in [
+            (None, None),
+            (Some((0, 7)), Some((0, 7))),
+            (Some((9, 0)), Some((9, 0))),
+            (Some((9, u128::MAX)), Some((9, u64::MAX))),
+            (Some((9, u128::from(u64::MAX))), None),
+        ] {
+            assert!(FileIdentity::from_raw(extended, classic).is_none());
+        }
+        // Serial numbers of different widths are never compared directly.
+        let local = FileIdentity::from_raw(Some((0x1_0000_0009, 7)), Some((9, 7))).unwrap();
+        let share = FileIdentity::from_raw(None, Some((9, 7))).unwrap();
+        let other = FileIdentity::from_raw(None, Some((9, 8))).unwrap();
+        assert!(local.same_directory(&share));
+        assert!(!local.same_directory(&other));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn unreachable_homes_are_compared_by_a_normalized_root() {
+        let root_of = |path: &str| lexical_codex_home_components(Path::new(path)).0;
+        assert_eq!(root_of(r"X:\codex"), root_of(r"\\?\x:\codex"));
+        assert_eq!(root_of(r"\\srv\share\codex"), root_of(r"\\?\UNC\SRV\share\codex"));
+        assert_ne!(root_of(r"X:\codex"), root_of(r"Y:\codex"));
+        assert_ne!(root_of(r"\\a\share\codex"), root_of(r"\\b\share\codex"));
+
+        // Missing names send the walk to the parent; a dead server ends it.
+        for code in [2, 3, 5, 123, 161, 267] {
+            assert!(parent_may_exist(&io::Error::from_raw_os_error(code)), "{code}");
+        }
+        for code in [53, 64, 67, 121, 1231] {
+            assert!(!parent_may_exist(&io::Error::from_raw_os_error(code)), "{code}");
+        }
+    }
+
+    #[test]
+    fn pending_names_ignore_case_beyond_ascii() {
+        let names = |name: &str| vec![name.to_string()];
+        assert!(matches!(
+            compare_pending_paths(&names("Übung"), &names("übung")),
+            PendingComparison::CaseOnly
+        ));
+        assert!(matches!(
+            compare_pending_paths(&names("Übung"), &names("ubung")),
+            PendingComparison::Distinct
+        ));
     }
 }
