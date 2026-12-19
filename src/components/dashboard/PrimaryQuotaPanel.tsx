@@ -16,6 +16,10 @@ import {
   type QuotaPerspective,
 } from "../../lib/quotaPresentation";
 import type { ProviderUsage } from "../../types";
+import type { CodexAccountSettings } from "../../lib/codexAccounts";
+import { isCodexAuthExpired } from "../../lib/codexAccountRelogin";
+import type { CodexAccountReloginController } from "../../hooks/useCodexAccountRelogin";
+import { CodexReloginControl } from "../CodexReloginControl";
 import { OpenDesignRefreshControl } from "../OpenDesignRefreshControl";
 import { ClaudeRefreshControl } from "../ClaudeRefreshControl";
 import { ClaudeStatuslineSetup } from "../ClaudeStatuslineSetup";
@@ -35,6 +39,10 @@ export function PrimaryQuotaPanel({
   now,
   predictionFor,
   perspective,
+  codexAccounts = [],
+  codexRelogin,
+  refreshingQuota = false,
+  onOpenSettings,
 }: {
   usage: ProviderUsage;
   now: Date;
@@ -43,6 +51,10 @@ export function PrimaryQuotaPanel({
     windowLabel: string,
   ) => QuotaPrediction | undefined;
   perspective: QuotaPerspective;
+  codexAccounts?: readonly CodexAccountSettings[];
+  codexRelogin?: CodexAccountReloginController;
+  refreshingQuota?: boolean;
+  onOpenSettings?: () => void;
 }) {
   const status = providerStatusPresentation(usage, now);
   const primary = primaryQuotaWindow(usage);
@@ -113,6 +125,15 @@ export function PrimaryQuotaPanel({
         <p className="provider-error" role="alert">
           {usage.error}
         </p>
+      ) : null}
+      {codexRelogin && isCodexAuthExpired(usage) ? (
+        <CodexReloginControl
+          usage={usage}
+          accounts={codexAccounts}
+          relogin={codexRelogin}
+          refreshingQuota={refreshingQuota}
+          onOpenSettings={onOpenSettings}
+        />
       ) : null}
       {resetCredits ? (
         <div className="reset-credits" role="group" aria-label="Codex reset credits">

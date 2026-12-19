@@ -144,6 +144,11 @@ exist.
 The account owner performs the login themselves — that step cannot be done
 on their behalf, and the app never invents or picks a credential.
 
+When a configured account's login has expired, the dashboard's Re-login
+action starts that same CLI for that account's own home, using the browser
+flow (`codex login`). The CLI still owns and writes the credential; see
+[codex-relogin-contract.md](codex-relogin-contract.md).
+
 ## What the endpoint reports
 
 The adapter reads `https://chatgpt.com/backend-api/wham/usage`, the same

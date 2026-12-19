@@ -66,6 +66,7 @@ const COMMANDS: &[(&str, bool, bool)] = &[
     ("get_operational_settings", true, true),
     ("get_codex_accounts", true, true),
     ("set_codex_accounts", true, false),
+    ("relogin_codex_account", true, false),
     ("get_history", true, false),
     ("get_history_range", true, false),
     ("get_usage_analytics", true, false),
@@ -364,11 +365,11 @@ fn every_registered_command_is_granted_only_where_the_capabilities_say() {
         "the manifest must grant exactly the commands the table marks as granted"
     );
 
-    assert_eq!(COMMANDS.len(), 38, "the application registers 38 commands");
+    assert_eq!(COMMANDS.len(), 39, "the application registers 39 commands");
     assert_eq!(
         COMMANDS.iter().filter(|(_, main, _)| *main).count(),
-        27,
-        "the dashboard is granted 27 application commands"
+        28,
+        "the dashboard is granted 28 application commands"
     );
     assert_eq!(
         COMMANDS.iter().filter(|(_, _, floating)| *floating).count(),
@@ -380,8 +381,8 @@ fn every_registered_command_is_granted_only_where_the_capabilities_say() {
             .iter()
             .filter(|(_, main, floating)| *main || *floating)
             .count(),
-        33,
-        "33 of the 38 registered commands are granted to at least one window"
+        34,
+        "34 of the 39 registered commands are granted to at least one window"
     );
 
     let app = build_app(echo_invoke_handler());
@@ -413,10 +414,10 @@ fn every_registered_command_is_granted_only_where_the_capabilities_say() {
         COMMANDS.len() * 2,
         "every dispatch produced one verdict"
     );
-    assert_eq!(allowed, 42, "27 dashboard grants + 15 floating grants");
+    assert_eq!(allowed, 43, "28 dashboard grants + 15 floating grants");
     assert_eq!(
-        window_scope, 24,
-        "the 18 dashboard-only and 6 floating-only commands are refused on the other window"
+        window_scope, 25,
+        "the 19 dashboard-only and 6 floating-only commands are refused on the other window"
     );
     assert_eq!(
         unresolved, 10,

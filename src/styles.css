@@ -3486,4 +3486,120 @@ body {
 .claude-refresh-button[aria-disabled="true"] {
   cursor: default;
   opacity: 0.6;
+
+/* Expired Codex account re-login control (main window only). */
+.codex-relogin {
+  margin: 10px 0 6px;
+  padding: 8px 10px;
+  border: 1px solid var(--card-border);
+  border-radius: 8px;
+  background: var(--field-bg);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.codex-relogin-compact {
+  margin: 6px 0 2px;
+  padding: 7px 9px;
+}
+
+.codex-relogin-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.codex-relogin-target {
+  min-width: 0;
+  font-size: 11px;
+  color: var(--text-dim);
+  overflow-wrap: anywhere;
+}
+
+.codex-relogin-target-label {
+  color: var(--text-faint);
+}
+
+.codex-relogin-target-name {
+  color: var(--text);
+  font-weight: 600;
+}
+
+.codex-relogin-sep {
+  margin: 0 5px;
+  color: var(--text-faint);
+}
+
+.codex-relogin-home,
+.codex-relogin-hint {
+  color: var(--text-dim);
+}
+
+.codex-relogin-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.codex-relogin-btn,
+.codex-relogin-secondary-btn {
+  appearance: none;
+  border-radius: 6px;
+  padding: 4px 10px;
+  font-size: 11px;
+  font-weight: 600;
+  font-family: inherit;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.codex-relogin-btn {
+  border: 1px solid var(--teal);
+  background: var(--card);
+  color: var(--text);
+}
+
+.codex-relogin-btn:hover:not(:disabled) {
+  border-color: var(--text);
+}
+
+.codex-relogin-btn:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.codex-relogin-secondary-btn {
+  border: 1px solid var(--card-border);
+  background: transparent;
+  color: var(--text-dim);
+}
+
+.codex-relogin-secondary-btn:hover:not(:disabled) {
+  color: var(--text);
+  border-color: var(--text-dim);
+}
+
+.codex-relogin-btn:focus-visible,
+.codex-relogin-secondary-btn:focus-visible {
+  outline: 2px solid var(--teal);
+  outline-offset: 1px;
+}
+
+.codex-relogin-guidance {
+  margin: 0;
+  font-size: 10.5px;
+  line-height: 1.4;
+  color: var(--text-dim);
+}
+
+.codex-relogin-error {
+  margin: 0;
+  font-size: 10.5px;
+  line-height: 1.4;
+  color: var(--red);
+  overflow-wrap: anywhere;
 }

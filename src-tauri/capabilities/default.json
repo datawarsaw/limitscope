@@ -16,6 +16,7 @@
     "allow-operational-settings-manage",
     "allow-codex-accounts-read",
     "allow-codex-accounts-manage",
+    "allow-codex-relogin",
     "allow-usage-intelligence-read",
     "allow-usage-intelligence-manage",
     "allow-history-read",

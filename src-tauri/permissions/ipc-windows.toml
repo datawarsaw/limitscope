@@ -44,6 +44,11 @@ description = "Change the Rust-owned Codex account configuration from the main d
 commands.allow = ["set_codex_accounts"]
 
 [[permission]]
+identifier = "allow-codex-relogin"
+description = "Start the official Codex CLI browser login for one configured account from the main dashboard."
+commands.allow = ["relogin_codex_account"]
+
+[[permission]]
 identifier = "allow-usage-intelligence-read"
 description = "Read the Usage Intelligence aggregation and opt-in state."
 commands.allow = ["get_usage_intelligence"]

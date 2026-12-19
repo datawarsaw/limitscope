@@ -6,6 +6,7 @@ mod claude_cli;
 mod claude_statusline;
 mod codex;
 mod codex_accounts;
+mod codex_login;
 mod cursor_grok_bot;
 #[cfg(test)]
 mod diagnostic_report;
@@ -167,6 +168,7 @@ fn main() {
     tauri::Builder::default()
         .invoke_handler(tauri::generate_handler![
             codex::get_codex_usage,
+            codex_login::relogin_codex_account,
             opencode_go::get_opencode_go_usage,
             zai::get_zai_usage,
             antigravity::get_antigravity_usage,
