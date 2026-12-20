@@ -1,11 +1,13 @@
 ## BOOTSTRAP
 Validate an opt-in manual Claude quota observation with separate native attribution on v0.8.43.
-Two control-only reads succeeded on Claude Code 2.1.330. The second has an incomplete five-hour window.
-The local v0.8.44 candidate keeps passive history, notifications and paid Ping separate. No application installation.
-NEXT ACTION: Verify the S8 graph correction and complete the applicable release gates for PR #58.
+Control-only reads succeeded on Claude Code 2.1.330 (v0.8.44 work) and, with the v0.8.47 trust change, on 2.1.351.
+Passive history, notifications and paid Ping stay separate. No application installation.
+NEXT ACTION: Complete the remote release gates for v0.8.47. See "v0.8.47 candidate" below.
 
 ## STATUS
-PARTIAL. Local v0.8.44 candidate. Public stable remains v0.8.43.
+v0.8.44 is released with the exact 2.1.330 pin. The v0.8.47 candidate replaces
+that pin and is not published. The sections before "v0.8.47 candidate" record
+the v0.8.44 work.
 
 ## RESULT / VERDICT
 ROLE: worker. TASK: recover the stalled native Claude read and prepare the manual-only v0.8.44 candidate.
@@ -35,8 +37,9 @@ Both reads used the installed signed executable, native firstParty Claude Pro au
   one UUID-correlated control frame with transcript behavior scanning disabled.
   Windows starts the child suspended and assigns it to a kill-on-close job
   before resuming. The runner limits time, rejects stderr and bounds stdout.
-  The CLI build is pinned to the locally verified signed artifact and upgrades
-  require an explicit compatibility update.
+  The v0.8.44 CLI build was pinned by size and SHA-256. That pin rejected
+  every upgrade and is replaced by the
+  [executable trust contract](claude-native-cli-trust.md).
 - The parser rejects mismatched responses and non-subscription replies. The
   panel discards the prior result on a new read or close. The native values
   and timestamps do not feed the provider runtime.
@@ -66,7 +69,7 @@ No CI or publication is recorded for this candidate.
 
 ## NEXT ACTION
 
-Verify the S8 graph correction and complete the applicable release gates for PR #58.
+Complete the remote release gates for v0.8.47.
 
 ## Release acceptance and S8 follow-up
 
@@ -84,3 +87,42 @@ sources and requires direct root bindings. A changed import, nested module
 or path replacement fails until reviewed. Regression fixtures cover new
 nested dependencies, path indirection and delegation through shared Rust
 code. The diagnostic policy improvement remains separate backlog.
+
+## v0.8.47 candidate
+
+On 2026-12-20, after replacing the exact 2.1.330 binary pin with local-volume,
+stable file-ID, Authenticode/EV publisher and handle-bound PE version-resource
+verification (`src-tauri/src/claude_native_windows.rs`), independent re-review
+verified the corrective delta (placeholder file-ID rejection, fixed local
+volume enforcement, bounded handle-only PE resource parsing, and no new
+production module edge; `regression_tests` in `claude_native.rs` is strictly
+`#[cfg(test)]`). `CLAUDE_S8_GRAPH` in `scripts/verify-release-integrity.mjs`
+was refreshed to the reviewed LF SHA-256 digests (`claude_native`:
+`121f041a1395f0c62492abf5e450ae0d884988f425bc64543d3dcea989d7581f`;
+`claude_native_windows`:
+`fd2f3bf3418bd6faec7621241c31d72bd53900a7af17e2f7d7fd9080b5a1b6f5`).
+Verification: `npm test` 114 files / 1,834 passed (including S8 unit tests);
+candidate-mode `verify-release-integrity.mjs --version 0.8.47 --source-only`
+(without bypass) passed S2/S5/S6/S7/S8 (failing only expected uncommitted S1
+and unbumped S3) before the version bump.
+
+Live verification, 2026-12-20 12:23 UTC: PASS on Claude Code 2.1.351.0.
+
+- The operator authorized one manual read. A temporary harness compiled
+  `claude_cli.rs` and both native sources in place, with the two digests above,
+  and called `refresh_claude_native_quota` once. There was no retry.
+- The installed executable passed the trust check. The strict parser accepted
+  the response, and both windows had a value and a future reset. The read took
+  3.2 seconds. Quota values are not recorded here.
+- The request was one control frame without a prompt. No passive data or mock
+  was used, and the per-read scratch folder was removed.
+- The harness differed from the app in two ways. It redirected the scratch root
+  to a temporary folder, and it started without the `CLAUDE*` variables of the
+  agent session that ran it. The route override check stayed active.
+- Not covered: the packaged app, its window and the quota panel, and a
+  comparison with the usage shown by Claude itself.
+
+The operator authorized publishing v0.8.47 if the live verification and the
+release checks pass. Human Acceptance of the packaged app is not recorded. The
+live provider diagnostic was not run for this version, so every provider row is
+UNVERIFIED.
