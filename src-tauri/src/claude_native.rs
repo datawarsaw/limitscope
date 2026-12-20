@@ -64,7 +64,7 @@ pub(crate) fn observation(
         return Err(Failure::Unavailable);
     }
 
-    // A control-only session does not emit a turn's init metadata. The pinned
+    // A control-only session does not emit a turn's init metadata. The verified
     // CLI provides its claude.ai plan windows only for subscription sessions.
     // Reject any contradictory routing metadata if the system frame has it.
     if system
@@ -293,3 +293,10 @@ mod tests {
         ));
     }
 }
+
+// Separate offline regression suite for the native quota read (protocol
+// drift, trust failures, passive isolation), owned by the quota-update
+// regression lane. Registration only; the tests live in their own file.
+#[cfg(test)]
+#[path = "claude_native_regression_tests.rs"]
+mod regression_tests;

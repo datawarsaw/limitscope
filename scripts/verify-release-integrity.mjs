@@ -387,8 +387,8 @@ export function extractProviderStatus(mainRs) {
 const CLAUDE_S8_GRAPH = {
   claude_cli: [
     ["claude_cli", "aaf447aef216a5960dd611af67d5709da0791a74e76f75d833631946d882e5e4"],
-    ["claude_native", "951e6313966cc231282b4f49b116b15cd5f92dc328a418a6f9a20bc207ad692b"],
-    ["claude_native_windows", "03cea865053a325530ce0e54258aedac7af14ea40f3a8a8b04f0b391571caffc"],
+    ["claude_native", "121f041a1395f0c62492abf5e450ae0d884988f425bc64543d3dcea989d7581f"],
+    ["claude_native_windows", "fd2f3bf3418bd6faec7621241c31d72bd53900a7af17e2f7d7fd9080b5a1b6f5"],
   ],
   claude_statusline: [
     ["claude_statusline", "97e473bb0da47c5486c86f44f193d3328df34243c59befcbd821ee128cbca8c9"],

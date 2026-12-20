@@ -1,24 +1,45 @@
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { formatResetLine } from "../lib/format";
 
-interface NativeWindow {
+export interface NativeWindow {
   usedPercent: number;
   resetsAt: number;
 }
 
-interface Observation {
+export interface Observation {
   receivedAt: number;
   fiveHour: NativeWindow | null;
   sevenDay: NativeWindow | null;
 }
 
-const messages: Record<string, string> = {
+export type ClaudeNativeQuotaFailure =
+  | "busy"
+  | "cooldown"
+  | "unsupportedCli"
+  | "unsupportedRoute"
+  | "unavailable";
+
+const FALLBACK_MESSAGE =
+  "Claude Code native quota is unavailable. Wait a minute before retrying; passive statusLine monitoring remains usable.";
+
+const messages: Record<ClaudeNativeQuotaFailure, string> = {
   busy: "A native quota read is already running.",
   "cooldown": "Wait briefly before trying another native quota read.",
-  unsupportedCli: "This read requires the verified Windows Claude Code 2.1.330 build.",
-  unsupportedRoute: "Native quota is unavailable with this Claude Code routing configuration.",
+  unsupportedCli:
+    "This read requires a verified Windows Claude Code executable (trusted Anthropic publisher and Claude Code product). Passive statusLine monitoring remains usable.",
+  unsupportedRoute:
+    "Native quota is unavailable with this Claude Code routing configuration. Passive statusLine monitoring remains usable.",
+  unavailable:
+    "Claude Code did not return a compatible native quota response (protocol or read error). Wait a minute before retrying; passive statusLine monitoring remains usable.",
 };
+
+export function claudeNativeQuotaErrorMessage(error: unknown): string {
+  if (typeof error === "string" && Object.prototype.hasOwnProperty.call(messages, error)) {
+    return messages[error as ClaudeNativeQuotaFailure];
+  }
+  return FALLBACK_MESSAGE;
+}
 
 function describeWindow(sample: NativeWindow | null, now: Date): string {
   if (sample === null || sample.resetsAt * 1000 <= now.getTime()) return "Unavailable";
@@ -28,9 +49,17 @@ function describeWindow(sample: NativeWindow | null, now: Date): string {
 
 function NativeQuotaRead({ now }: { now: Date }) {
   const pending = useRef(false);
+  const mounted = useRef(true);
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState("");
   const [sample, setSample] = useState<Observation | null>(null);
+
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+    };
+  }, []);
 
   async function read() {
     if (pending.current) return;
@@ -40,17 +69,17 @@ function NativeQuotaRead({ now }: { now: Date }) {
     setMessage("");
     try {
       const result = await invoke<Observation>("refresh_claude_native_quota");
+      if (!mounted.current) return;
       setSample(result);
       setMessage("Claude Code response received.");
     } catch (error) {
-      setMessage(
-        typeof error === "string" && Object.prototype.hasOwnProperty.call(messages, error)
-          ? messages[error]
-          : "Claude Code quota is unavailable. Wait a minute before retrying.",
-      );
+      if (!mounted.current) return;
+      setMessage(claudeNativeQuotaErrorMessage(error));
     } finally {
       pending.current = false;
-      setBusy(false);
+      if (mounted.current) {
+        setBusy(false);
+      }
     }
   }
 

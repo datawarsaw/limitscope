@@ -8,6 +8,18 @@
 
 ## Current status
 
+- Claude native quota CLI trust (v0.8.47 candidate, 2026-12-20): the exact
+  2.1.330 size and hash pin is replaced by local-volume, stable file-ID,
+  Authenticode, publisher and handle-bound PE version-resource verification
+  tied to the launched process, so Claude Code upgrades keep working. One live
+  control-only read with Claude Code 2.1.351 passed. Independent backend review
+  and the S8 fingerprint update (`claude_native` `121f041a…`, `claude_native_windows`
+  `fd2f3bf3…`, candidate-mode S8 PASS without bypass) are complete. Human
+  Acceptance of the packaged app is not recorded. See the
+  [release notes](../docs/release-notes-v0.8.47.md), the
+  [executable trust contract](../docs/claude-native-cli-trust.md) and the
+  [handoff](../docs/claude-native-quota-handoff.md).
+
 - Codex Re-login: v0.8.45 is released (2026-12-19). The v0.8.46 candidate
   hardens it: homes are compared by filesystem identity, a Codex home cannot
   change during a login, and a login ends with LimitScope. No real login is
