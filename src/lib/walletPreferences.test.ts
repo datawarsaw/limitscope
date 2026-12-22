@@ -45,17 +45,17 @@ describe("wallet preferences", () => {
     ).toBe(false);
   });
 
-  it("defaults the registered Perplexity placeholder to unmonitored and hidden", () => {
+  it("defaults the passive Perplexity wallet to monitored and visible", () => {
     expect(walletDefaultsFor("perplexity")).toEqual({
-      monitored: false,
-      floatingBar: false,
+      monitored: true,
+      floatingBar: true,
     });
     expect(isWalletMonitored(DEFAULT_WALLET_PREFERENCES, "perplexity")).toBe(
-      false,
+      true,
     );
     expect(
       isWalletInFloatingBar(DEFAULT_WALLET_PREFERENCES, "perplexity"),
-    ).toBe(false);
+    ).toBe(true);
   });
 
   it("an explicit flag always wins over the default", () => {
@@ -118,10 +118,8 @@ describe("wallet preferences", () => {
     expect(walletRegistryNote("deepseek")).toBeNull();
   });
 
-  it("states why the Perplexity placeholder cannot be monitored", () => {
-    const note = walletRegistryNote("perplexity");
-    expect(note).toContain("does not expose a prepaid remaining balance endpoint");
-    expect(note).toContain("cannot show a live Perplexity balance");
+  it("has no disabled-placeholder note for active or passive wallets", () => {
+    expect(walletRegistryNote("perplexity")).toBeNull();
     expect(walletRegistryNote("openrouter")).toBeNull();
     expect(walletRegistryNote("deepseek")).toBeNull();
   });

@@ -2,7 +2,10 @@ import { useEffect, useId, useRef } from "react";
 import type { CSSProperties, FocusEvent, ReactNode } from "react";
 import { formatTime } from "../lib/format";
 import type { FloatingWalletItem } from "../lib/floatingQuota";
-import { floatingWalletAmountText } from "../lib/floatingQuota";
+import {
+  floatingWalletAmountText,
+  walletBalanceStatusText,
+} from "../lib/floatingQuota";
 import { WalletMark } from "./FloatingWalletSlot";
 
 /** Status chip class for the wallet's own state vocabulary. */
@@ -70,6 +73,9 @@ function walletHint(item: FloatingWalletItem): string | null {
  * gets an action that would either duplicate or fail.
  */
 function walletNeedsManualRefresh(item: FloatingWalletItem): boolean {
+  // Passive binary status wallets (Perplexity) observe real API traffic and
+  // never expose a manual Refresh action.
+  if (item.balanceStatus !== undefined) return false;
   return (
     item.state === "stale" ||
     item.state === "error" ||
@@ -219,7 +225,20 @@ function WalletSection({
         ) : null}
       </header>
 
-      {amounts.length > 0 ? (
+      {item.balanceStatus !== undefined ? (
+        <p className="fq-value">
+          <span
+            className={
+              "fq-value-num fq-wallet-status-text " +
+              (item.balanceStatus === "positive_balance"
+                ? "is-positive"
+                : "is-payment-required")
+            }
+          >
+            {walletBalanceStatusText(item.balanceStatus)}
+          </span>
+        </p>
+      ) : amounts.length > 0 ? (
         <div className="fq-wallet-amounts">
           {amounts.map((amount) => (
             <p className="fq-value" key={amount}>
@@ -239,12 +258,12 @@ function WalletSection({
 
       <p className="fq-primary-reset">{freshness}</p>
 
-      {item.error ? (
+      {item.balanceStatus === undefined && item.error ? (
         <p className="fq-popover-error" role="alert">
           {item.error}
         </p>
       ) : null}
-      {hint ? (
+      {item.balanceStatus === undefined && hint ? (
         <p className="fq-wallet-hint" id={hintId}>
           {hint}
         </p>

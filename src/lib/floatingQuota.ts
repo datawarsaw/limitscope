@@ -3,6 +3,7 @@ import type {
   GrokBotUsage,
   LimitWindow,
   ProviderUsage,
+  WalletBalanceStatus,
 } from "../types";
 import { grokBotFor } from "./grokBot";
 import {
@@ -153,6 +154,8 @@ export type FloatingWalletItem = {
    * exists (never a zero), and a wallet holding both USD and CNY keeps two
    * entries that no consumer may add together. */
   balances: FloatingWalletBalance[];
+  /** Binary balance status for status-only wallets (Perplexity). */
+  balanceStatus?: WalletBalanceStatus;
   checkedAt: string | null;
   identity?: string;
   error?: string;
@@ -757,23 +760,34 @@ function walletStatusLabel(
  * `balances` list, so an older runtime snapshot still projects one USD
  * balance. It is never used to invent a balance that `balances` contradicts.
  */
+function parseWalletBalanceStatus(
+  raw: ApiWallet["balanceStatus"],
+): WalletBalanceStatus | undefined {
+  if (raw === "positive_balance" || raw === "payment_required") return raw;
+  return undefined;
+}
+
 export function floatingWalletItem(
   wallet: ApiWallet,
   monitored = true,
 ): FloatingWalletItem {
   const balances = walletBalances(wallet);
+  const balanceStatus = parseWalletBalanceStatus(wallet.balanceStatus);
   const checkedAt =
     wallet.checkedAt && !Number.isNaN(Date.parse(wallet.checkedAt))
       ? wallet.checkedAt
       : null;
   const state: FloatingWalletState = monitored
-    ? walletStateFor(wallet.health, balances.length > 0)
+    ? balanceStatus !== undefined
+      ? "healthy"
+      : walletStateFor(wallet.health, balances.length > 0)
     : "paused";
   return {
     id: wallet.id,
     name: wallet.name,
     state,
     balances,
+    ...(balanceStatus !== undefined ? { balanceStatus } : {}),
     checkedAt,
     ...(wallet.identity ? { identity: wallet.identity } : {}),
     ...(wallet.error ? { error: wallet.error } : {}),
@@ -781,7 +795,10 @@ export function floatingWalletItem(
     ...(wallet.errorHttpStatus !== undefined
       ? { errorHttpStatus: wallet.errorHttpStatus }
       : {}),
-    statusLabel: walletStatusLabel(state, wallet.errorHttpStatus),
+    statusLabel:
+      balanceStatus !== undefined && monitored
+        ? null
+        : walletStatusLabel(state, wallet.errorHttpStatus),
   };
 }
 
@@ -885,6 +902,11 @@ export function floatingWalletSlotState(
   items: readonly FloatingWalletItem[],
 ): FloatingWalletState | null {
   if (items.length === 0) return null;
+  // Status-only passive wallets (Perplexity) live only inside the expanded
+  // card and never alter the floating bar / notch dot when numeric prepaid
+  // wallets are present.
+  const numericItems = items.filter((item) => item.balanceStatus === undefined);
+  const target = numericItems.length > 0 ? numericItems : items;
   // The cooldown key is quoted on purpose: the runtime-trigger guardrail
   // reads an unquoted `cooldown` identifier as cooldown policy leaking into
   // TS, while the quoted member is the documented wire vocabulary.
@@ -896,10 +918,17 @@ export function floatingWalletSlotState(
     "cooldown": 4,
     error: 5,
   };
-  return items.reduce<FloatingWalletState>(
+  return target.reduce<FloatingWalletState>(
     (worst, item) => (rank[item.state] > rank[worst] ? item.state : worst),
     "healthy",
   );
+}
+
+/** Human-readable readout for a binary balance status. */
+export function walletBalanceStatusText(
+  status: WalletBalanceStatus,
+): string {
+  return status === "positive_balance" ? "Positive balance" : "Payment required";
 }
 
 /**
@@ -914,6 +943,9 @@ export function floatingWalletSlotLabel(
 ): string {
   if (items.length === 0) return "API wallets, no wallet available";
   const parts = items.map((item) => {
+    if (item.balanceStatus !== undefined) {
+      return `${item.name} ${walletBalanceStatusText(item.balanceStatus)}`;
+    }
     const amounts = item.balances
       .map(floatingWalletAmountText)
       .filter((text): text is string => text !== null);
@@ -972,6 +1004,14 @@ export function floatingWalletBalanceText(
  * word — its spoken balance plus the shared surface is the whole message.
  */
 export function floatingWalletLabel(item: FloatingWalletItem): string {
+  if (item.balanceStatus !== undefined) {
+    const parts = [
+      `${item.name} API wallet`,
+      walletBalanceStatusText(item.balanceStatus),
+      ...(item.statusLabel ? [item.statusLabel] : []),
+    ];
+    return parts.join(", ");
+  }
   const amounts = item.balances
     .map(floatingWalletAmountText)
     .filter((text): text is string => text !== null);

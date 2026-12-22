@@ -48,6 +48,7 @@ mod usage_source_opencode;
 mod usage_source_zcode;
 mod wallet;
 mod wallet_deepseek;
+mod wallet_perplexity;
 mod wallet_prefs;
 mod zai;
 mod zcode_plans;

@@ -8,6 +8,17 @@
 
 ## Current status
 
+- Perplexity binary balance status (v0.8.49, 2026-12-22): upgrades the
+  Perplexity wallet entry from a disabled placeholder to a passive binary
+  status wallet (`positive_balance` / `payment_required`) read from
+  `%APPDATA%\com.ratelimits.desktop\perplexity-status-v1.json` (populated by
+  `scripts/perplexity-mcp-observer.mjs`, zero network polling, zero spend,
+  SHA-256 credential-bound). Renders minimally inside the expanded API Wallets
+  card with green `Positive balance` or red `Payment required`, no Refresh
+  action, and no changes to the floating bar / notch. See the
+  [release notes](../docs/release-notes-v0.8.49.md) and
+  [wallet configuration notes](../docs/wallet-configuration-v0.8.17.md).
+
 - Perplexity API Wallet placeholder (v0.8.48, 2026-12-22): registers
   `perplexity` in `production_wallets()` and `walletPreferences.ts` as a
   disabled-by-default placeholder on the same offline, fail-closed contract as

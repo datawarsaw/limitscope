@@ -713,6 +713,14 @@ function buildFixtures(): Record<string, DevFixture> {
       usages: pausedAccount,
       byRange: { "24h": e, "7d": e7 },
     },
+    "floating-perplexity-positive": {
+      usages: fiveProviders,
+      byRange: { "24h": e, "7d": e7 },
+    },
+    "floating-perplexity-402": {
+      usages: fiveProviders,
+      byRange: { "24h": e, "7d": e7 },
+    },
     "settings-connections": {
       usages: connectionStates,
       byRange: { "24h": e, "7d": e7 },
@@ -727,7 +735,37 @@ function buildFixtures(): Record<string, DevFixture> {
       wallets:
         name === "floating-two-accounts" || name === "floating-paused-account"
           ? [openRouter]
-          : undefined,
+          : name === "floating-perplexity-positive"
+            ? [
+                openRouter,
+                wallet("deepseek", "DeepSeek", "CNY", 110),
+                {
+                  id: "perplexity",
+                  name: "Perplexity",
+                  health: "live",
+                  checkedAt: iso(floatingNow - 2 * MINUTE),
+                  balances: [],
+                  available: true,
+                  balanceStatus: "positive_balance",
+                  identity: "key:a94c",
+                },
+              ]
+            : name === "floating-perplexity-402"
+              ? [
+                  openRouter,
+                  wallet("deepseek", "DeepSeek", "CNY", 110),
+                  {
+                    id: "perplexity",
+                    name: "Perplexity",
+                    health: "live",
+                    checkedAt: iso(floatingNow - 1 * MINUTE),
+                    balances: [],
+                    available: false,
+                    balanceStatus: "payment_required",
+                    identity: "key:a94c",
+                  },
+                ]
+              : undefined,
       loader: async (query: UsageAnalyticsQuery) => {
         const base = fixture.byRange[query.range ?? "24h"];
         if (!query.providerId && !query.windowLabel) return base;

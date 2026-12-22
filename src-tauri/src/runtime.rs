@@ -288,6 +288,11 @@ pub struct ApiWalletDto {
     /// no such claim — never `false`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub available: Option<bool>,
+    /// Binary balance status for status-only wallets whose provider exposes
+    /// no dollar-amount endpoint (Perplexity: `positive_balance` /
+    /// `payment_required`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub balance_status: Option<wallet::WalletBalanceStatus>,
     /// The wallet's single USD amount, when it holds exactly one balance and
     /// that balance is in USD.
     ///
@@ -2021,15 +2026,18 @@ fn other_production_specs() -> Vec<ProviderSpec> {
 /// The production wallet set. The registry shape lets a later wallet be
 /// added without touching the cycle machinery.
 ///
-/// OpenAI and Perplexity are registered as disabled-by-default placeholders,
-/// not collectors: the public OpenAI API documents organization usage and cost
-/// endpoints but no prepaid remaining-credit balance endpoint, and the public
-/// Perplexity API does not expose a prepaid remaining balance endpoint at all.
-/// Billing pages, browser sessions, and undocumented routes are out of bounds.
-/// The offline fetches below fail closed with a source-absent failure if they
-/// are ever invoked (their monitor defaults are off, so ordinary cycles never
-/// call them); nothing is estimated, scraped, or presented as a verified
-/// balance.
+/// OpenAI is registered as a disabled-by-default placeholder, not a
+/// collector: the public OpenAI API documents organization usage and cost
+/// endpoints but no prepaid remaining-credit balance endpoint, and billing
+/// pages, browser sessions, and undocumented routes are out of bounds. The
+/// offline fetch below fails closed with a source-absent failure if it is
+/// ever invoked (its monitor default is off, so ordinary cycles never call
+/// it); nothing is estimated, scraped, or presented as a verified balance.
+///
+/// Perplexity is a passive local status wallet: Perplexity exposes no dollar
+/// balance endpoint, so LimitScope reads only the local status file written
+/// by the user's MCP observer (`positive_balance` / `payment_required`),
+/// with zero network requests and zero polling spend.
 pub fn production_wallets() -> Vec<WalletSpec> {
     vec![
         WalletSpec {
@@ -2081,20 +2089,14 @@ pub fn production_wallets() -> Vec<WalletSpec> {
         WalletSpec {
             id: "perplexity",
             name: "Perplexity",
-            monitored_by_default: false,
-            current_credential_binding: Arc::new(|| None),
+            monitored_by_default: true,
+            current_credential_binding: Arc::new(
+                crate::wallet_perplexity::current_credential_binding,
+            ),
             fetch: Arc::new(|| {
                 Box::pin(async {
-                    Err(ProviderFailure {
-                        code: "credential_missing".to_string(),
-                        message: "Perplexity balance monitoring is unavailable: the public Perplexity API does not expose a prepaid remaining balance endpoint.".to_string(),
-                        http_status: None,
-                        transient: Some(false),
-                        retry_after_ms: None,
-                        identity: None,
-                        credential_binding: None,
-                        transport_timeout: false,
-                    })
+                    crate::wallet_perplexity::get_perplexity_status()
+                        .map_err(failure_from_provider_error)
                 })
             }),
         },
@@ -2274,6 +2276,7 @@ fn project_wallet_for_current_credential(
     // describe the source the user has now and stay visible.
     let protected = wallet.remaining_usd.is_some()
         || !wallet.balances.is_empty()
+        || wallet.balance_status.is_some()
         || wallet.credential_binding.is_some();
     if !protected
         || wallet::credential_bindings_match(wallet.credential_binding.as_deref(), current)
@@ -2287,6 +2290,7 @@ fn project_wallet_for_current_credential(
         checked_at: None,
         balances: Vec::new(),
         available: None,
+        balance_status: None,
         remaining_usd: None,
         identity: None,
         credential_binding: None,
@@ -2897,6 +2901,7 @@ impl RuntimeCore {
                     checked_at: None,
                     balances: Vec::new(),
                     available: None,
+                    balance_status: None,
                     remaining_usd: None,
                     identity: None,
                     credential_binding: None,
@@ -4101,6 +4106,7 @@ impl RuntimeCore {
                         checked_at: None,
                         balances: Vec::new(),
                         available: None,
+                        balance_status: None,
                         remaining_usd: None,
                         identity: None,
                         credential_binding: None,
@@ -4120,6 +4126,12 @@ impl RuntimeCore {
     }
 
     fn wallet_cached_result(&self, spec: &WalletSpec) -> Option<ApiWalletDto> {
+        // Passive local file wallets (Perplexity) issue zero network requests,
+        // so reading the latest status file directly on every cycle is free
+        // and reflects recent 2xx/402 observations without a 15-minute delay.
+        if spec.id == "perplexity" {
+            return None;
+        }
         let current = (spec.current_credential_binding)();
         let mut inner = self.inner.lock().unwrap();
         let attempt = *inner.wallet_last_attempt_at.get(spec.id)?;
@@ -4161,13 +4173,14 @@ impl RuntimeCore {
             id: spec.id.to_string(),
             name: spec.name.to_string(),
             health: WalletHealth::Live,
-            checked_at: Some(self.now_iso()),
+            checked_at: Some(balance.observed_at.unwrap_or_else(|| self.now_iso())),
             balances: balance
                 .balances
                 .iter()
                 .map(wallet_balance_dto)
                 .collect(),
             available: balance.available,
+            balance_status: balance.balance_status,
             remaining_usd: wallet_remaining_usd(&balance.balances),
             identity: balance.identity,
             credential_binding: balance.credential_binding,
@@ -4260,6 +4273,7 @@ impl RuntimeCore {
             checked_at: None,
             balances: Vec::new(),
             available: None,
+            balance_status: None,
             remaining_usd: None,
             identity: failure.identity,
             credential_binding: failure.credential_binding,
@@ -5668,6 +5682,8 @@ mod tests {
                 topped_up: None,
             }],
             available: None,
+            balance_status: None,
+            observed_at: None,
             identity: identity.map(str::to_string),
             credential_binding: binding.map(str::to_string),
         }
@@ -12403,6 +12419,7 @@ mod tests {
                 topped_up: None,
             }],
             available: None,
+            balance_status: None,
             remaining_usd: Some(1.25),
             identity: Some("key:A1".to_string()),
             credential_binding: Some(WALLET_BINDING_A.to_string()),
@@ -12445,6 +12462,7 @@ mod tests {
                 },
             ],
             available: Some(true),
+            balance_status: None,
             // A multi-currency wallet has no single USD amount, so the
             // convenience field is absent rather than a cross-currency sum.
             remaining_usd: None,
@@ -12634,6 +12652,7 @@ mod tests {
                     topped_up: None,
                 }],
                 available: None,
+                balance_status: None,
                 remaining_usd: Some(21.0),
                 identity: Some("key:A1".to_string()),
                 credential_binding: Some(WALLET_BINDING_A.to_string()),
@@ -12697,6 +12716,8 @@ mod tests {
                 })
                 .collect(),
             available: Some(true),
+            balance_status: None,
+            observed_at: None,
             identity: Some("key:A1".to_string()),
             credential_binding: binding.map(str::to_string),
         }
@@ -12834,14 +12855,12 @@ mod tests {
         assert_eq!(specs[1].name, "DeepSeek");
         assert_eq!(specs[2].name, "OpenAI");
         assert_eq!(specs[3].name, "Perplexity");
-        // The plain collectors are monitored by default; the OpenAI and
-        // Perplexity placeholders are registered, collector-free entries
-        // that default to off, so a fresh install never sends them a
-        // request.
+        // The plain collectors and the passive Perplexity status wallet are
+        // monitored by default; the OpenAI placeholder defaults to off.
         assert!(specs[0].monitored_by_default);
         assert!(specs[1].monitored_by_default);
         assert!(!specs[2].monitored_by_default);
-        assert!(!specs[3].monitored_by_default);
+        assert!(specs[3].monitored_by_default);
     }
 
     #[test]
@@ -12867,28 +12886,60 @@ mod tests {
         assert_eq!(failure.http_status, None);
     }
 
-    #[test]
-    fn a_perplexity_observation_is_never_attempted_and_fails_closed_offline() {
-        // The placeholder's fetch is deliberately offline: if it is ever
-        // invoked (it is gated off by default and not toggleable in the
-        // UI), it answers with a source-absent failure — no network, no
-        // estimated balance.
-        let specs = production_wallets();
-        let perplexity = specs
-            .iter()
-            .find(|spec| spec.id == "perplexity")
-            .expect("perplexity placeholder registered");
-        let outcome = tokio::runtime::Runtime::new()
-            .expect("runtime")
-            .block_on(async { (perplexity.fetch)().await });
-        let failure = outcome.expect_err("the placeholder never resolves");
-        assert_eq!(failure.code, "credential_missing");
-        assert_eq!(
-            wallet_failure_health(&failure),
-            WalletHealth::Unavailable
+    #[tokio::test]
+    async fn a_passive_binary_wallet_publishes_status_and_preserves_observed_at() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let wallet = counting_wallet(
+            "perplexity",
+            "Perplexity",
+            wallet_credential(Some(WALLET_BINDING_A)),
+            calls.clone(),
+            |nth| {
+                let status = if nth == 1 {
+                    wallet::WalletBalanceStatus::PositiveBalance
+                } else {
+                    wallet::WalletBalanceStatus::PaymentRequired
+                };
+                Ok(WalletBalance {
+                    balances: Vec::new(),
+                    available: Some(status == wallet::WalletBalanceStatus::PositiveBalance),
+                    balance_status: Some(status),
+                    observed_at: Some(if nth == 1 {
+                        "2026-12-22T14:55:00.000Z".to_string()
+                    } else {
+                        "2026-12-22T14:58:00.000Z".to_string()
+                    }),
+                    identity: Some("key:a94c".to_string()),
+                    credential_binding: Some(WALLET_BINDING_A.to_string()),
+                })
+            },
         );
-        assert_eq!(failure.http_status, None);
-        assert!(failure.message.contains("Perplexity"));
+        let (core, _clock) = manual_clock_core_with_wallets(vec![], vec![wallet]);
+
+        core.run_cycle().await;
+        let first = &core.snapshot().wallets[0];
+        assert_eq!(first.health, WalletHealth::Live);
+        assert!(first.balances.is_empty());
+        assert_eq!(
+            first.balance_status,
+            Some(wallet::WalletBalanceStatus::PositiveBalance)
+        );
+        assert_eq!(first.checked_at.as_deref(), Some("2026-12-22T14:55:00.000Z"));
+        let wire = serde_json::to_value(first).unwrap();
+        assert_eq!(wire["balanceStatus"], "positive_balance");
+
+        // Passive Perplexity skips the 15-minute network cache, so the very
+        // next cycle picks up a new 402 observation without waiting.
+        core.run_cycle().await;
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        let second = &core.snapshot().wallets[0];
+        assert_eq!(
+            second.balance_status,
+            Some(wallet::WalletBalanceStatus::PaymentRequired)
+        );
+        assert_eq!(second.checked_at.as_deref(), Some("2026-12-22T14:58:00.000Z"));
+        let wire = serde_json::to_value(second).unwrap();
+        assert_eq!(wire["balanceStatus"], "payment_required");
     }
 
     #[tokio::test]

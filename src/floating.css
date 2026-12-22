@@ -962,6 +962,21 @@ html[data-window="floating"] body {
   font-size: 22px;
 }
 
+.fq-wallet-status-text {
+  font-size: 18px;
+  line-height: 1.2;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+}
+
+.fq-wallet-status-text.is-positive {
+  color: var(--green);
+}
+
+.fq-wallet-status-text.is-payment-required {
+  color: var(--red);
+}
+
 .fq-wallet-hint {
   margin: 7px 0 0;
   color: var(--text-dim);
