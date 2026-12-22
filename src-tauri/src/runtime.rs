@@ -2021,13 +2021,15 @@ fn other_production_specs() -> Vec<ProviderSpec> {
 /// The production wallet set. The registry shape lets a later wallet be
 /// added without touching the cycle machinery.
 ///
-/// OpenAI is registered as a disabled-by-default placeholder, not a
-/// collector: the public OpenAI API documents organization usage and cost
-/// endpoints but no prepaid remaining-credit balance endpoint, and billing
-/// pages, browser sessions, and undocumented routes are out of bounds. The
-/// offline fetch below fails closed with a source-absent failure if it is
-/// ever invoked (its monitor default is off, so ordinary cycles never call
-/// it); nothing is estimated, scraped, or presented as a verified balance.
+/// OpenAI and Perplexity are registered as disabled-by-default placeholders,
+/// not collectors: the public OpenAI API documents organization usage and cost
+/// endpoints but no prepaid remaining-credit balance endpoint, and the public
+/// Perplexity API does not expose a prepaid remaining balance endpoint at all.
+/// Billing pages, browser sessions, and undocumented routes are out of bounds.
+/// The offline fetches below fail closed with a source-absent failure if they
+/// are ever invoked (their monitor defaults are off, so ordinary cycles never
+/// call them); nothing is estimated, scraped, or presented as a verified
+/// balance.
 pub fn production_wallets() -> Vec<WalletSpec> {
     vec![
         WalletSpec {
@@ -2066,6 +2068,26 @@ pub fn production_wallets() -> Vec<WalletSpec> {
                     Err(ProviderFailure {
                         code: "credential_missing".to_string(),
                         message: "OpenAI balance monitoring is unavailable: the public OpenAI API exposes usage and cost reporting, not a prepaid remaining balance.".to_string(),
+                        http_status: None,
+                        transient: Some(false),
+                        retry_after_ms: None,
+                        identity: None,
+                        credential_binding: None,
+                        transport_timeout: false,
+                    })
+                })
+            }),
+        },
+        WalletSpec {
+            id: "perplexity",
+            name: "Perplexity",
+            monitored_by_default: false,
+            current_credential_binding: Arc::new(|| None),
+            fetch: Arc::new(|| {
+                Box::pin(async {
+                    Err(ProviderFailure {
+                        code: "credential_missing".to_string(),
+                        message: "Perplexity balance monitoring is unavailable: the public Perplexity API does not expose a prepaid remaining balance endpoint.".to_string(),
                         http_status: None,
                         transient: Some(false),
                         retry_after_ms: None,
@@ -12807,16 +12829,19 @@ mod tests {
     fn the_wallet_registration_carries_both_prepaid_sources() {
         let specs = production_wallets();
         let ids: Vec<&str> = specs.iter().map(|spec| spec.id).collect();
-        assert_eq!(ids, vec!["openrouter", "deepseek", "openai"]);
+        assert_eq!(ids, vec!["openrouter", "deepseek", "openai", "perplexity"]);
         assert_eq!(specs[0].name, "OpenRouter");
         assert_eq!(specs[1].name, "DeepSeek");
         assert_eq!(specs[2].name, "OpenAI");
-        // The plain collectors are monitored by default; the OpenAI
-        // placeholder is a registered, collector-free entry that defaults
-        // to off, so a fresh install never sends it a request.
+        assert_eq!(specs[3].name, "Perplexity");
+        // The plain collectors are monitored by default; the OpenAI and
+        // Perplexity placeholders are registered, collector-free entries
+        // that default to off, so a fresh install never sends them a
+        // request.
         assert!(specs[0].monitored_by_default);
         assert!(specs[1].monitored_by_default);
         assert!(!specs[2].monitored_by_default);
+        assert!(!specs[3].monitored_by_default);
     }
 
     #[test]
@@ -12840,6 +12865,30 @@ mod tests {
             WalletHealth::Unavailable
         );
         assert_eq!(failure.http_status, None);
+    }
+
+    #[test]
+    fn a_perplexity_observation_is_never_attempted_and_fails_closed_offline() {
+        // The placeholder's fetch is deliberately offline: if it is ever
+        // invoked (it is gated off by default and not toggleable in the
+        // UI), it answers with a source-absent failure — no network, no
+        // estimated balance.
+        let specs = production_wallets();
+        let perplexity = specs
+            .iter()
+            .find(|spec| spec.id == "perplexity")
+            .expect("perplexity placeholder registered");
+        let outcome = tokio::runtime::Runtime::new()
+            .expect("runtime")
+            .block_on(async { (perplexity.fetch)().await });
+        let failure = outcome.expect_err("the placeholder never resolves");
+        assert_eq!(failure.code, "credential_missing");
+        assert_eq!(
+            wallet_failure_health(&failure),
+            WalletHealth::Unavailable
+        );
+        assert_eq!(failure.http_status, None);
+        assert!(failure.message.contains("Perplexity"));
     }
 
     #[tokio::test]

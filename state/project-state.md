@@ -8,6 +8,15 @@
 
 ## Current status
 
+- Perplexity API Wallet placeholder (v0.8.48, 2026-12-22): registers
+  `perplexity` in `production_wallets()` and `walletPreferences.ts` as a
+  disabled-by-default placeholder on the same offline, fail-closed contract as
+  OpenAI, with both switches disabled and an explanation in `Settings →
+  Providers & Wallets → API Wallets`. No network polling, credential access,
+  web scraping, or balance estimation is performed. See the
+  [release notes](../docs/release-notes-v0.8.48.md) and
+  [wallet configuration notes](../docs/wallet-configuration-v0.8.17.md).
+
 - Claude native quota CLI trust (v0.8.47 candidate, 2026-12-20): the exact
   2.1.330 size and hash pin is replaced by local-volume, stable file-ID,
   Authenticode, publisher and handle-bound PE version-resource verification
