@@ -1,4 +1,3 @@
-#!/usr/bin/env node
 /**
  * Passive stdio observer wrapper for `@perplexity-ai/mcp-server`.
  *
