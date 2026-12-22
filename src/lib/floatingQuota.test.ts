@@ -1076,6 +1076,11 @@ describe("floating wallet presentation", () => {
       wallet({ id: "openai", name: "OpenAI" }),
     ]);
     expect(openai.state).toBe("paused");
+    // The registered Perplexity placeholder defaults to paused too.
+    const [perplexity] = floatingWalletItems([
+      wallet({ id: "perplexity", name: "Perplexity" }),
+    ]);
+    expect(perplexity.state).toBe("paused");
     // An explicit off flag wins over the live health; an explicit on flag
     // wins over nothing.
     const items = floatingWalletItems(

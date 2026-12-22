@@ -1,8 +1,8 @@
 # Wallet configuration (v0.8.17 feature branch)
 
 Per-wallet configuration for the prepaid API wallets (OpenRouter, DeepSeek,
-and the registered OpenAI placeholder): two independent controls per wallet,
-available in the main window's settings drawer.
+and the registered OpenAI and Perplexity placeholders): two independent
+controls per wallet, available in the main window's settings drawer.
 
 ## The two controls
 
@@ -61,6 +61,13 @@ writes, per the v0.6 settings contract.
   settings row shows both switches disabled with an explanation instead of
   offering a toggle that cannot work. A future documented balance endpoint
   can replace the stub without touching the cycle machinery.
+- Perplexity: **registered as a disabled-by-default placeholder, not a
+  collector**, on the same contract as OpenAI. The public Perplexity API
+  does not expose a prepaid remaining balance endpoint, so no live balance
+  can be shown. The placeholder's fetch is deliberately offline and fails
+  closed with a source-absent failure if it is ever invoked; its settings
+  row shows both switches disabled with an explanation instead of offering
+  a toggle that cannot work.
 
 ## Runtime wiring (for reviewers)
 

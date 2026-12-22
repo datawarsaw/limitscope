@@ -67,6 +67,7 @@ function wallets(): ApiWallet[] {
       balances: [{ currency: 'CNY', amount: 110 }],
     }),
     wallet({ id: 'openai', name: 'OpenAI', health: 'unknown', checkedAt: undefined, balances: undefined }),
+    wallet({ id: 'perplexity', name: 'Perplexity', health: 'unknown', checkedAt: undefined, balances: undefined }),
   ];
 }
 
@@ -107,6 +108,8 @@ describe('wallet preferences', () => {
       'Show DeepSeek in the floating bar',
       'Monitor OpenAI',
       'Show OpenAI in the floating bar',
+      'Monitor Perplexity',
+      'Show Perplexity in the floating bar',
     ]);
   });
 
@@ -140,6 +143,24 @@ describe('wallet preferences', () => {
     }
     expect(group.textContent).toContain(
       'The public OpenAI API exposes usage and cost reporting',
+    );
+  });
+
+  it('disables the Perplexity placeholder and states why', () => {
+    render(<App />);
+    expandDrawer();
+    const group = walletGroup();
+    for (const name of [
+      'Monitor Perplexity',
+      'Show Perplexity in the floating bar',
+    ]) {
+      const el = within(group).getByRole('switch', {
+        name,
+      }) as HTMLInputElement;
+      expect(el.disabled).toBe(true);
+    }
+    expect(group.textContent).toContain(
+      'The public Perplexity API does not expose a prepaid remaining balance endpoint',
     );
   });
 
