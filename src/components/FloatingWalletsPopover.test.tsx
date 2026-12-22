@@ -339,4 +339,50 @@ describe("FloatingWalletsPopover", () => {
     expect(props.onMouseLeave).toHaveBeenCalled();
     expect(props.onFocus).toHaveBeenCalled();
   });
+
+  it("renders minimal green Positive balance and red Payment required without Refresh or technical chrome", async () => {
+    await renderPopover({
+      items: [
+        item(),
+        item({
+          id: "perplexity",
+          name: "Perplexity",
+          state: "healthy",
+          balances: [],
+          balanceStatus: "positive_balance",
+          identity: "key:a94c",
+          statusLabel: null,
+        }),
+      ],
+    });
+    const okEl = dialog().querySelector<HTMLElement>(
+      '[data-wallet-id="perplexity"] .fq-wallet-status-text.is-positive',
+    );
+    expect(okEl).not.toBeNull();
+    expect(okEl!.textContent).toBe("Positive balance");
+    expect(dialog().querySelector(".fq-wallet-refresh")).toBeNull();
+    expect(dialog().textContent).toContain("credential: key:a94c");
+
+    await renderPopover({
+      items: [
+        item(),
+        item({
+          id: "perplexity",
+          name: "Perplexity",
+          state: "healthy",
+          balances: [],
+          balanceStatus: "payment_required",
+          identity: "key:a94c",
+          statusLabel: null,
+        }),
+      ],
+    });
+    const redEl = dialog().querySelector<HTMLElement>(
+      '[data-wallet-id="perplexity"] .fq-wallet-status-text.is-payment-required',
+    );
+    expect(redEl).not.toBeNull();
+    expect(redEl!.textContent).toBe("Payment required");
+    expect(dialog().querySelector(".fq-wallet-refresh")).toBeNull();
+    expect(dialog().querySelector(".fq-popover-error")).toBeNull();
+  });
 });

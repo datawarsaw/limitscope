@@ -402,6 +402,8 @@ async fn fetch_balance_from(
     Ok(WalletBalance {
         balances,
         available,
+        balance_status: None,
+        observed_at: None,
         identity,
         credential_binding: binding,
     })

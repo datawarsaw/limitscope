@@ -1076,11 +1076,41 @@ describe("floating wallet presentation", () => {
       wallet({ id: "openai", name: "OpenAI" }),
     ]);
     expect(openai.state).toBe("paused");
-    // The registered Perplexity placeholder defaults to paused too.
-    const [perplexity] = floatingWalletItems([
-      wallet({ id: "perplexity", name: "Perplexity" }),
+    // The passive Perplexity wallet maps binary balance status without
+    // inventing a dollar amount or altering the shared notch dot.
+    const [perplexityOk, perplexity402] = floatingWalletItems([
+      wallet({
+        id: "perplexity",
+        name: "Perplexity",
+        balances: [],
+        balanceStatus: "positive_balance",
+      }),
+      wallet({
+        id: "perplexity-402",
+        name: "Perplexity",
+        balances: [],
+        balanceStatus: "payment_required",
+      }),
     ]);
-    expect(perplexity.state).toBe("paused");
+    expect(perplexityOk.state).toBe("healthy");
+    expect(perplexityOk.balanceStatus).toBe("positive_balance");
+    expect(perplexityOk.statusLabel).toBeNull();
+    expect(floatingWalletLabel(perplexityOk)).toBe(
+      "Perplexity API wallet, Positive balance",
+    );
+    expect(perplexity402.state).toBe("healthy");
+    expect(perplexity402.balanceStatus).toBe("payment_required");
+    expect(perplexity402.statusLabel).toBeNull();
+    expect(floatingWalletLabel(perplexity402)).toBe(
+      "Perplexity API wallet, Payment required",
+    );
+    // Numeric wallets alone decide the floating bar / notch slot dot.
+    expect(
+      floatingWalletSlotState([
+        floatingWalletItem(wallet()),
+        perplexity402,
+      ]),
+    ).toBe("healthy");
     // An explicit off flag wins over the live health; an explicit on flag
     // wins over nothing.
     const items = floatingWalletItems(

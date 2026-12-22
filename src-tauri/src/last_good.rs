@@ -525,6 +525,7 @@ impl ProviderLastGoodStore {
                     })
                     .collect(),
                 available: persisted.available,
+                balance_status: None,
                 remaining_usd: persisted.remaining_usd,
                 identity: persisted.identity.clone(),
                 credential_binding: persisted.credential_binding.clone(),
@@ -2684,6 +2685,7 @@ mod tests {
                 })
                 .unwrap_or_default(),
             available: None,
+            balance_status: None,
             remaining_usd,
             identity: identity.map(str::to_string),
             credential_binding: binding.map(str::to_string),

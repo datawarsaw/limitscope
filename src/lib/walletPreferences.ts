@@ -13,12 +13,12 @@
  *   keeps being monitored, and a monitored wallet stays displayable with
  *   no other configuration.
  *
- * Identity is always the stable wallet id ("openrouter", "deepseek"),
- * never the display name. An id with no explicit entry falls back to the
- * registry default: real collectors (OpenRouter, DeepSeek) are monitored
- * and visible, so existing users keep today's behavior unchanged. The
- * registered placeholders (OpenAI, Perplexity) default to unmonitored and
- * hidden instead.
+ * Identity is always the stable wallet id ("openrouter", "deepseek",
+ * "perplexity"), never the display name. An id with no explicit entry falls
+ * back to the registry default: active collectors and passive status wallets
+ * (OpenRouter, DeepSeek, Perplexity) are monitored and visible, so existing
+ * users keep today's behavior unchanged. The registered OpenAI placeholder
+ * defaults to unmonitored and hidden instead.
  */
 
 export type WalletPreferences = {
@@ -29,21 +29,20 @@ export type WalletPreferences = {
 };
 
 /**
- * Registry defaults for wallets that are not plain prepaid collectors.
+ * Registry defaults for wallets that are not active collectors or passive
+ * status observers.
  *
- * OpenAI and Perplexity are registered placeholders, not collectors: the
- * public OpenAI API documents organization usage and cost endpoints but no
- * prepaid remaining-credit balance endpoint, and the public Perplexity API
- * does not expose a prepaid remaining balance endpoint at all. Both default
- * to unmonitored and hidden, and the settings drawer states why instead of
- * offering a toggle that cannot work.
+ * OpenAI is a registered placeholder, not a collector: the public OpenAI
+ * API documents organization usage and cost endpoints but no prepaid
+ * remaining-credit balance endpoint. It defaults to unmonitored and hidden,
+ * and the settings drawer states why instead of offering a toggle that
+ * cannot work.
  */
 const WALLET_DEFAULTS: Record<
   string,
   { monitored: boolean; floatingBar: boolean }
 > = {
   openai: { monitored: false, floatingBar: false },
-  perplexity: { monitored: false, floatingBar: false },
 };
 
 const DEFAULT_FOR_KNOWN_WALLET: { monitored: boolean; floatingBar: boolean } =
@@ -68,13 +67,6 @@ export function walletRegistryNote(id: string): string | null {
       "The public OpenAI API exposes usage and cost reporting, not a " +
       "prepaid remaining balance, so LimitScope cannot show a live " +
       "OpenAI balance."
-    );
-  }
-  if (id === "perplexity") {
-    return (
-      "The public Perplexity API does not expose a prepaid remaining " +
-      "balance endpoint, so LimitScope cannot show a live Perplexity " +
-      "balance."
     );
   }
   return null;

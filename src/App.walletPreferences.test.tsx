@@ -122,6 +122,8 @@ describe('wallet preferences', () => {
       'Show OpenRouter in the floating bar',
       'Monitor DeepSeek',
       'Show DeepSeek in the floating bar',
+      'Monitor Perplexity',
+      'Show Perplexity in the floating bar',
     ]) {
       const el = within(group).getByRole('switch', {
         name,
@@ -146,7 +148,7 @@ describe('wallet preferences', () => {
     );
   });
 
-  it('disables the Perplexity placeholder and states why', () => {
+  it('keeps Perplexity switches toggleable as a passive status wallet', () => {
     render(<App />);
     expandDrawer();
     const group = walletGroup();
@@ -157,11 +159,15 @@ describe('wallet preferences', () => {
       const el = within(group).getByRole('switch', {
         name,
       }) as HTMLInputElement;
-      expect(el.disabled).toBe(true);
+      expect(el.disabled).toBe(false);
+      expect(el.checked).toBe(true);
     }
-    expect(group.textContent).toContain(
-      'The public Perplexity API does not expose a prepaid remaining balance endpoint',
+    fireEvent.click(
+      within(group).getByRole('switch', {
+        name: 'Show Perplexity in the floating bar',
+      }),
     );
+    expect(storedWalletPrefs().floatingBar).toEqual({ perplexity: false });
   });
 
   it('turning monitoring off persists without touching floating-bar visibility', () => {

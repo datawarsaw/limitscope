@@ -398,6 +398,8 @@ export type WalletBalance = {
   toppedUp?: number;
 };
 
+export type WalletBalanceStatus = "positive_balance" | "payment_required";
+
 export type ApiWallet = {
   id: string;
   name: string;
@@ -410,6 +412,9 @@ export type ApiWallet = {
   /** The source's own "balance sufficient for API calls" verdict, when it
    * reports one. Absent means the source makes no such claim — never false. */
   available?: boolean;
+  /** Binary balance status for status-only wallets whose provider exposes no
+   * dollar-amount endpoint (Perplexity: "positive_balance" | "payment_required"). */
+  balanceStatus?: WalletBalanceStatus;
   /** The single USD amount, when the wallet holds exactly one balance and
    * that balance is in USD.
    *

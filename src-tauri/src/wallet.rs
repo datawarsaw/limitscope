@@ -32,6 +32,7 @@ use std::path::Path;
 use std::sync::OnceLock;
 use std::time::Duration;
 
+use serde::Serialize;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
@@ -61,18 +62,31 @@ pub struct WalletAmount {
     pub topped_up: Option<f64>,
 }
 
+/// Binary balance status for wallets whose provider exposes no dollar-amount
+/// endpoint (Perplexity: 2xx positive balance vs HTTP 402 payment required).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WalletBalanceStatus {
+    PositiveBalance,
+    PaymentRequired,
+}
+
 /// One successful balance observation, plus the masked identity of the
 /// credential that produced it (used only for last-good retention).
 #[derive(Debug, Clone, PartialEq)]
 pub struct WalletBalance {
     /// The wallet's balances, one entry per currency, in source order.
-    /// Never empty for a successful observation: a wallet with no amount
-    /// to state is a failed observation, not an empty balance.
+    /// Empty only for status-only wallets (`balance_status.is_some()`).
     pub balances: Vec<WalletAmount>,
     /// The source's own "balance sufficient for API calls" verdict, when it
-    /// reports one (DeepSeek's `is_available`). Absent means the source
-    /// makes no such claim — never `false`.
+    /// reports one (DeepSeek's `is_available`, Perplexity passive status).
+    /// Absent means the source makes no such claim — never `false`.
     pub available: Option<bool>,
+    /// Binary balance status when the wallet has no numeric amount endpoint.
+    pub balance_status: Option<WalletBalanceStatus>,
+    /// Optional source-reported RFC-3339 observation timestamp (used by
+    /// passive local readers so the card shows the actual call time).
+    pub observed_at: Option<String>,
     /// Display-safe masked tail (`key:1234`). Never used as an isolation
     /// boundary: short suffixes collide.
     pub identity: Option<String>,
@@ -366,6 +380,8 @@ async fn fetch_credits_from(
             topped_up: None,
         }],
         available: None,
+        balance_status: None,
+        observed_at: None,
         identity,
         credential_binding: binding,
     })
@@ -416,6 +432,8 @@ pub(crate) mod tests {
                 topped_up: None,
             }],
             available: None,
+            balance_status: None,
+            observed_at: None,
             identity: None,
             credential_binding: None,
         }
@@ -732,6 +750,8 @@ pub(crate) mod tests {
                 topped_up: None,
             }],
             available: None,
+            balance_status: None,
+            observed_at: None,
             identity: opencode_go::key_tail("short").map(|tail| format!("key:{tail}")),
             credential_binding: None,
         };
