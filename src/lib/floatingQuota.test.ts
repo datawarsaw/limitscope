@@ -778,6 +778,77 @@ describe("floating primary quota selection", () => {
     ).toBe("Weekly A");
   });
 
+  it("prefers the first tied window with a usable resetAt so number, label, and countdown agree (MIC-310)", () => {
+    // No designated label matches; both weekly windows tie at the longest
+    // declared period. The first tied window carries no resetAt, the second
+    // does — the headline, its identity, and the countdown must all describe
+    // the second window, not split across two.
+    const items = floatingQuotaItems([
+      usage("opencode-go", [
+        limit("Weekly A", 43.05),
+        limit("Weekly B", 38.19, "2026-10-07T15:25:06.000Z"),
+        limit("5-hour", 90, "2026-09-28T14:00:00.000Z"),
+      ]),
+    ]);
+
+    expect(items[0].percent).toBe(38);
+    expect(items[0].windowLabel).toBe("Weekly B");
+    expect(items[0].resetAt).toBe("2026-10-07T15:25:06.000Z");
+    expect(items[0].primaryReset).toEqual({
+      label: "Weekly B",
+      resetAt: "2026-10-07T15:25:06.000Z",
+    });
+  });
+
+  it("keeps the first tied window when it already has the usable resetAt, and ignores unparseable ones", () => {
+    // First tied window has a usable resetAt: later ties never displace it.
+    expect(
+      floatingPrimaryWindow(
+        usage("zai", [limit("Weekly A", 10, RESET_AT), limit("Weekly B", 90)]),
+      )?.label,
+    ).toBe("Weekly A");
+    // An unparseable resetAt is not usable: the tie moves to the window
+    // that carries a parseable one.
+    expect(
+      floatingPrimaryWindow(
+        usage("zai", [
+          limit("Weekly A", 10, "not-a-timestamp"),
+          limit("Weekly B", 90, RESET_AT),
+        ]),
+      )?.label,
+    ).toBe("Weekly B");
+  });
+
+  it("keeps the designated window for an errored provider with retained windows, not the most depleted one", () => {
+    // The runtime retains last-good windows on an error; the floating bar
+    // still answers with the provider's designated long-term window, never
+    // the most depleted retained one.
+    const items = floatingQuotaItems([
+      usage(
+        "openai-codex",
+        [
+          limit("5-hour", 97, "2026-09-28T14:00:00.000Z"),
+          limit("Weekly", 30, "2026-10-04T18:24:00.000Z"),
+        ],
+        {
+          status: "error",
+          health: "error",
+          error: "Refresh failed: fixture",
+          errorHttpStatus: 429,
+        },
+      ),
+    ]);
+
+    expect(items[0].state).toBe("error");
+    expect(items[0].percent).toBe(30);
+    expect(items[0].windowLabel).toBe("Weekly");
+    expect(items[0].resetAt).toBe("2026-10-04T18:24:00.000Z");
+    expect(items[0].primaryReset).toEqual({
+      label: "Weekly",
+      resetAt: "2026-10-04T18:24:00.000Z",
+    });
+  });
+
   it("matches the designated label case-insensitively after trimming", () => {
     expect(
       floatingPrimaryWindow(usage("zai", [limit("5-hour", 90), limit("  weekly  ", 50)]))

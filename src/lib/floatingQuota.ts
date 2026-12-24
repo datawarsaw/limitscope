@@ -538,6 +538,13 @@ function isPreferredLabel(
   return preferred.some((candidate) => candidate.toLowerCase() === normalized);
 }
 
+/** A resetAt the countdown can actually use: present and parseable. */
+function hasUsableResetAt(limit: LimitWindow): boolean {
+  return (
+    typeof limit.resetAt === "string" && !Number.isNaN(Date.parse(limit.resetAt))
+  );
+}
+
 /**
  * The floating bar's primary quota window, deterministic per snapshot:
  *
@@ -545,8 +552,12 @@ function isPreferredLabel(
  *    first match in provider order. Antigravity's families stay separate
  *    here: "Gemini Weekly" is the primary even when the Claude family's
  *    windows report heavier usage — never a max across families.
- * 2. Otherwise the usable window whose declared period is longest, ties kept
- *    in provider order — the closest stand-in for the designated budget.
+ * 2. Otherwise the usable window whose declared period is longest. Ties
+ *    keep provider order, except that the first tied window with a usable
+ *    (parseable) resetAt wins (MIC-310): the headline number, its identity,
+ *    and the countdown must describe one window that can actually count
+ *    down. When no tied window has a usable resetAt, the first tied window
+ *    stays.
  * 3. Malformed windows are ignored throughout (isUsableQuotaWindow), and
  *    percentages are never averaged or combined across windows.
  *
@@ -571,6 +582,17 @@ export function floatingPrimaryWindow(
     if (period > fallbackPeriod) {
       fallback = limit;
       fallbackPeriod = period;
+    } else if (
+      period === fallbackPeriod &&
+      fallback !== undefined &&
+      !hasUsableResetAt(fallback) &&
+      hasUsableResetAt(limit)
+    ) {
+      // Tie at the longest declared period: prefer the first window in
+      // provider order that carries a usable resetAt (MIC-310). Once the
+      // fallback has one, later ties keep it; when no tied window has one,
+      // the first tied window stays.
+      fallback = limit;
     }
   }
   return fallback;
