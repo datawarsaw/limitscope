@@ -27,5 +27,8 @@ Visibility settings still allow monitoring to continue in the background.
 
 ## Known limitations
 
+- Turning Claude Code off hides its controls. An explicit CLI action already requested can still run.
+- A refresh finishing at the instant a tool is turned off may affect its cached reading or retry delay when it is turned back on.
+
 Browser fixtures and automated tests do not verify live provider responses,
 interactive sign-in, Windows notification delivery or installer upgrades.

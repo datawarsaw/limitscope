@@ -740,7 +740,7 @@ function buildFixtures(): Record<string, DevFixture> {
       disabledProviderIds: name === "tools-off" ? fixture.usages.map(u => u.id)
         : name === "settings-connections" ? ["zai"] : undefined,
       wallets:
-        name === "floating-two-accounts" || name === "floating-paused-account"
+        name === "tools-off" || name === "floating-two-accounts" || name === "floating-paused-account"
           ? [openRouter]
           : name === "floating-perplexity-positive"
             ? [

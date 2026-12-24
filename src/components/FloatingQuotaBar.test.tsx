@@ -467,6 +467,13 @@ function wallet(extra: Partial<FloatingWalletItem> = {}): FloatingWalletItem {
 }
 
 describe("FloatingQuotaBar wallet slot", () => {
+  it("reserves the provider space before a visible wallet when all tools are off", async () => {
+    await renderBar({ items: [], wallets: [wallet()], allToolsOff: true, loading: true });
+    const empty = container.querySelector(".fq-shell .fq-empty")!;
+    expect(empty.textContent).toBe("All tools off");
+    expect(empty.nextElementSibling?.getAttribute("data-wallet-id")).toBe("api-wallets");
+  });
+
   it("renders the wallet after every provider as one fixed slot", async () => {
     await renderBar({ items: [HEALTHY, UNAVAILABLE], wallets: [wallet()] });
     const shell = container.querySelector(".fq-shell")!;

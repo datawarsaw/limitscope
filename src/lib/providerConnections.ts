@@ -279,7 +279,7 @@ function codexGuidance(state: ConnectionState, codex: CodexGuidanceInput): strin
   return [
     folder,
     `Confirm that this folder is different from ${codex.otherName}'s Codex home before signing in.`,
-    "Use Re-login where it is offered under OpenAI / Codex accounts below. Otherwise, in a new PowerShell window, set CODEX_HOME to the confirmed folder and run codex login --device-auth with the intended account.",
+    "Use Re-login in Tools when offered. Otherwise, in a new PowerShell window, set CODEX_HOME to the confirmed folder and run codex login --device-auth with the intended account.",
   ];
 }
 

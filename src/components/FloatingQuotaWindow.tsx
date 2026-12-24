@@ -452,6 +452,7 @@ export function FloatingQuotaWindow() {
       walletBusy={walletRefreshing}
       onRefreshWallet={refreshWallet}
       loading={loading}
+      allToolsOff={allUsages.length > 0 && usages.length === 0}
       now={now}
       detailId={cardDetail?.id ?? null}
       pinned={cardDetail?.pinned ?? false}

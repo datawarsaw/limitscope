@@ -344,6 +344,8 @@ html[data-window="floating"] body {
   cursor: pointer;
 }
 
+.fq-grip + .fq-wallet { margin-inline-start: auto; }
+
 /* The wallet follows the last provider, so it carries the same hairline a
    provider segment uses to separate itself from the one before it. */
 .fq-item + .fq-wallet::before {
@@ -468,6 +470,7 @@ html[data-window="floating"] body {
 }
 
 .fq-empty {
+  flex: 1 1 auto;
   margin: 0;
   align-self: center;
   padding: 0 12px;

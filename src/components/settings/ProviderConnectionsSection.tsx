@@ -1,3 +1,4 @@
+import { useLayoutEffect, useRef } from "react";
 import { CodexReloginControl } from "../CodexReloginControl";
 import { isCodexAuthExpired } from "../../lib/codexAccountRelogin";
 import type { CodexAccountReloginController } from "../../hooks/useCodexAccountRelogin";
@@ -142,12 +143,27 @@ export function ProviderConnectionsSection({
   const off = rows.filter(isOff);
   const active = rows.filter(row => !isOff(row));
 
+  // A successful switch moves the row between lists. Restore keyboard
+  // focus only if the removed switch still owned it when the reply arrived.
+  const pendingFocus = useRef<HTMLInputElement | null>(null);
+  const offSummary = useRef<HTMLElement>(null);
+  useLayoutEffect(() => {
+    const previous = pendingFocus.current;
+    if (!previous || previous.isConnected) return;
+    pendingFocus.current = null;
+    if (document.activeElement !== document.body) return;
+    const next = document.getElementById(previous.id);
+    const group = next?.closest("details");
+    (group && !group.open ? offSummary.current : next)?.focus();
+  });
+
   function renderRow(row: ConnectionRow) {
     const account = codexAccounts.find(a => a.accountId === row.key);
     const usage = usages.find(u => u.id === row.key);
     const off = isOff(row);
     const checked = account?.monitored ?? !off;
-    const presentation = account && !checked ? absentAccountPresentation("paused") : row.presentation;
+    const presentation = account && !checked && row.presentation.state !== "setup"
+      ? absentAccountPresentation("paused") : row.presentation;
     const headingId = `connection-${row.key.replace(/[^a-z0-9-]/gi, "-")}`;
     const age = row.sourceLine.match(/\(([^()]+ ago)\)$/)?.[1];
     const action = !off && connectionNeedsAction(presentation.state);
@@ -163,14 +179,17 @@ export function ProviderConnectionsSection({
             </>
           )}
           <label className="provider-prefs-visibility">
-            <input type="checkbox" role="switch"
+            <input id={headingId + "-switch"} type="checkbox" role="switch"
               aria-label={account ? "Monitor the " + codexDisplayName(account) + " OpenAI / Codex account" : "Monitor " + row.name}
               checked={checked}
               disabled={isCodexProviderId(row.key) && !account}
               onChange={event => {
                 const monitored = event.target.checked;
                 if (account) setCodexAccount?.(row.key, { monitored });
-                else setProviderMonitored?.(row.key, monitored);
+                else {
+                  pendingFocus.current = event.currentTarget;
+                  setProviderMonitored?.(row.key, monitored);
+                }
               }}
             />
           </label>
@@ -198,7 +217,7 @@ export function ProviderConnectionsSection({
       <ul className="providers-prefs-list provider-connections-list">{active.map(renderRow)}</ul>
       {off.length > 0 && (
         <details className="tools-off">
-          <summary>Turned off ({off.length})</summary>
+          <summary ref={offSummary}>Turned off ({off.length})</summary>
           <ul className="providers-prefs-list">{off.map(renderRow)}</ul>
         </details>
       )}

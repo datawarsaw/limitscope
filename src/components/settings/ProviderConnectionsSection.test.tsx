@@ -116,6 +116,38 @@ describe("ProviderConnectionsSection", () => {
     expect(setProviderMonitored).toHaveBeenCalledTimes(1);
   });
 
+  it("keeps setup help for a paused account without its own home", () => {
+    renderSection({ usages: [mainLive], codexAccounts: [
+      ACCOUNTS[0], { ...ACCOUNTS[1], codexHome: "", monitored: false },
+    ] });
+    const account = row("Codex · CoWork");
+    expect(account.dataset.state).toBe("setup");
+    expect(account.textContent).toContain("Set a separate Codex home");
+  });
+
+  it("points Codex guidance to Re-login in Tools", () => {
+    renderSection();
+    expect(row("Codex · CoWork").textContent).toContain("Use Re-login in Tools");
+  });
+
+  it("restores keyboard focus when a tool changes lists in either direction", async () => {
+    const user = userEvent.setup();
+    const section = (enabledIds: string[]) => (
+      <ProviderConnectionsSection usages={[mistralMissing]} codexAccounts={[]}
+        now={NOW} enabledIds={enabledIds} setProviderMonitored={vi.fn()} />
+    );
+    const view = render(section(["mistral"]));
+    await user.tab();
+    await user.keyboard(" ");
+    view.rerender(section([]));
+    expect(document.activeElement).toBe(screen.getByText("Turned off (1)"));
+    await user.click(screen.getByText("Turned off (1)"));
+    await user.tab();
+    await user.keyboard(" ");
+    view.rerender(section(["mistral"]));
+    expect(document.activeElement).toBe(screen.getByRole("switch"));
+  });
+
   it("never renders account attribution or identity material", () => {
     renderSection();
     const text = document.body.textContent ?? "";
