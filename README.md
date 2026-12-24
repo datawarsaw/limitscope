@@ -4,11 +4,9 @@ LimitScope is a Windows 11 tray app that brings AI provider quota windows into o
 
 ![LimitScope Windows app showing provider quota monitoring](docs/assets/limitscope-hero.png)
 
-> **Early access · Windows 11 · stable release v0.8.6**
+> **Early access · Windows 11**
 >
 > LimitScope was previously developed under working name **Rate Limits**; the technical package and crate name remains `rate-limits`.
->
-> This checkout includes source changes made after the public `v0.8.6` release. The ZCode reset-card row below describes the current source and is not included in the `v0.8.6` installer.
 
 ## Why LimitScope
 
@@ -31,19 +29,24 @@ AI coding tools keep usage limits in different apps and local credential stores.
 | OpenCode Go | Existing OpenCode or OpenCodex local credentials and OpenCode Go usage endpoint | Live | Reads the existing key; does not create or change it. |
 | Google Antigravity | Google quota endpoint using the existing local login; local plugin cache as fallback | Live-first, cached fallback | Cache age is surfaced; stale cache is not represented as live data. |
 | Grok (xAI) | Existing local Grok CLI or supported OpenCode credentials and xAI usage endpoint | Live | Refresh is cadence-limited and may serve a recent in-memory result. |
+| Claude Code | Local statusLine snapshot | Passive, with optional manual native quota read | Native reads require a trusted Claude Code executable on Windows. |
+| Mistral | Mistral billing API with the local Vibe credential | Live | Shows Vibe and API budgets separately. |
+| Qwen Token Plan | Bailian CLI with an existing console login | CLI | Monthly quota for the international plan. |
+| MiniMax Token Plan | MiniMax subscription quota endpoint | Live | Uses the existing Coding Plan session or subscription key. |
+| OpenDesign | Signed-in Plan & balance page in Chrome via Windows UI Automation | Manual | Open the page before refreshing OpenDesign in Status. |
 | ZCode reset cards | Existing local ZCode credentials and the read-only reset-status endpoint | Live, supplementary read | Independent of Z.ai quota success; does not spend or modify cards. |
 
 Codex reset credits are parsed from the Codex usage response and are shown only when available and fresh. Both reset features are supplemental observations, not separate quota providers.
 
-OpenDesign Go quota is available as a manual companion card, not a provider. It reads the 5-hour and 7-day remaining shares from the signed-in OpenDesign page in Chrome through Windows UI Automation, only when you press Refresh. Chrome must already show an authenticated Plan & balance page; the card is not part of the automatic provider scan, the provider rail, or the pay-as-you-go wallet.
+Choose tools under **Settings → Providers & Wallets → Tools**. Qwen Token Plan, MiniMax Token Plan and Z.ai start off. Turning off a tool stops collection and keeps its history. Paused Codex accounts stay visible. Hiding a tool only changes where it appears.
 
-Claude is not a supported provider. The repository contains discovery work, but Claude is not registered in the application runtime. Provider endpoints and local storage formats are unofficial and may change; check the app's status and error details if a provider changes its interface.
+Provider endpoints and local storage formats are unofficial and may change; check the app's status and error details if a provider changes its interface.
 
 ## Privacy & security
 
 - Provider credentials are discovered from supported local credential stores and used inside the Rust backend. The webview receives normalized quota data, not raw credentials.
 - LimitScope does not upload credentials to a LimitScope-operated service. Provider requests go to the relevant provider; update checks go to GitHub's public release companion.
-- LimitScope reads provider credentials and local provider caches. It does not create, rotate, refresh, or edit those credentials or provider-owned cache files.
+- LimitScope reads provider credentials and local provider caches. For an expired Codex session, you can start the official Codex CLI sign-in for the selected account. The CLI manages its own login files.
 - Credential-bearing requests refuse redirects for the adapters that enforce this policy. This is defense in depth, not a guarantee against every provider, operating-system, or network threat.
 - Known credential values are scrubbed from provider error messages before they reach the interface. Diagnostics and exports apply additional redaction, but users should review an export before sharing it.
 - LimitScope does not persist provider credentials. It does persist app-owned settings and quota/history data locally; these can be managed in Settings.
