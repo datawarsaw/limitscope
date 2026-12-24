@@ -89,15 +89,63 @@ describe("ProviderConnectionsSection", () => {
     const cowork = row("Codex · CoWork");
     expect(main.dataset.state).toBe("connected");
     expect(within(main).getByText("Connected")).toBeTruthy();
-    expect(within(main).getByText(/^Verified .+ \(1m ago\)$/)).toBeTruthy();
+    expect(within(main).getByTitle(/^Verified .+ \(1m ago\)$/)).toBeTruthy();
     expect(cowork.dataset.state).toBe("auth");
     expect(within(cowork).getByText("Sign-in expired")).toBeTruthy();
-    expect(within(cowork).getByText(/^Showing last good data from .+ \(4h ago\)$/)).toBeTruthy();
-    // Guidance opens only where action is needed.
-    expect(main.querySelector("details")?.open).toBe(false);
-    expect(cowork.querySelector("details")?.open).toBe(true);
+    expect(within(cowork).getByTitle(/^Showing last good data from .+ \(4h ago\)$/)).toBeTruthy();
+    expect(main.querySelector("details")).toBeNull();
+    expect(main.querySelector("p")).toBeNull();
+    expect(cowork.querySelector("details")?.open).toBe(false);
     expect(cowork.textContent).toContain("C:\\codex-home-second");
-    expect(main.textContent).toContain("%USERPROFILE%\\.codex");
+    expect(main.textContent).not.toContain("%USERPROFILE%\\.codex");
+  });
+
+  it("groups off tools without warnings and routes the two kinds of switch separately", async () => {
+    const setProviderMonitored = vi.fn();
+    const setCodexAccount = vi.fn();
+    const user = userEvent.setup();
+    renderSection({ enabledIds: [], setProviderMonitored, setCodexAccount });
+    const summary = screen.getByText("Turned off (1)");
+    expect(summary.closest("details")?.open).toBe(false);
+    await user.click(summary);
+    expect(row("Mistral").textContent).toBe("Mistral");
+    await user.click(screen.getByRole("switch", { name: "Monitor Mistral" }));
+    expect(setProviderMonitored).toHaveBeenCalledWith("mistral", true);
+    await user.click(within(row("Codex · Main")).getByRole("switch"));
+    expect(setCodexAccount).toHaveBeenCalledWith("openai-codex", { monitored: false });
+    expect(setProviderMonitored).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps setup help for a paused account without its own home", () => {
+    renderSection({ usages: [mainLive], codexAccounts: [
+      ACCOUNTS[0], { ...ACCOUNTS[1], codexHome: "", monitored: false },
+    ] });
+    const account = row("Codex · CoWork");
+    expect(account.dataset.state).toBe("setup");
+    expect(account.textContent).toContain("Set a separate Codex home");
+  });
+
+  it("points Codex guidance to Re-login in Tools", () => {
+    renderSection();
+    expect(row("Codex · CoWork").textContent).toContain("Use Re-login in Tools");
+  });
+
+  it("restores keyboard focus when a tool changes lists in either direction", async () => {
+    const user = userEvent.setup();
+    const section = (enabledIds: string[]) => (
+      <ProviderConnectionsSection usages={[mistralMissing]} codexAccounts={[]}
+        now={NOW} enabledIds={enabledIds} setProviderMonitored={vi.fn()} />
+    );
+    const view = render(section(["mistral"]));
+    await user.tab();
+    await user.keyboard(" ");
+    view.rerender(section([]));
+    expect(document.activeElement).toBe(screen.getByText("Turned off (1)"));
+    await user.click(screen.getByText("Turned off (1)"));
+    await user.tab();
+    await user.keyboard(" ");
+    view.rerender(section(["mistral"]));
+    expect(document.activeElement).toBe(screen.getByRole("switch"));
   });
 
   it("never renders account attribution or identity material", () => {
@@ -111,7 +159,7 @@ describe("ProviderConnectionsSection", () => {
     renderSection();
     const mistral = row("Mistral");
     expect(within(mistral).getByText("Setup needed")).toBeTruthy();
-    expect(mistral.querySelector("details")?.open).toBe(true);
+    expect(mistral.querySelector("details")?.open).toBe(false);
     expect(mistral.textContent).toContain("ai.mistral.vibe");
   });
 
@@ -128,14 +176,19 @@ describe("ProviderConnectionsSection", () => {
     expect(within(cowork).queryByRole("button", { name: /Copy/ })).toBeNull();
   });
 
-  it("exposes native help disclosures and directs refresh to the existing toolbar", async () => {
+  it("tabs to help and opens it without invoking a refresh or login", async () => {
     const user = userEvent.setup();
     renderSection();
-    const main = row("Codex · Main");
-    const summary = within(main).getByText("How to connect Codex · Main");
+    const cowork = row("Codex · CoWork");
+    const summary = within(cowork).getByText("How to fix");
+    await user.tab();
+    expect(document.activeElement).toBe(within(row("Codex · Main")).getByRole("switch"));
+    await user.tab();
+    expect(document.activeElement).toBe(within(cowork).getByRole("switch"));
     await user.tab();
     expect(document.activeElement).toBe(summary);
-    expect(screen.getByText(/use Refresh in the toolbar/)).toBeTruthy();
+    await user.click(summary);
+    expect(cowork.querySelector("details")?.open).toBe(true);
     expect(screen.queryByRole("button")).toBeNull();
     expect(tauri.invoke).not.toHaveBeenCalled();
   });

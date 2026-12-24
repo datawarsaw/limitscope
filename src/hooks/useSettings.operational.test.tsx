@@ -30,6 +30,23 @@ beforeEach(() => {
   });
 });
 afterEach(() => { cleanup(); localStorage.clear(); mock.listeners.clear(); delete (window as any).__TAURI_INTERNALS__; });
+it("projects tool events into both windows without writing a local copy", async () => {
+  const main = renderHook(useSettings);
+  const floating = renderHook(useSettings);
+  await waitFor(() => expect(mock.listeners.size).toBe(2));
+  act(() => {
+    for (const listener of mock.listeners) {
+      listener({payload: {...persisted, revision: 3, providerMonitored: { grok: false }}});
+      listener({payload: {...persisted, revision: 2, providerMonitored: { grok: true }}});
+    }
+  });
+  for (const view of [main, floating]) {
+    expect(view.result.current.providerMonitored).toEqual({ grok: false });
+    expect(view.result.current.settings).not.toHaveProperty("providerMonitored");
+  }
+  expect(mock.invoke.mock.calls.some(([name]) => name === "set_provider_monitoring")).toBe(false);
+});
+
 it("preserves disabled monitoring with missing storage and synchronizes both windows", async () => {
   const main = renderHook(useSettings);
   const floating = renderHook(useSettings);

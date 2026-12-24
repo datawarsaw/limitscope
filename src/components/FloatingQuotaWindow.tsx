@@ -11,6 +11,7 @@ import {
   type FloatingOverlay,
 } from "../lib/floatingQuota";
 import { isWalletInFloatingBar } from "../lib/walletPreferences";
+import { monitoredTools } from "../lib/monitoredTools";
 import { orderVisibleProviders } from "../lib/providerPreferences";
 import {
   attachMonitorRecovery,
@@ -74,19 +75,21 @@ export function FloatingQuotaWindow() {
     import.meta.env.DEV && typeof window !== "undefined"
       ? readDevFixture(window.location.search)
       : null;
-  const { settings } = useSettings();
+  const { settings, providerMonitored } = useSettings();
   // The floating window is a read-only view: it never writes a preference, so
   // it cannot push a stale cadence into the shared runtime and race the
   // window that owns preference editing.
   const {
     usages: runtimeUsages,
+    disabledProviderIds,
     wallets: runtimeWallets,
     loading,
     refresh,
     refreshWallet,
     walletRefreshing = false,
   } = useProviderUsage();
-  const usages = devFixture?.usages ?? runtimeUsages;
+  const allUsages = devFixture?.usages ?? runtimeUsages;
+  const usages = monitoredTools(allUsages, providerMonitored, devFixture?.disabledProviderIds ?? disabledProviderIds);
   // Wallets are an independent snapshot collection: hidden-provider
   // preferences never filter them, and an older runtime without the field
   // simply yields an empty list. Their own preferences do apply: floating-bar
@@ -283,6 +286,13 @@ export function FloatingQuotaWindow() {
     [beginExit, cancelExit],
   );
 
+  // A removed provider cannot keep a pinned, empty overlay open.
+  const detailRemoved = detail !== null && allUsages.some(u => u.id === detail.id)
+    && !usages.some(u => u.id === detail.id);
+  useEffect(() => {
+    if (detailRemoved) closeDetail(false);
+  }, [detailRemoved, closeDetail]);
+
   const dismiss = useCallback(() => {
     clearLeave();
     closeDetail(false);
@@ -442,6 +452,7 @@ export function FloatingQuotaWindow() {
       walletBusy={walletRefreshing}
       onRefreshWallet={refreshWallet}
       loading={loading}
+      allToolsOff={allUsages.length > 0 && usages.length === 0}
       now={now}
       detailId={cardDetail?.id ?? null}
       pinned={cardDetail?.pinned ?? false}

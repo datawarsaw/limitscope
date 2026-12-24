@@ -439,6 +439,7 @@ export type ApiWallet = {
  * harmless without a diff protocol.
  */
 export type RuntimeSnapshot = {
+  disabledProviderIds?: string[];
   seq: number;
   providers: ProviderUsage[];
   /**

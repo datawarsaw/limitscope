@@ -18,8 +18,9 @@
 //! - recovery semantics (v0.6): a RECOVERY notification fires when a
 //!   previously constrained window (previous reset cycle peak >= 80%)
 //!   enters a genuinely new reset cycle (previous valid `resetAt`, new
-//!   valid `resetAt`, new different and later) and current usage is
-//!   below 80%. Usage drops without a `resetAt` transition never notify;
+//!   valid `resetAt`, new later, and the transition is not a same-cycle
+//!   rolling or jitter move as defined under re-arm below) and current usage
+//!   is below 80%. Usage drops without a `resetAt` transition never notify;
 //!   undatable windows (missing/invalid `resetAt`) never recover. One
 //!   recovery maximum per provider + account + window + new reset cycle;
 //! - identity: state is keyed by the logical quota window
@@ -31,10 +32,14 @@
 //!   (`key:3456`, `xai:<id>`); no credential or token material is ever
 //!   stored or shown;
 //! - reset-cycle re-arm: fired thresholds re-arm only when the window
-//!   reports a new, valid, different `resetAt` (a new cycle). Recovery
-//!   additionally requires the new `resetAt` to be later than the previous
-//!   valid one. A window without a usable `resetAt` is undatable and never
-//!   re-arms — no time-of-day guessing, no usage-drop heuristics;
+//!   reports a genuinely new cycle. A changed, valid `resetAt` is treated as
+//!   the same cycle within 60s of its opening reset time in either direction.
+//!   Larger forward moves also stay in that cycle while the opening reset
+//!   is still ahead (60s clock slack) and usage has fallen at most 5 points
+//!   since the last sample. Rolling observations advance the peak without
+//!   moving the anchor. Alerts show the latest usable reset time instead.
+//!   Other changes re-arm thresholds. Only forward transitions can recover.
+//!   Undatable windows never re-arm by time or usage alone.
 //! - eligibility: notifications require a usable current observation, using
 //!   exactly the history store's recording rules
 //!   (`history::observations_from_usages`): failed, stale, errored
@@ -145,7 +150,8 @@ struct WindowState {
     account: Option<String>,
     window_label: String,
     /// Canonical `resetAt` of the cycle these `fired` marks belong to.
-    /// `None` (or an unparseable stored value) means undatable: no re-arm.
+    /// This anchor stays fixed across rolling and jitter observations. `None` (or an unparseable stored value) means
+    /// undatable: no re-arm.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     reset_at: Option<String>,
     /// Last actual observed usage — the crossing baseline.
@@ -335,12 +341,18 @@ impl NotificationLane {
                     });
 
                 // ---- reset-cycle tracking ----
-                // Threshold re-arm keeps its v0.5 rule: any new, valid,
-                // different `resetAt` is a new cycle (fired marks void, first
-                // observation becomes baseline). Recovery additionally needs
-                // forward evidence (new later than previous valid) plus a
-                // constrained previous peak; both are captured here so a
-                // later drop in the same new cycle can still recover.
+                // A changed, valid `resetAt` is a genuinely new cycle only
+                // when the evidence says the window actually reset. A move
+                // within the 60s jitter tolerance (either direction), or a
+                // forward roll whose opening resetAt has not yet passed at
+                // this evaluation time (60s of clock slack) while usage did
+                // not drop by more than 5 points from the last baseline, is
+                // the SAME cycle — typically a rolling window re-anchoring
+                // `now + window` on every sample. Same cycle: keep the anchor
+                // and advance the peak, but keep the fired marks, the
+                // crossing baseline, and the recovery evidence. Anything
+                // else re-arms as before; recovery additionally needs the
+                // forward transition captured here.
                 let new_reset_ms = parse_epoch_ms(observation.reset_at.as_deref());
                 let current_reset_ms = entry
                     .reset_at
@@ -353,33 +365,54 @@ impl NotificationLane {
                     && entry.fired.is_empty();
                 // True only when this very observation carries a forward
                 // reset transition (previous valid, new valid, different and
-                // later). Recovery is evaluated ONLY here — never on later
-                // drops in the same cycle (no usage-drop heuristic).
+                // later, and not a same-cycle roll). Recovery is evaluated
+                // ONLY here — never on later drops in the same cycle (no
+                // usage-drop heuristic).
                 let mut just_reset_forward = false;
                 if let Some(new_reset) = new_reset_ms {
                     match current_reset_ms {
                         Some(current) if current != new_reset => {
-                            if new_reset > current {
-                                // Genuine forward reset: remember the
-                                // just-ended cycle peak (falling back to the
-                                // last baseline for pre-v0.6 state that never
-                                // tracked peaks) as recovery evidence.
-                                let ended_peak = entry.cycle_peak.or(entry.last_percent);
-                                entry.prev_peak = ended_peak;
-                                entry.prev_reset_at = entry.reset_at.clone();
-                                just_reset_forward = true;
+                            let move_ms = new_reset.saturating_sub(current);
+                            let within_jitter = move_ms.unsigned_abs() <= 60_000;
+                            // The drop check needs the previous observed
+                            // usage; without a baseline the move keeps the
+                            // old re-arm behaviour (fail closed).
+                            let rolling_forward = new_reset > current
+                                && current > now_ms.saturating_add(60_000)
+                                && matches!(entry.last_percent, Some(last) if observation.used_percent >= last - 5.0);
+                            if within_jitter || rolling_forward {
+                                // Moving the anchor here would postpone re-arm forever.
+                                entry.cycle_peak = Some(
+                                    entry
+                                        .cycle_peak
+                                        .map_or(observation.used_percent, |peak| {
+                                            peak.max(observation.used_percent)
+                                        }),
+                                );
+                                changed = true;
                             } else {
-                                // Backward reset (clock skew): keep threshold
-                                // re-arm but void recovery evidence — a new
-                                // cycle must be later, never earlier.
-                                entry.prev_peak = None;
-                                entry.prev_reset_at = None;
+                                if new_reset > current {
+                                    // Genuine forward reset: remember the
+                                    // just-ended cycle peak (falling back to the
+                                    // last baseline for pre-v0.6 state that never
+                                    // tracked peaks) as recovery evidence.
+                                    let ended_peak = entry.cycle_peak.or(entry.last_percent);
+                                    entry.prev_peak = ended_peak;
+                                    entry.prev_reset_at = entry.reset_at.clone();
+                                    just_reset_forward = true;
+                                } else {
+                                    // Backward reset (clock skew): keep threshold
+                                    // re-arm but void recovery evidence — a new
+                                    // cycle must be later, never earlier.
+                                    entry.prev_peak = None;
+                                    entry.prev_reset_at = None;
+                                }
+                                entry.fired.clear();
+                                entry.last_percent = None;
+                                entry.reset_at = Some(canonical_timestamp(new_reset));
+                                entry.cycle_peak = Some(observation.used_percent);
+                                changed = true;
                             }
-                            entry.fired.clear();
-                            entry.last_percent = None;
-                            entry.reset_at = Some(canonical_timestamp(new_reset));
-                            entry.cycle_peak = Some(observation.used_percent);
-                            changed = true;
                         }
                         None => {
                             // First observation or undatable -> datable. No
@@ -419,6 +452,9 @@ impl NotificationLane {
                     );
                 }
 
+                let display_reset = || new_reset_ms.map(canonical_timestamp)
+                    .or_else(|| entry.reset_at.clone());
+
                 // ---- recovery detection (v0.6, conservative) ----
                 // Fires ONLY on the reset-transition observation itself:
                 // previous valid reset, new valid reset later, previous peak
@@ -441,7 +477,7 @@ impl NotificationLane {
                         window_label: observation.window_label.clone(),
                         used_percent: observation.used_percent,
                         account: observation.account.clone(),
-                        reset_at: entry.reset_at.clone(),
+                        reset_at: display_reset(),
                     };
                     pending.push(Pending {
                         key: key.clone(),
@@ -485,7 +521,7 @@ impl NotificationLane {
                         window_label: observation.window_label.clone(),
                         used_percent: observation.used_percent,
                         account: observation.account.clone(),
-                        reset_at: entry.reset_at.clone(),
+                        reset_at: display_reset(),
                     };
                     pending.push(Pending {
                         key,
@@ -873,6 +909,13 @@ mod tests {
             self.lane.process(usages, fixed_now())
         }
 
+        /// One completed runtime cycle at an explicit clock time (ms), for
+        /// scenarios where the reset bound rolls with the clock.
+        fn cycle_at(&self, usages: &[ProviderUsageDto], now_ms: i64) -> Vec<QuotaNotification> {
+            self.lane
+                .process(usages, Utc.timestamp_millis_opt(now_ms).unwrap())
+        }
+
         fn deliveries(&self) -> Vec<QuotaNotification> {
             self.delivered.lock().unwrap().clone()
         }
@@ -1081,12 +1124,17 @@ mod tests {
         assert_eq!(harness.deliveries().len(), 1);
     }
 
-    // 5. a new resetAt re-arms notifications
+    // 5. a genuine new reset cycle re-arms notifications
     #[test]
     fn a_new_reset_cycle_re_arms_notifications() {
         let harness = enabled_harness("re-arm");
-        harness.cycle(&[with_reset_at(usage(79.0), RESET_LATER)]);
-        assert_eq!(harness.cycle(&[with_reset_at(usage(81.0), RESET_LATER)]).len(), 1);
+        // The first cycle's resetAt (RESET_EARLIER) has already elapsed at
+        // the fixed clock, so the later jump to RESET_NEXT is a genuine new
+        // cycle. A forward move whose predecessor never elapsed would be a
+        // rolling bound and must NOT re-arm (pinned by the rolling tests
+        // below).
+        harness.cycle(&[with_reset_at(usage(79.0), RESET_EARLIER)]);
+        assert_eq!(harness.cycle(&[with_reset_at(usage(81.0), RESET_EARLIER)]).len(), 1);
 
         // New cycle: its first observation is baseline (even above the
         // threshold), then a genuine crossing fires again.
@@ -1099,6 +1147,178 @@ mod tests {
         let delivered = harness.cycle(&[with_reset_at(usage(81.0), RESET_NEXT)]);
         assert_eq!(delivered.len(), 1, "the same threshold fired again in the new cycle");
         assert_eq!(harness.deliveries().len(), 2);
+    }
+
+    fn rolling_sample(h: &Harness, minute: i64, percent: f64) -> Vec<QuotaNotification> {
+        let now = NOW_MS + minute * 60_000;
+        let reset = canonical_timestamp(now + 300 * 60_000);
+        h.cycle_at(&[with_reset_at(usage(percent), &reset)], now)
+    }
+
+    fn assert_rolling_rearms(cadence: i64) {
+        let h = enabled_harness("rolling-rearm");
+        assert!(rolling_sample(&h, 0, 70.0).is_empty());
+        let first = rolling_sample(&h, cadence, 82.0);
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].kind, ThresholdKind::NearLimit);
+        let mut recoveries = Vec::new();
+        for minute in (2 * cadence..=300).step_by(cadence as usize) {
+            let percent = (82.0 - (minute - cadence) as f64 / 3.0).max(0.0);
+            recoveries.extend(rolling_sample(&h, minute, percent));
+        }
+        assert_eq!(recoveries.len(), 1);
+        assert_eq!(recoveries[0].kind, ThresholdKind::Recovery);
+        assert!(rolling_sample(&h, 1440, 0.0).is_empty());
+        let next = rolling_sample(&h, 1440 + cadence, 85.0);
+        assert_eq!(next.len(), 1);
+        assert_eq!(next[0].kind, ThresholdKind::NearLimit);
+    }
+
+    #[test]
+    fn five_minute_rolling_window_recovers_and_alerts_the_next_day() {
+        assert_rolling_rearms(5);
+    }
+
+    #[test]
+    fn one_minute_rolling_window_recovers_and_alerts_the_next_day() {
+        assert_rolling_rearms(1);
+    }
+
+    #[test]
+    fn minute_steps_eventually_exceed_jitter_and_allow_a_real_drop() {
+        let h = enabled_harness("minute-drop");
+        assert!(rolling_sample(&h, 0, 95.0).is_empty());
+        assert!(rolling_sample(&h, 1, 95.0).is_empty());
+        let notes = rolling_sample(&h, 2, 0.0);
+        assert_eq!(notes.len(), 1);
+        assert_eq!(notes[0].kind, ThresholdKind::Recovery);
+    }
+
+    #[test]
+    fn elapsed_anchor_is_a_baseline_not_a_repeat_crossing() {
+        let h = enabled_harness("rolling-high");
+        assert!(rolling_sample(&h, 0, 70.0).is_empty());
+        assert_eq!(rolling_sample(&h, 5, 85.0).len(), 1);
+        assert!(rolling_sample(&h, 301, 85.0).is_empty());
+        assert!(rolling_sample(&h, 302, 85.0).is_empty());
+    }
+
+    #[test]
+    fn rolling_alert_displays_the_latest_bound() {
+        let h = enabled_harness("rolling-copy");
+        let now = Utc::now().timestamp_millis();
+        let anchor = canonical_timestamp(now + 60 * 60_000);
+        let latest = canonical_timestamp(now + 305 * 60_000 + 30_000);
+        h.cycle_at(&[with_reset_at(usage(70.0), &anchor)], now);
+        let notes = h.cycle_at(&[with_reset_at(usage(82.0), &latest)], now + 5 * 60_000);
+        let note = &notes[0];
+        assert_eq!(note.reset_at.as_ref(), Some(&latest));
+        let (_, body) = notification_copy("Tool", "5h", note.kind, 82.0, note.reset_at.as_deref());
+        assert_eq!(body, "5h · resets in 5h 5m");
+    }
+
+    // 5b. before the anchor elapses: 70 -> 82 fires NEAR LIMIT exactly once
+    #[test]
+    fn rolling_reset_at_fires_near_limit_exactly_once() {
+        let harness = enabled_harness("rolling-reset");
+        let window_ms = 5 * 60 * 60_000; // a 5h window re-anchored every cycle
+        let t0 = NOW_MS;
+        // Cycle 1: 70% with resetAt = t0 + 5h. First sight is baseline.
+        assert!(harness
+            .cycle_at(
+                &[with_reset_at(usage(70.0), &canonical_timestamp(t0 + window_ms))],
+                t0,
+            )
+            .is_empty());
+        // Cycle 2, five minutes later: 82% and the bound rolled forward to
+        // t1 + 5h. The previous bound never elapsed and usage rose, so this
+        // is the same cycle — the 70 -> 82 crossing must fire.
+        let t1 = t0 + 5 * 60_000;
+        let delivered = harness.cycle_at(
+            &[with_reset_at(usage(82.0), &canonical_timestamp(t1 + window_ms))],
+            t1,
+        );
+        assert_eq!(delivered.len(), 1);
+        assert_eq!(delivered[0].kind, ThresholdKind::NearLimit);
+        // Cycles 3-6: usage stays above the threshold while the bound keeps
+        // rolling forward. Same cycle every time: no re-arm, no repeat.
+        for step in 2..=6 {
+            let t = t0 + step * 5 * 60_000;
+            let rolling = with_reset_at(
+                usage(82.0 + step as f64),
+                &canonical_timestamp(t + window_ms),
+            );
+            assert!(
+                harness.cycle_at(&[rolling], t).is_empty(),
+                "cycle {step} must not re-fire on a rolling bound"
+            );
+        }
+        assert_eq!(harness.deliveries().len(), 1);
+    }
+
+    // 5c. a few seconds of resetAt jitter fires once and never re-arms
+    #[test]
+    fn reset_at_jitter_fires_once_and_does_not_re_arm() {
+        let harness = enabled_harness("reset-jitter");
+        let t0 = NOW_MS;
+        let r0 = t0 + 4 * 60 * 60_000;
+        assert!(harness
+            .cycle_at(&[with_reset_at(usage(79.0), &canonical_timestamp(r0))], t0)
+            .is_empty());
+        // +3s of jitter: same cycle, so the 79 -> 81 crossing fires.
+        let delivered = harness.cycle_at(
+            &[with_reset_at(usage(81.0), &canonical_timestamp(r0 + 3_000))],
+            t0 + 60_000,
+        );
+        assert_eq!(delivered.len(), 1);
+        assert_eq!(delivered[0].kind, ThresholdKind::NearLimit);
+        // Dips back under the threshold with -2s of jitter (still the same
+        // cycle), then crosses again with more jitter: the fired mark was
+        // never voided, so nothing re-fires.
+        assert!(harness
+            .cycle_at(
+                &[with_reset_at(usage(70.0), &canonical_timestamp(r0 + 1_000))],
+                t0 + 120_000,
+            )
+            .is_empty());
+        assert!(harness
+            .cycle_at(
+                &[with_reset_at(usage(81.0), &canonical_timestamp(r0 + 4_000))],
+                t0 + 180_000,
+            )
+            .is_empty());
+        assert_eq!(harness.deliveries().len(), 1);
+    }
+
+    // 5d. a genuine reset still re-arms and still recovers
+    #[test]
+    fn genuine_reset_still_re_arms_and_recovers() {
+        let harness = enabled_harness("genuine-reset");
+        let t0 = NOW_MS;
+        // Cycle 1: 90% with a resetAt one hour out.
+        let r1 = t0 + 60 * 60_000;
+        assert!(harness
+            .cycle_at(&[with_reset_at(usage(90.0), &canonical_timestamp(r1))], t0)
+            .is_empty());
+        // Cycle 2, two hours later: the previous resetAt has elapsed, usage
+        // collapsed to 10%, and the new bound is later — a genuine forward
+        // reset, so the constrained cycle recovers.
+        let t2 = t0 + 2 * 60 * 60_000;
+        let r2 = t2 + 5 * 60 * 60_000;
+        let delivered = harness.cycle_at(
+            &[with_reset_at(usage(10.0), &canonical_timestamp(r2))],
+            t2,
+        );
+        assert_eq!(delivered.len(), 1);
+        assert_eq!(delivered[0].kind, ThresholdKind::Recovery);
+        // The reset re-armed the thresholds: a fresh crossing in the new
+        // cycle fires again.
+        let delivered = harness.cycle_at(
+            &[with_reset_at(usage(85.0), &canonical_timestamp(r2))],
+            t2 + 5 * 60_000,
+        );
+        assert_eq!(delivered.len(), 1);
+        assert_eq!(delivered[0].kind, ThresholdKind::NearLimit);
     }
 
     // 6. the same resetAt never re-arms

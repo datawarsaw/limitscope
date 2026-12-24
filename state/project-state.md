@@ -8,6 +8,11 @@
 
 ## Current status
 
+- 0.8.50 candidate — Rust owns tool switches. Qwen Token Plan, MiniMax Token
+  Plan and Z.ai default off. Tools consolidates setup and Codex re-login.
+  Includes rolling reset and alert fixes, idle render suppression and MIC-310.
+  Fixture QA only for the UI. Live accounts and installation remain unverified.
+
 - Perplexity binary balance status (v0.8.49, 2026-12-22): upgrades the
   Perplexity wallet entry from a disabled placeholder to a passive binary
   status wallet (`positive_balance` / `payment_required`) read from

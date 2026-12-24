@@ -31,7 +31,7 @@ commands.allow = ["get_operational_settings"]
 [[permission]]
 identifier = "allow-operational-settings-manage"
 description = "Change Rust-owned operational settings from the main dashboard."
-commands.allow = ["set_quota_notifications_enabled", "set_wallet_monitoring"]
+commands.allow = ["set_quota_notifications_enabled", "set_wallet_monitoring", "set_provider_monitoring"]
 
 [[permission]]
 identifier = "allow-codex-accounts-read"

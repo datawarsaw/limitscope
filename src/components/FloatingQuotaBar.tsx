@@ -30,6 +30,7 @@ export function FloatingQuotaBar({
   items,
   wallets = [],
   loading,
+  allToolsOff = false,
   now,
   detailId,
   pinned,
@@ -63,6 +64,7 @@ export function FloatingQuotaBar({
   /** Prepaid API wallets rendered as fixed slots after the providers. */
   wallets?: FloatingWalletItem[];
   loading: boolean;
+  allToolsOff?: boolean;
   now: Date;
   detailId: string | null;
   pinned: boolean;
@@ -259,34 +261,33 @@ export function FloatingQuotaBar({
           }}
         />
         <span className="fq-grip" data-tauri-drag-region aria-hidden="true" />
-        {items.length === 0 && wallets.length === 0 ? (
-          <p className="fq-empty">{loading ? "Checking quotas" : "No providers"}</p>
-        ) : (
-          <>
-            {items.map((item) => (
-              <FloatingProviderItem
-                key={item.providerId}
-                item={item}
-                expanded={detailId === item.providerId}
-                onHover={onHover}
-                onHoverEnd={onHoverEnd}
-                onOpen={() => onOpen(floatingClickAction(item).providerId)}
-                onContextMenu={onContextMenu}
-              />
-            ))}
-            {wallets.length > 0 ? (
-              <FloatingWalletSlot
-                items={wallets}
-                expanded={detailId === API_WALLETS_DETAIL_ID}
-                busy={walletBusy}
-                onHover={onHover}
-                onHoverEnd={onHoverEnd}
-                onOpen={onOpen}
-                onContextMenu={onContextMenu}
-              />
-            ) : null}
-          </>
+        {items.length === 0 && (allToolsOff || wallets.length === 0) && (
+          <p className="fq-empty">
+            {allToolsOff ? "All tools off" : loading ? "Checking quotas" : "No providers"}
+          </p>
         )}
+        {items.map((item) => (
+          <FloatingProviderItem
+            key={item.providerId}
+            item={item}
+            expanded={detailId === item.providerId}
+            onHover={onHover}
+            onHoverEnd={onHoverEnd}
+            onOpen={() => onOpen(floatingClickAction(item).providerId)}
+            onContextMenu={onContextMenu}
+          />
+        ))}
+        {wallets.length > 0 ? (
+          <FloatingWalletSlot
+            items={wallets}
+            expanded={detailId === API_WALLETS_DETAIL_ID}
+            busy={walletBusy}
+            onHover={onHover}
+            onHoverEnd={onHoverEnd}
+            onOpen={onOpen}
+            onContextMenu={onContextMenu}
+          />
+        ) : null}
       </div>
       {active ? (
         <FloatingProviderPopover

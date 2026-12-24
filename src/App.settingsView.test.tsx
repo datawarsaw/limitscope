@@ -582,11 +582,11 @@ describe("settings destination", () => {
     ).toBeTruthy();
   });
 
-  it("Connections shows both accounts and keeps the provider preferences", () => {
+  it("Tools shows both accounts and keeps the provider preferences", () => {
     render(<App />);
     openSettings();
     fireEvent.click(screen.getByRole("button", { name: "Providers & Wallets" }));
-    expect(screen.getByRole("group", { name: "Connections" })).toBeTruthy();
+    expect(screen.getByRole("group", { name: "Tools" })).toBeTruthy();
     // The existing visibility/order, wallet and Codex account groups stay.
     expect(screen.getByRole("group", { name: "Providers" })).toBeTruthy();
     expect(screen.getByRole("group", { name: "API wallets" })).toBeTruthy();

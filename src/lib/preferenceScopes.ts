@@ -9,6 +9,7 @@
 export type PreferenceScope =
   | "launchAtStartup"
   | "quotaNotifications"
+  | "providerMonitoring"
   | "walletMonitoring"
   | "refreshIntervalMinutes"
   | "codexAccounts"
@@ -17,6 +18,7 @@ export type PreferenceScope =
 export const ALL_PREFERENCE_SCOPES: readonly PreferenceScope[] = [
   "launchAtStartup",
   "quotaNotifications",
+  "providerMonitoring",
   "walletMonitoring",
   "refreshIntervalMinutes",
   "codexAccounts",
@@ -26,6 +28,7 @@ export const ALL_PREFERENCE_SCOPES: readonly PreferenceScope[] = [
 export const PREFERENCE_SCOPE_LABELS: Record<PreferenceScope, string> = {
   launchAtStartup: "launch at startup",
   quotaNotifications: "quota notifications",
+  providerMonitoring: "tool switches",
   walletMonitoring: "wallet monitoring",
   refreshIntervalMinutes: "refresh interval",
   codexAccounts: "Codex accounts",

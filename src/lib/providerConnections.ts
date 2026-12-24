@@ -84,13 +84,13 @@ const STATE_PRESENTATION: Record<
   collision: {
     label: "Shared Codex home",
     tone: "error",
-    summary: "Both Codex accounts resolve to the same folder. Choose a separate folder before signing in.",
+    summary: "Choose a different Codex home for each account.",
   },
   ambiguous: {
     label: "Ambiguous credential",
     tone: "error",
     summary:
-      "More than one stored credential could belong to this provider, so none is used. LimitScope will not guess.",
+      "Several credentials match this tool.",
   },
   unreadable: {
     label: "Credential unreadable",
@@ -279,7 +279,7 @@ function codexGuidance(state: ConnectionState, codex: CodexGuidanceInput): strin
   return [
     folder,
     `Confirm that this folder is different from ${codex.otherName}'s Codex home before signing in.`,
-    "Use Re-login where it is offered under OpenAI / Codex accounts below. Otherwise, in a new PowerShell window, set CODEX_HOME to the confirmed folder and run codex login --device-auth with the intended account.",
+    "Use Re-login in Tools when offered. Otherwise, in a new PowerShell window, set CODEX_HOME to the confirmed folder and run codex login --device-auth with the intended account.",
   ];
 }
 
@@ -350,7 +350,7 @@ export function connectionGuidance(
   return Object.prototype.hasOwnProperty.call(STATIC_GUIDANCE, id) ? STATIC_GUIDANCE[id](state) : null;
 }
 
-/** Guidance is open by default only when the account needs action. */
+/** Offer a collapsed disclosure when the account needs action. */
 export function connectionNeedsAction(state: ConnectionState): boolean {
   return (
     state === "collision" ||

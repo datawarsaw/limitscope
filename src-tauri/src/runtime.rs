@@ -508,6 +508,15 @@ pub struct RuntimeSnapshot {
     /// whether a Codex slot still describes the same session. Each slot
     /// instead carries the generation its identity was observed at.
     pub codex_identity_states: Vec<CodexIdentityStateDto>,
+    /// Ids of the tools the user turned off with the per-tool on/off
+    /// switch. An off tool keeps its entry in `providers` (with its
+    /// retained last-known reading) so Settings can turn it back on, and
+    /// this list is the explicit flag that marks it: nothing may read that
+    /// reading as live, and the tool counts as neither a failed nor a
+    /// successful source. The two OpenAI/Codex accounts never appear here —
+    /// they keep their own monitoring switch (`monitoring_paused`) and
+    /// must remain visible as today.
+    pub disabled_provider_ids: Vec<String>,
 }
 
 /// The observed identity state of one configured OpenAI/Codex slot.
@@ -795,6 +804,19 @@ impl ProviderKind {
     /// durable cache, history, prediction, or notification paths.
     pub(crate) fn is_manual_only(self) -> bool {
         matches!(self, ProviderKind::OpenDesign)
+    }
+
+    /// Whether this tool is collected when no explicit stored choice
+    /// exists. The token-plan tools default to OFF — they are typically
+    /// tried once and then forgotten, and an unused tool must cost no
+    /// credential read, no process start and no network — every other tool
+    /// defaults to ON. The two OpenAI/Codex accounts never consult this:
+    /// they keep their own per-account monitoring switch.
+    pub(crate) fn monitored_by_default(self) -> bool {
+        !matches!(
+            self,
+            ProviderKind::Zai | ProviderKind::QwenTokenPlan | ProviderKind::MiniMaxTokenPlan
+        )
     }
 }
 
@@ -2483,6 +2505,11 @@ struct RuntimeInner {
     /// mirror, loaded before the first cycle). A wallet absent from this map
     /// falls back to its spec's `monitored_by_default`.
     wallet_monitored: HashMap<&'static str, bool>,
+    /// Explicit per-tool monitor flags (the settings lane's persisted
+    /// mirror, loaded before the first cycle). A tool absent from this map
+    /// falls back to its kind's `monitored_by_default`. The two OpenAI/Codex
+    /// accounts never appear here — they keep their own account switch.
+    provider_monitored: HashMap<&'static str, bool>,
     /// The effective OpenAI/Codex account configuration. Applied to the
     /// snapshot on the way out, so every consumer sees the same alias and
     /// the same monitoring state for an account.
@@ -2524,6 +2551,7 @@ struct RuntimeInner {
     /// candidates were never persisted, so nothing is lost).
     pending_confirmations: HashMap<WindowKey, PendingConfirmation>,
     opendesign_manual_revision: u64,
+    opendesign_scan_generation: u64,
 }
 
 
@@ -2563,6 +2591,10 @@ pub struct RuntimeCore {
     /// configuration). Loaded before the first cycle, so a disabled wallet
     /// is never polled — not even at startup.
     wallet_prefs: Option<Arc<crate::wallet_prefs::WalletPrefsStore>>,
+    /// Persisted per-tool monitor preferences (tool on/off switches).
+    /// Loaded before the first cycle, so a tool the user turned off is
+    /// never touched — no job, no credential read, no network.
+    provider_prefs: Option<Arc<crate::provider_prefs::ProviderPrefsStore>>,
     /// The Rust-owned mirror of the OpenAI/Codex account configuration.
     /// Loaded before the first cycle, so a configured second account is
     /// collected from the startup cycle on.
@@ -2748,6 +2780,7 @@ impl RuntimeCore {
                 store.hydrate_wallets(&self.wallet_specs, (self.now)());
             let mut inner = self.inner.lock().unwrap();
             inner.usages = usages;
+            self.seed_disabled_tools(&mut inner, &specs);
             inner.last_good = last_good;
             merge_hydrated_wallets(&mut inner.wallets, wallets);
             inner.wallet_last_good = wallet_last_good;
@@ -2994,6 +3027,165 @@ impl RuntimeCore {
         true
     }
 
+    /// Attaches the persisted per-tool monitor preferences. The flags are
+    /// loaded into the runtime state immediately, so a tool the user turned
+    /// off is never touched — the scheduler's startup cycle included. An off
+    /// tool keeps a snapshot entry from the start (an explicit unknown
+    /// placeholder when no reading was ever retained), so Settings can turn
+    /// it back on.
+    pub fn with_provider_preferences(
+        mut self,
+        store: Option<Arc<crate::provider_prefs::ProviderPrefsStore>>,
+    ) -> Self {
+        // Attach first: the gate (and its defaults) is active from this
+        // point on, including for the seeding below.
+        self.provider_prefs = store.clone();
+        if let Some(store) = &store {
+            let monitored = store.monitored();
+            let specs = self.specs_snapshot();
+            let mut inner = self.inner.lock().unwrap();
+            inner.provider_monitored = monitored
+                .into_iter()
+                .filter_map(|(id, flag)| {
+                    ProviderKind::from_id(&id)
+                        .filter(|kind| !is_codex_provider_id(kind.id()))
+                        .filter(|kind| specs.iter().any(|spec| spec.kind == *kind))
+                        .map(|kind| (kind.id(), flag))
+                })
+                .collect();
+            // Seed an explicit placeholder for every off tool that has no
+            // entry yet, so it stays visible in the snapshot (and in
+            // Settings) from the first snapshot on.
+            self.seed_disabled_tools(&mut inner, &specs);
+        }
+        self
+    }
+
+    fn seed_disabled_tools(&self, inner: &mut RuntimeInner, specs: &[ProviderSpec]) {
+        for spec in specs.iter() {
+            if self.provider_disabled_locked(inner, spec.kind)
+                && !inner.usages.iter().any(|usage| usage.id == spec.kind.id())
+            {
+                inner.usages.push(base_usage(spec.kind, ProviderHealth::Unknown, Vec::new()));
+            }
+        }
+        inner.usages.sort_by_key(|usage| {
+            specs
+                .iter()
+                .position(|spec| spec.kind.id() == usage.id)
+                .unwrap_or(usize::MAX)
+        });
+    }
+
+    /// Whether this tool is collected. An explicit persisted flag wins;
+    /// otherwise the kind's own default applies. The OpenAI/Codex accounts
+    /// never consult this map — their gate is the account monitoring switch.
+    ///
+    /// The defaults only apply while the preference lane is attached (the
+    /// production runtime always attaches it before the first cycle). A core
+    /// without the lane — a degraded startup with no resolvable data dir, or
+    /// a test that never configured one — keeps the legacy collect-everything
+    /// behavior, the same fail-open direction the wallet lane degrades to.
+    fn provider_monitored(&self, kind: ProviderKind) -> bool {
+        let inner = self.inner.lock().unwrap();
+        !self.provider_disabled_locked(&inner, kind)
+    }
+
+    /// The gate verdict for one kind against an already-locked inner state:
+    /// true when the tool is turned off. Without an attached preference lane
+    /// nothing is gated, and the Codex accounts are never gated here.
+    fn provider_disabled_locked(&self, inner: &RuntimeInner, kind: ProviderKind) -> bool {
+        if is_codex_provider_id(kind.id()) || self.provider_prefs.is_none() {
+            return false;
+        }
+        !inner
+            .provider_monitored
+            .get(kind.id())
+            .copied()
+            .unwrap_or(kind.monitored_by_default())
+    }
+
+    /// The by-id form of [`RuntimeCore::provider_monitored`] for callers
+    /// that hold an id rather than a kind. Unknown and Codex ids read as
+    /// collected (their own gates decide).
+    pub(crate) fn provider_monitored_by_id(&self, id: &str) -> bool {
+        match ProviderKind::from_id(id) {
+            Some(kind) => self.provider_monitored(kind),
+            None => true,
+        }
+    }
+
+    /// The ids of every registered non-Codex tool that is currently
+    /// collected. The settings handle compares this set around a write to
+    /// decide whether a tool transitioned off -> on (which earns exactly
+    /// one refresh).
+    pub(crate) fn enabled_provider_ids(&self) -> HashSet<String> {
+        let specs = self.specs_snapshot();
+        specs
+            .iter()
+            .map(|spec| spec.kind)
+            .filter(|kind| !is_codex_provider_id(kind.id()))
+            .filter(|kind| self.provider_monitored(*kind))
+            .map(|kind| kind.id().to_string())
+            .collect()
+    }
+
+    /// Fresh read of whether one tool is currently off. Used at commit time
+    /// so a result that lands after the user switched the tool off mid-cycle
+    /// is discarded instead of recorded, notified or published.
+    fn provider_kind_disabled(&self, kind: ProviderKind) -> bool {
+        !self.provider_monitored(kind)
+    }
+
+    /// Applies the settings lane's per-tool monitor flags. Only known,
+    /// registered non-Codex provider ids are kept — an id the registry does
+    /// not know has no collector to gate, and the Codex accounts keep their
+    /// own switch. Idempotent: an unchanged map rewrites nothing. Returns
+    /// whether the effective configuration changed, so the caller can
+    /// trigger one refresh for a re-enabled tool.
+    pub fn set_provider_monitoring(&self, monitored: &HashMap<String, bool>) -> bool {
+        // Account/pause changes and every subsequent result validation
+        // share the lifecycle lock, so a switch cannot interleave between a
+        // cycle's result commit and its carry-forward publication.
+        let _lifecycle = self.codex_lifecycle.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let specs = self.specs_snapshot();
+        let effective: HashMap<&'static str, bool> = specs
+            .iter()
+            .map(|spec| spec.kind)
+            .filter(|kind| !is_codex_provider_id(kind.id()))
+            .filter_map(|kind| monitored.get(kind.id()).map(|flag| (kind.id(), *flag)))
+            .collect();
+        {
+            let mut inner = self.inner.lock().unwrap();
+            if inner.provider_monitored == effective {
+                return false;
+            }
+            inner.provider_monitored = effective;
+            if self.provider_disabled_locked(&inner, ProviderKind::OpenDesign) {
+                inner.opendesign_scan_generation += 1;
+            }
+            // A tool that just went off keeps an explicit snapshot entry, so
+            // Settings can turn it back on even when no reading was ever
+            // retained for it.
+            self.seed_disabled_tools(&mut inner, &specs);
+            inner.seq += 1;
+        }
+        if let Some(store) = &self.provider_prefs {
+            let persisted: HashMap<String, bool> = monitored
+                .iter()
+                .filter(|(id, _)| {
+                    ProviderKind::from_id(id).is_some_and(|kind| {
+                        !is_codex_provider_id(kind.id())
+                            && specs.iter().any(|spec| spec.kind == kind)
+                    })
+                })
+                .map(|(id, flag)| (id.clone(), *flag))
+                .collect();
+            let _ = store.set_monitored(&persisted);
+        }
+        true
+    }
+
     pub fn with_injections(
         specs: Vec<ProviderSpec>,
         interval_minutes: u64,
@@ -3013,6 +3205,7 @@ impl RuntimeCore {
                 wallet_force: false,
                 wallet_force_requested: false,
                 wallet_monitored: HashMap::new(),
+                provider_monitored: HashMap::new(),
                 codex_accounts: codex_accounts::default_accounts(),
                 codex_config_revision: 0,
                 codex_monitored: HashMap::new(),
@@ -3034,6 +3227,7 @@ impl RuntimeCore {
                 interval_minutes,
                 pending_confirmations: HashMap::new(),
                 opendesign_manual_revision: 0,
+                opendesign_scan_generation: 0,
             }),
             codex_lifecycle: Mutex::new(CodexLifecycle::default()),
             specs: RwLock::new(Arc::new(specs)),
@@ -3045,6 +3239,7 @@ impl RuntimeCore {
             notifications: None,
             last_good_store: None,
             wallet_prefs: None,
+            provider_prefs: None,
             codex_accounts_store: None,
             codex_identity_resolver: None,
         }
@@ -3169,7 +3364,7 @@ impl RuntimeCore {
     /// lock. Provider order in the snapshot is always the spec order.
     pub async fn run_cycle(self: &Arc<Self>) {
         let specs = self.specs_snapshot();
-        let (cycle_opendesign_revision, paused_ids) = {
+        let (cycle_opendesign_revision, paused_ids, disabled_ids) = {
             let mut inner = self.inner.lock().unwrap();
             inner.last_cycle_started_at = Some(self.now());
             let paused = inner
@@ -3178,7 +3373,16 @@ impl RuntimeCore {
                 .filter(|(_, monitored)| !**monitored)
                 .map(|(id, _)| *id)
                 .collect::<HashSet<&'static str>>();
-            (inner.opendesign_manual_revision, paused)
+            // A tool the user turned off is never collected: no job is
+            // spawned for it, so nothing — no credential read, no process
+            // start, no network — touches its source.
+            let disabled = specs
+                .iter()
+                .map(|spec| spec.kind)
+                .filter(|kind| self.provider_disabled_locked(&inner, *kind))
+                .map(|kind| kind.id())
+                .collect::<HashSet<&'static str>>();
+            (inner.opendesign_manual_revision, paused, disabled)
         };
         let mut jobs = tokio::task::JoinSet::new();
         for (index, spec) in specs.iter().enumerate() {
@@ -3186,6 +3390,12 @@ impl RuntimeCore {
             // nothing — not even a credential read — touches its source,
             // and its reading stays frozen at the last known value.
             if paused_ids.contains(spec.kind.id()) {
+                continue;
+            }
+            // A turned-off tool is never collected either: no job, no
+            // credential read, no process start, no network, no last-good
+            // retry, no history write, no notification, no reset-wake.
+            if disabled_ids.contains(spec.kind.id()) {
                 continue;
             }
             let core = self.clone();
@@ -3274,6 +3484,11 @@ impl RuntimeCore {
             if paused_ids.contains(spec.kind.id()) {
                 continue;
             }
+            // A tool that is off (at cycle start or switched off while the
+            // cycle ran) never ran, so it gets no failure projection either.
+            if disabled_ids.contains(spec.kind.id()) || self.provider_kind_disabled(spec.kind) {
+                continue;
+            }
             let failure = if lost_task_panics == 1 {
                 failure_from_panic()
             } else {
@@ -3307,6 +3522,13 @@ impl RuntimeCore {
         let mut discarded_codex_ids: HashSet<&'static str> = HashSet::new();
         for (index, result) in results {
             let Some(spec) = specs.get(index) else { continue };
+            // A tool the user switched off while this cycle was in flight
+            // keeps no late result: it is not recorded, not notified and
+            // not published as live. The fresh read (not the cycle-start
+            // set) is what decides, so the switch wins whenever it landed.
+            if !is_codex_provider_id(spec.kind.id()) && self.provider_kind_disabled(spec.kind) {
+                continue;
+            }
             let dto = match result {
                 ProviderJobResult::Applied(dto) => Some(dto),
                 ProviderJobResult::Codex(prepared) => {
@@ -3399,16 +3621,31 @@ impl RuntimeCore {
         // stays in spec order.
         for spec in specs.iter() {
             let id = spec.kind.id();
+            // An entry this cycle already published is never carried forward
+            // a second time.
+            if usages.iter().any(|usage| usage.id == id) {
+                continue;
+            }
             let paused_now = paused_ids.contains(id)
                 || inner
                     .codex_monitored
                     .get(id)
                     .is_some_and(|monitored| !monitored);
-            if paused_now {
-                // A paused account did not run. Its last accepted reading is
-                // intentionally frozen until monitoring resumes.
+            // A turned-off tool never ran this cycle either (at cycle start
+            // or switched off mid-cycle): its retained reading is carried
+            // forward frozen, and a tool with no reading yet keeps an
+            // explicit unknown placeholder so Settings can turn it back on.
+            // Stored history and last-good data are kept, never deleted.
+            // Enabling during a cycle cannot retroactively schedule a fetch.
+            let skipped = disabled_ids.contains(id) || self.provider_disabled_locked(&inner, spec.kind);
+            if paused_now || skipped {
+                // A paused account or an off tool did not run. Its last
+                // accepted reading is intentionally frozen until collection
+                // resumes.
                 if let Some(frozen) = inner.usages.iter().find(|usage| usage.id == id) {
                     usages.push(frozen.clone());
+                } else if skipped {
+                    usages.push(base_usage(spec.kind, ProviderHealth::Unknown, Vec::new()));
                 }
             } else if discarded_codex_ids.contains(id) {
                 // A rejected Codex result has no authority to republish any
@@ -3521,11 +3758,19 @@ impl RuntimeCore {
         self: &Arc<Self>,
         spec: &ProviderSpec,
     ) -> ProviderJobResult {
+        // A tool switched off before this job started does no work at all:
+        // not even a cooldown or cadence-cache read touches its state.
+        if !is_codex_provider_id(spec.kind.id()) && self.provider_kind_disabled(spec.kind) {
+            return ProviderJobResult::Discarded;
+        }
         if spec.kind == ProviderKind::OpenDesign {
             // Keep the offline registry closure as the only runtime input,
             // then reproject the newest manual attempt before assigning
             // state. Only direct publication advances the revision marker.
             let _ = self.fetch_with_retry(spec).await;
+            if self.provider_kind_disabled(spec.kind) {
+                return ProviderJobResult::Discarded;
+            }
             let (_, refresh) = opendesign::latest_manual_refresh_with_revision();
             return ProviderJobResult::Applied(normalize_opendesign_manual(refresh, self.now()));
         }
@@ -3592,6 +3837,12 @@ impl RuntimeCore {
                 scope,
                 payload: CodexJobPayload::Observed(outcome),
             });
+        }
+        // The user may have switched this tool off while the fetch was in
+        // flight. A late result must not be recorded, notified or published
+        // as live, so it is discarded before any state mutation.
+        if self.provider_kind_disabled(spec.kind) {
+            return ProviderJobResult::Discarded;
         }
         let mut final_failure: Option<ProviderFailure> = None;
         let dto = match outcome {
@@ -4644,12 +4895,29 @@ impl RuntimeCore {
             history_revision,
             usage_intelligence_revision,
             codex_identity_states,
+            // The explicit off flag for every turned-off tool, in registry
+            // order. An off tool keeps its `providers` entry (frozen at its
+            // retained reading) so Settings can turn it back on; this list
+            // is what marks that reading as not live.
+            disabled_provider_ids: self
+                .specs_snapshot()
+                .iter()
+                .map(|spec| spec.kind)
+                .filter(|kind| self.provider_disabled_locked(&inner, *kind))
+                .map(|kind| kind.id().to_string())
+                .collect(),
         }
     }
 
     pub fn snapshot(&self) -> RuntimeSnapshot {
         let mut lifecycle = self.codex_lifecycle.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         self.snapshot_locked(&mut lifecycle)
+    }
+
+    fn opendesign_scan_generation(&self) -> Option<u64> {
+        let inner = self.inner.lock().unwrap();
+        (!self.provider_disabled_locked(&inner, ProviderKind::OpenDesign))
+            .then_some(inner.opendesign_scan_generation)
     }
 
     /// Publishes the latest explicit OpenDesign attempt without starting a
@@ -4669,7 +4937,9 @@ impl RuntimeCore {
     ) -> RuntimeSnapshot {
         let dto = normalize_opendesign_manual(refresh, self.now());
         let mut inner = self.inner.lock().unwrap();
-        if revision < inner.opendesign_manual_revision {
+        if self.provider_disabled_locked(&inner, ProviderKind::OpenDesign)
+            || revision < inner.opendesign_manual_revision
+        {
             drop(inner);
             return self.snapshot();
         }
@@ -4816,9 +5086,23 @@ impl RuntimeCore {
     /// The scheduler's reset-wake query: the earliest guarded wake instant
     /// any currently shown window's `reset_at` justifies (see
     /// [`earliest_reset_wake_at`]), or `None` when no reset is eligible.
-    /// A read over the same live snapshot the cycles publish.
+    /// A read over the same live snapshot the cycles publish. A turned-off
+    /// tool justifies no wake: its frozen reading must not schedule
+    /// refreshes for a source that is deliberately not collected.
     pub fn earliest_reset_wake_at(&self) -> Option<DateTime<Utc>> {
-        earliest_reset_wake_at(&self.snapshot().providers, self.now())
+        let snapshot = self.snapshot();
+        let disabled: HashSet<&str> = snapshot
+            .disabled_provider_ids
+            .iter()
+            .map(|id| id.as_str())
+            .collect();
+        let eligible: Vec<ProviderUsageDto> = snapshot
+            .providers
+            .iter()
+            .filter(|usage| !disabled.contains(usage.id.as_str()))
+            .cloned()
+            .collect();
+        earliest_reset_wake_at(&eligible, self.now())
     }
 }
 
@@ -4901,6 +5185,10 @@ pub struct OperationalSettings {
     pub revision: u64,
     pub quota_notifications: bool,
     pub monitored: HashMap<String, bool>,
+    /// The effective per-tool monitor flags (every registered non-Codex
+    /// tool, defaults applied). The two OpenAI/Codex accounts are absent:
+    /// they keep their own account monitoring switch.
+    pub provider_monitored: HashMap<String, bool>,
 }
 
 #[tauri::command]
@@ -4946,9 +5234,33 @@ impl RuntimeHandle {
 
     /// Emits the immediately updated shared snapshot for an explicit
     /// OpenDesign scan. It does not schedule other provider fetches.
-    pub fn publish_opendesign_manual(&self) {
+    pub(crate) fn commit_opendesign_scan(
+        &self,
+        generation: u64,
+        record: impl FnOnce() -> OpenDesignRefresh,
+    ) -> Result<OpenDesignRefresh, String> {
+        // Serialize the short cache commit and publication with switch writes.
+        // Never hold this lock during the accessibility scan.
+        let _settings = self.settings_revision.lock().unwrap();
+        if self.core.opendesign_scan_generation() != Some(generation) {
+            return Err("OpenDesign was turned off".into());
+        }
+        let refresh = record();
         let snapshot = self.core.publish_opendesign_manual();
         let _ = self.app.emit(SNAPSHOT_EVENT, &snapshot);
+        Ok(refresh)
+    }
+
+    pub(crate) fn opendesign_scan_generation(&self) -> Option<u64> {
+        self.core.opendesign_scan_generation()
+    }
+
+    /// Whether one tool is currently collected (the per-tool on/off
+    /// switch). The manual refresh commands use this to refuse an explicit
+    /// scan of a turned-off tool: the switch means the source is not
+    /// touched at all, an explicit user scan included.
+    pub(crate) fn provider_tool_monitored(&self, provider_id: &str) -> bool {
+        self.core.provider_monitored_by_id(provider_id)
     }
 
     /// Requests one shared cycle after the system wakes from sleep or
@@ -5018,11 +5330,65 @@ impl RuntimeHandle {
         Ok(settings)
     }
 
+    /// Applies the settings lane's per-tool monitor flags (see
+    /// [`RuntimeCore::set_provider_monitoring`]). The store persists first:
+    /// a failed save is reported and nothing is applied, so the UI never
+    /// claims a success that did not happen. When the effective
+    /// configuration changed, a fresh snapshot is emitted immediately (an
+    /// off tool's entry must stop reading as live in every window without
+    /// waiting for the next cycle), and one refresh is triggered when a
+    /// tool was turned back on.
+    pub fn set_provider_monitoring(&self, monitored: HashMap<String, bool>) -> Result<OperationalSettings, String> {
+        let mut revision = self.settings_revision.lock().unwrap();
+        let store = self.core.provider_prefs.as_ref().ok_or("Provider persistence unavailable")?;
+        let known: HashSet<String> = self
+            .core
+            .specs_snapshot()
+            .iter()
+            .map(|spec| spec.kind)
+            .filter(|kind| !is_codex_provider_id(kind.id()))
+            .map(|kind| kind.id().to_string())
+            .collect();
+        let mut merged = store.monitored();
+        if monitored.is_empty() { merged.clear(); }
+        for (id, value) in &monitored {
+            if known.contains(id) { merged.insert(id.clone(), *value); }
+        }
+        // Which tools are effectively on before and after this write: a
+        // tool that transitions off -> on earns exactly one refresh.
+        let enabled_before = self.core.enabled_provider_ids();
+        store.set_monitored(&merged).map_err(|_| "Could not persist provider preferences")?;
+        let changed = self.core.set_provider_monitoring(&merged);
+        if !changed {
+            // Repeated identical writes are no-ops: no revision bump, no
+            // events, no refresh.
+            return Ok(self.operational_settings_at(*revision));
+        }
+        let enabled_after = self.core.enabled_provider_ids();
+        let reenabled = enabled_after.difference(&enabled_before).next().is_some();
+        *revision += 1;
+        let settings = self.operational_settings_at(*revision);
+        let _ = self.app.emit(SNAPSHOT_EVENT, &self.core.snapshot());
+        let _ = self.app.emit("operational-settings-changed", &settings);
+        if reenabled {
+            self.request_refresh();
+        }
+        Ok(settings)
+    }
+
     fn operational_settings_at(&self, revision: u64) -> OperationalSettings {
         OperationalSettings {
             revision,
             quota_notifications: self.notifications.as_ref().map(|lane| lane.diagnostic_counts().0).unwrap_or(false),
             monitored: self.core.wallet_specs.iter().map(|spec| (spec.id.to_string(), self.core.wallet_monitored(spec))).collect(),
+            provider_monitored: self
+                .core
+                .specs_snapshot()
+                .iter()
+                .map(|spec| spec.kind)
+                .filter(|kind| !is_codex_provider_id(kind.id()))
+                .map(|kind| (kind.id().to_string(), self.core.provider_monitored(kind)))
+                .collect(),
         }
     }
     pub fn operational_settings(&self) -> OperationalSettings {
@@ -5269,6 +5635,15 @@ pub fn start(app: AppHandle) -> RuntimeHandle {
             dir.join(crate::wallet_prefs::WALLET_PREFS_FILE_NAME),
         ))
     });
+    // Per-tool on/off preferences: one bounded JSON file, loaded before the
+    // scheduler's first cycle so a tool the user turned off is never
+    // touched — the startup cycle included. An unresolvable data dir
+    // degrades to per-kind defaults instead of blocking startup.
+    let provider_prefs = app.path().app_data_dir().ok().map(|dir| {
+        Arc::new(crate::provider_prefs::ProviderPrefsStore::open(
+            dir.join(crate::provider_prefs::PROVIDER_PREFS_FILE_NAME),
+        ))
+    });
     // Per-account OpenAI/Codex configuration: one bounded JSON file,
     // loaded before the scheduler's first cycle so a configured second
     // account is collected from the startup cycle on. An unresolvable data
@@ -5288,6 +5663,7 @@ pub fn start(app: AppHandle) -> RuntimeHandle {
                 .with_wallets(production_wallets())
                 .with_wallet_preferences(wallet_prefs.clone())
                 .with_last_good_store(last_good.clone())
+                .with_provider_preferences(provider_prefs.clone())
                 .with_history_store(history.clone())
                 .with_usage_intelligence_store(usage_intelligence.clone())
                 .with_notification_lane(notifications.clone()),
@@ -5420,6 +5796,20 @@ pub fn set_wallet_monitoring(
     monitored: HashMap<String, bool>,
 ) -> Result<OperationalSettings, String> {
     handle.set_wallet_monitoring(monitored)
+}
+
+/// The per-tool on/off switches (settings drawer, main window only).
+/// Forwards the persisted TS map on every change; the provider-prefs store
+/// persists it itself, which covers the scheduler's immediate startup cycle
+/// before any window attaches. Unknown ids and the two OpenAI/Codex
+/// accounts are ignored at the gate — those keep their own account switch.
+/// An empty map clears every explicit choice back to the defaults.
+#[tauri::command]
+pub fn set_provider_monitoring(
+    handle: tauri::State<RuntimeHandle>,
+    monitored: HashMap<String, bool>,
+) -> Result<OperationalSettings, String> {
+    handle.set_provider_monitoring(monitored)
 }
 
 /// The configured OpenAI/Codex accounts (settings drawer). The Rust side
@@ -13598,6 +13988,424 @@ mod tests {
         assert_eq!(reloaded[1].codex_home, home_c.to_str().unwrap());
 
         let _ = std::fs::remove_dir_all(&temp_root);
+    }
+
+    // ---------- per-tool on/off switches (provider preferences) ----------
+
+    fn provider_prefs_path(tag: &str) -> std::path::PathBuf {
+        static COUNTER: AtomicUsize = AtomicUsize::new(0);
+        let n = COUNTER.fetch_add(1, Ordering::SeqCst);
+        let path = std::env::temp_dir().join(format!(
+            "limitscope-provider-prefsrt-{tag}-{}-{n}.json",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        path
+    }
+
+    fn remove_provider_prefs(path: &std::path::Path) {
+        let _ = std::fs::remove_file(path);
+        let _ = std::fs::remove_file(path.with_extension("json.tmp"));
+    }
+
+    /// A core with one counting spec per given kind and a fresh, empty
+    /// provider-prefs store attached (the preference lane active, no
+    /// stored choices — so the per-kind defaults apply). Returns the core,
+    /// the per-spec call counters, and the store path for cleanup.
+    fn provider_prefs_core(
+        kinds: &[ProviderKind],
+    ) -> (Arc<RuntimeCore>, Vec<Arc<AtomicUsize>>, std::path::PathBuf) {
+        let path = provider_prefs_path("core");
+        let prefs = Arc::new(crate::provider_prefs::ProviderPrefsStore::open(path.clone()));
+        let (core, calls) = provider_prefs_core_with(kinds, Some(prefs));
+        (core, calls, path)
+    }
+
+    fn provider_prefs_core_with(
+        kinds: &[ProviderKind],
+        prefs: Option<Arc<crate::provider_prefs::ProviderPrefsStore>>,
+    ) -> (Arc<RuntimeCore>, Vec<Arc<AtomicUsize>>) {
+        let mut specs = Vec::new();
+        let mut calls = Vec::new();
+        for kind in kinds {
+            let counter = Arc::new(AtomicUsize::new(0));
+            let name = kind.name();
+            let id = kind.id();
+            specs.push(counting_spec(*kind, counter.clone(), move |_nth| {
+                Ok(ok_usage(id, name, 42.0))
+            }));
+            calls.push(counter);
+        }
+        let mut core = RuntimeCore::with_injections(specs, 5, Box::new(|| 0), Box::new(fixed_now));
+        if let Some(store) = prefs {
+            core = core.with_provider_preferences(Some(store));
+        }
+        (Arc::new(core), calls)
+    }
+
+    #[test]
+    fn disabled_placeholders_survive_both_startup_store_orders() {
+        for prefs_first in [true, false] {
+            let path = provider_prefs_path("startup-order");
+            let prefs = Some(Arc::new(crate::provider_prefs::ProviderPrefsStore::open(path.clone())));
+            let cache = Some(Arc::new(ProviderLastGoodStore::open(path.with_extension("cache"))));
+            let spec = counting_spec(ProviderKind::Zai, Arc::new(AtomicUsize::new(0)), |_| {
+                panic!("startup must not fetch")
+            });
+            let core = RuntimeCore::with_injections(vec![spec], 5, Box::new(|| 0), Box::new(fixed_now));
+            let core = if prefs_first {
+                core.with_provider_preferences(prefs).with_last_good_store(cache)
+            } else {
+                core.with_last_good_store(cache).with_provider_preferences(prefs)
+            };
+            let snapshot = core.snapshot();
+            assert_eq!(snapshot.providers.len(), 1);
+            assert_eq!(snapshot.providers[0].id, "zai");
+            assert_eq!(snapshot.providers[0].health, ProviderHealth::Unknown);
+            remove_provider_prefs(&path);
+        }
+    }
+
+    #[test]
+    fn opendesign_off_discards_in_flight_scan_even_after_reenable() {
+        let (core, _, path) = provider_prefs_core(&[ProviderKind::OpenDesign]);
+        let generation = core.opendesign_scan_generation().unwrap();
+        core.set_provider_monitoring(&HashMap::from([("opendesign".into(), false)]));
+        assert_eq!(core.opendesign_scan_generation(), None);
+        let before = core.snapshot();
+        let after = core.publish_opendesign_manual_result(1, Some(opendesign_refresh(
+            OpenDesignStatus::Ok, "late", Some(opendesign_snapshot(&fixed_now().to_rfc3339())),
+        )));
+        assert_eq!(after.seq, before.seq);
+        assert_eq!(after.providers[0].health, ProviderHealth::Unknown);
+        assert!(!core.inner.lock().unwrap().last_good.contains_key("opendesign"));
+        core.set_provider_monitoring(&HashMap::new());
+        assert_ne!(core.opendesign_scan_generation().unwrap(), generation);
+        remove_provider_prefs(&path);
+    }
+
+    #[test]
+    fn tool_defaults_are_off_for_the_token_plan_tools_and_on_for_the_rest() {
+        assert!(!ProviderKind::Zai.monitored_by_default());
+        assert!(!ProviderKind::QwenTokenPlan.monitored_by_default());
+        assert!(!ProviderKind::MiniMaxTokenPlan.monitored_by_default());
+        assert!(ProviderKind::Grok.monitored_by_default());
+        assert!(ProviderKind::Mistral.monitored_by_default());
+        assert!(ProviderKind::OpenDesign.monitored_by_default());
+        assert!(ProviderKind::ClaudeCode.monitored_by_default());
+        assert!(ProviderKind::Antigravity.monitored_by_default());
+        assert!(ProviderKind::OpenCodeGo.monitored_by_default());
+        // The Codex accounts never consult this default: their own account
+        // switch decides, and a paused account stays visible as today.
+        assert!(ProviderKind::Codex.monitored_by_default());
+        assert!(ProviderKind::CodexSecondary.monitored_by_default());
+    }
+
+    #[tokio::test]
+    async fn an_off_tools_fetch_closure_is_never_called_on_startup_or_refresh() {
+        // Mistral stands in for a default-on tool without a cadence cache
+        // (Grok's 15-minute cache would serve a second cycle from memory).
+        let (core, calls, path) = provider_prefs_core(&[ProviderKind::Zai, ProviderKind::Mistral]);
+        // No stored choice: Z.ai defaults off, Mistral defaults on.
+        core.run_cycle().await;
+        assert_eq!(calls[0].load(Ordering::SeqCst), 0, "default-off Z.ai is never fetched");
+        assert_eq!(calls[1].load(Ordering::SeqCst), 1, "default-on Mistral is fetched");
+
+        // The off tool still has a snapshot entry (an explicit placeholder)
+        // and is flagged, so Settings can turn it back on.
+        let snapshot = core.snapshot();
+        let zai = snapshot.providers.iter().find(|u| u.id == "zai").expect("Z.ai stays in the snapshot");
+        assert_eq!(zai.health, ProviderHealth::Unknown);
+        assert!(zai.limits.is_empty());
+        assert_eq!(snapshot.disabled_provider_ids, vec!["zai".to_string()]);
+        // The off tool counts as neither a failed nor a successful source:
+        // the cycle succeeded because Mistral (the only eligible source) did.
+        assert!(snapshot.cycle_succeeded);
+
+        // A manual refresh touches nothing either.
+        core.run_cycle().await;
+        assert_eq!(calls[0].load(Ordering::SeqCst), 0, "a refresh never fetches an off tool");
+        assert_eq!(calls[1].load(Ordering::SeqCst), 2);
+        remove_provider_prefs(&path);
+    }
+
+    #[tokio::test]
+    async fn a_stored_on_choice_overrides_a_default_off() {
+        let path = provider_prefs_path("stored-on");
+        let prefs = Arc::new(crate::provider_prefs::ProviderPrefsStore::open(path.clone()));
+        prefs
+            .set_monitored(&HashMap::from([("zai".to_string(), true)]))
+            .unwrap();
+        let (core, calls) = provider_prefs_core_with(
+            &[ProviderKind::Zai, ProviderKind::QwenTokenPlan],
+            Some(prefs),
+        );
+        core.run_cycle().await;
+        assert_eq!(calls[0].load(Ordering::SeqCst), 1, "the stored ON wins over the default OFF");
+        assert_eq!(calls[1].load(Ordering::SeqCst), 0, "Qwen keeps its default OFF");
+        let snapshot = core.snapshot();
+        assert_eq!(snapshot.disabled_provider_ids, vec!["qwen-token-plan".to_string()]);
+        assert!(snapshot.cycle_succeeded);
+        remove_provider_prefs(&path);
+    }
+
+    #[tokio::test]
+    async fn tool_preferences_persist_across_a_restart() {
+        let path = provider_prefs_path("restart");
+        {
+            let prefs = Arc::new(crate::provider_prefs::ProviderPrefsStore::open(path.clone()));
+            let (core, calls) = provider_prefs_core_with(&[ProviderKind::Zai], Some(prefs));
+            core.run_cycle().await;
+            assert_eq!(calls[0].load(Ordering::SeqCst), 0, "default off before any choice");
+            // The owner turns Z.ai on; the store persists the choice.
+            assert!(core.set_provider_monitoring(&HashMap::from([("zai".to_string(), true)])));
+            core.run_cycle().await;
+            assert_eq!(calls[0].load(Ordering::SeqCst), 1);
+        }
+        // Restart: the reopened store loads the flag before the first cycle.
+        {
+            let prefs = Arc::new(crate::provider_prefs::ProviderPrefsStore::open(path.clone()));
+            assert_eq!(prefs.monitored().get("zai"), Some(&true));
+            let (core, calls) = provider_prefs_core_with(&[ProviderKind::Zai], Some(prefs));
+            core.run_cycle().await;
+            assert_eq!(
+                calls[0].load(Ordering::SeqCst),
+                1,
+                "the startup cycle collects a tool the user turned on"
+            );
+            assert!(core.snapshot().disabled_provider_ids.is_empty());
+        }
+        remove_provider_prefs(&path);
+    }
+
+    #[tokio::test]
+    async fn a_corrupt_preferences_file_falls_back_to_the_defaults() {
+        let path = provider_prefs_path("corrupt");
+        std::fs::write(&path, "{ not json").expect("write fixture");
+        let prefs = Arc::new(crate::provider_prefs::ProviderPrefsStore::open(path.clone()));
+        assert!(prefs.monitored().is_empty());
+        let (core, calls) = provider_prefs_core_with(
+            &[ProviderKind::Zai, ProviderKind::Grok],
+            Some(prefs),
+        );
+        core.run_cycle().await;
+        assert_eq!(calls[0].load(Ordering::SeqCst), 0, "corrupt file: Z.ai keeps its default OFF");
+        assert_eq!(calls[1].load(Ordering::SeqCst), 1, "corrupt file: Grok keeps its default ON");
+        assert_eq!(core.snapshot().disabled_provider_ids, vec!["zai".to_string()]);
+        remove_provider_prefs(&path);
+    }
+
+    #[tokio::test]
+    async fn enabling_mid_cycle_keeps_the_skipped_tool_until_the_follow_up() {
+        let prefs_path = provider_prefs_path("enable-mid-cycle");
+        let prefs = Arc::new(crate::provider_prefs::ProviderPrefsStore::open(prefs_path.clone()));
+        let calls = Arc::new(AtomicUsize::new(0));
+        // The second fetch blocks on the gate until the test opens it.
+        // Mistral has no cadence cache, so the second cycle really fetches.
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        let spec = {
+            let calls = calls.clone();
+            let gate = gate.clone();
+            ProviderSpec {
+                kind: ProviderKind::Mistral,
+                fetch: Arc::new(move || {
+                    let calls = calls.clone();
+                    let gate = gate.clone();
+                    Box::pin(async move {
+                        let nth = calls.fetch_add(1, Ordering::SeqCst) + 1;
+                        if nth >= 2 {
+                            let _permit = gate.acquire_owned().await.unwrap();
+                        }
+                        Ok(ok_usage("mistral", "Mistral", if nth == 1 { 42.0 } else { 77.0 }))
+                    }) as FetchFuture
+                }),
+            }
+        };
+        let core = Arc::new(
+            RuntimeCore::with_injections(
+                vec![spec, counting_spec(ProviderKind::Zai, Arc::new(AtomicUsize::new(0)), |_| {
+                    Ok(ok_usage("zai", "Z.ai", 42.0))
+                })],
+                5,
+                Box::new(|| 0),
+                Box::new(fixed_now),
+            )
+            .with_provider_preferences(Some(prefs)),
+        );
+        // Z.ai starts with an unknown placeholder.
+        core.run_cycle().await;
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // A second cycle whose fetch blocks until the test opens the gate.
+        let cycling = {
+            let core = core.clone();
+            tokio::spawn(async move { core.run_cycle().await })
+        };
+        while calls.load(Ordering::SeqCst) < 2 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        assert!(core.set_provider_monitoring(&HashMap::from([("zai".to_string(), true)])));
+        gate.add_permits(1);
+        cycling.await.unwrap();
+        let snapshot = core.snapshot();
+        assert!(snapshot.disabled_provider_ids.is_empty());
+        assert_eq!(snapshot.providers[1].id, "zai");
+        assert_eq!(snapshot.providers[1].health, ProviderHealth::Unknown);
+        core.run_cycle().await;
+        assert_eq!(core.snapshot().providers[1].limits[0].used_percent, 42.0);
+        remove_provider_prefs(&prefs_path);
+    }
+
+    #[tokio::test]
+    async fn switching_a_tool_off_mid_cycle_discards_its_late_result() {
+        let prefs_path = provider_prefs_path("mid-cycle");
+        let prefs = Arc::new(crate::provider_prefs::ProviderPrefsStore::open(prefs_path.clone()));
+        let calls = Arc::new(AtomicUsize::new(0));
+        // The second fetch blocks on the gate until the test opens it.
+        // Mistral has no cadence cache, so the second cycle really fetches.
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        let spec = {
+            let calls = calls.clone();
+            let gate = gate.clone();
+            ProviderSpec {
+                kind: ProviderKind::Mistral,
+                fetch: Arc::new(move || {
+                    let calls = calls.clone();
+                    let gate = gate.clone();
+                    Box::pin(async move {
+                        let nth = calls.fetch_add(1, Ordering::SeqCst) + 1;
+                        if nth >= 2 {
+                            let _permit = gate.acquire_owned().await.unwrap();
+                        }
+                        Ok(ok_usage("mistral", "Mistral", if nth == 1 { 42.0 } else { 77.0 }))
+                    }) as FetchFuture
+                }),
+            }
+        };
+        let core = Arc::new(
+            RuntimeCore::with_injections(
+                vec![spec],
+                5,
+                Box::new(|| 0),
+                Box::new(fixed_now),
+            )
+            .with_provider_preferences(Some(prefs)),
+        );
+        // Grok is on by default; give it a retained reading first.
+        core.run_cycle().await;
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // A second cycle whose fetch blocks until the test opens the gate.
+        let cycling = {
+            let core = core.clone();
+            tokio::spawn(async move { core.run_cycle().await })
+        };
+        while calls.load(Ordering::SeqCst) < 2 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        // The owner turns the tool off while the fetch is in flight.
+        assert!(core.set_provider_monitoring(&HashMap::from([("mistral".to_string(), false)])));
+        gate.add_permits(1);
+        cycling.await.unwrap();
+
+        // The late result is not published: the entry stays frozen at the
+        // first cycle's reading, and the tool is flagged off.
+        let snapshot = core.snapshot();
+        let mistral = snapshot.providers.iter().find(|u| u.id == "mistral").expect("entry kept");
+        assert_eq!(mistral.limits[0].used_percent, 42.0, "the late 77% result is discarded");
+        assert_eq!(snapshot.disabled_provider_ids, vec!["mistral".to_string()]);
+        // The off tool counts as no source at all: with nothing eligible the
+        // cycle is not a success.
+        assert!(!snapshot.cycle_succeeded);
+        remove_provider_prefs(&prefs_path);
+    }
+
+    #[tokio::test]
+    async fn reenabling_a_tool_is_an_enabled_transition_and_one_refresh_follows() {
+        let (core, calls, path) = provider_prefs_core(&[ProviderKind::Zai]);
+        core.run_cycle().await;
+        assert_eq!(calls[0].load(Ordering::SeqCst), 0);
+        let enabled_before = core.enabled_provider_ids();
+        assert!(!enabled_before.contains("zai"));
+
+        // The handle compares the effective sets around the write and
+        // triggers exactly one refresh when a tool transitions off -> on.
+        assert!(core.set_provider_monitoring(&HashMap::from([("zai".to_string(), true)])));
+        let enabled_after = core.enabled_provider_ids();
+        let reenabled: Vec<&String> = enabled_after.difference(&enabled_before).collect();
+        assert_eq!(reenabled, vec!["zai"], "exactly the re-enabled tool transitions");
+
+        // The refreshed cycle collects the tool like any monitored one.
+        core.run_cycle().await;
+        assert_eq!(calls[0].load(Ordering::SeqCst), 1);
+        let snapshot = core.snapshot();
+        assert!(snapshot.disabled_provider_ids.is_empty());
+        assert!(snapshot.cycle_succeeded);
+
+        // Repeated identical writes are no-ops.
+        assert!(!core.set_provider_monitoring(&HashMap::from([("zai".to_string(), true)])));
+        // Unknown ids and the Codex accounts are ignored at the gate.
+        assert!(!core.set_provider_monitoring(&HashMap::from([
+            ("zai".to_string(), true),
+            ("time-travel-tool".to_string(), false),
+            (PRIMARY_ACCOUNT_ID.to_string(), false),
+        ])));
+        assert!(!core.snapshot().disabled_provider_ids.iter().any(|id| id == PRIMARY_ACCOUNT_ID));
+        remove_provider_prefs(&path);
+    }
+
+    #[tokio::test]
+    async fn an_off_tool_justifies_no_reset_wake() {
+        let (core, _calls, path) = provider_prefs_core(&[ProviderKind::Grok]);
+        core.run_cycle().await;
+        // Give Grok a plausible future reset, then turn it off: its frozen
+        // reading must not schedule a reset wake anymore.
+        {
+            let mut inner = core.inner.lock().unwrap();
+            if let Some(usage) = inner.usages.iter_mut().find(|u| u.id == "grok") {
+                usage.limits[0].reset_at = Some("2026-09-29T13:00:00Z".to_string());
+            }
+        }
+        assert!(core.earliest_reset_wake_at().is_some(), "an on tool justifies a wake");
+        assert!(core.set_provider_monitoring(&HashMap::from([("grok".to_string(), false)])));
+        assert!(
+            core.earliest_reset_wake_at().is_none(),
+            "an off tool's frozen reset justifies no wake"
+        );
+        remove_provider_prefs(&path);
+    }
+
+    #[test]
+    fn codex_accounts_never_appear_in_the_provider_preferences_gate() {
+        let (core, _calls, path) = provider_prefs_core(&[ProviderKind::Codex]);
+        // Even an explicit false for a Codex id is ignored: the account
+        // keeps its own monitoring switch and stays visible as today.
+        assert!(!core.set_provider_monitoring(&HashMap::from([(
+            PRIMARY_ACCOUNT_ID.to_string(),
+            false,
+        )])));
+        let snapshot = core.snapshot();
+        assert!(snapshot.disabled_provider_ids.is_empty());
+        assert!(snapshot
+            .providers
+            .iter()
+            .all(|usage| usage.monitoring_paused.is_none()));
+        remove_provider_prefs(&path);
+    }
+
+    #[tokio::test]
+    async fn a_core_without_the_preference_lane_keeps_collecting_everything() {
+        // The degraded direction: no lane attached (no resolvable data dir)
+        // means no gating at all — the legacy behavior, so a degraded
+        // startup never silently stops collecting a tool.
+        let (core, calls) = provider_prefs_core_with(
+            &[ProviderKind::Zai, ProviderKind::QwenTokenPlan],
+            None,
+        );
+        core.run_cycle().await;
+        assert_eq!(calls[0].load(Ordering::SeqCst), 1);
+        assert_eq!(calls[1].load(Ordering::SeqCst), 1);
+        assert!(core.snapshot().disabled_provider_ids.is_empty());
     }
 
 }

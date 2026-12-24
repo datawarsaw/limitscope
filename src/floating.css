@@ -120,6 +120,7 @@ html[data-window="floating"] body {
 }
 
 .fq-item {
+  container: quota-slot / inline-size;
   /* Semantic quota color; the level classes below retune it per state. */
   --fq-quota: var(--green);
   position: relative;
@@ -343,6 +344,8 @@ html[data-window="floating"] body {
   cursor: pointer;
 }
 
+.fq-grip + .fq-wallet { margin-inline-start: auto; }
+
 /* The wallet follows the last provider, so it carries the same hairline a
    provider segment uses to separate itself from the one before it. */
 .fq-item + .fq-wallet::before {
@@ -436,6 +439,21 @@ html[data-window="floating"] body {
   transition: --fq-quota 240ms ease;
 }
 
+/* When the window is squeezed, stack the mark and value in the same
+   segment so a warning never overlaps the next tool. */
+@container quota-slot (max-width: 62px) {
+  .fq-mark, .fq-readout, .fq-meter {
+    position: absolute;
+    left: 50%;
+    transform: translateX(-50%);
+  }
+  .fq-mark { top: 1px; grid-row: auto; }
+  .fq-readout { top: 21px; gap: 2px; }
+  .fq-percent { font-size: 11px; }
+  .fq-meter { bottom: 4px; width: 70%; }
+  .fq-warn { width: 11px; height: 11px; font-size: 9px; }
+}
+
 .fq-meter-fill {
   display: block;
   height: 100%;
@@ -452,6 +470,7 @@ html[data-window="floating"] body {
 }
 
 .fq-empty {
+  flex: 1 1 auto;
   margin: 0;
   align-self: center;
   padding: 0 12px;

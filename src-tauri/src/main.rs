@@ -31,6 +31,7 @@ mod notifications;
 mod opencode_go;
 mod opendesign;
 mod provider_error;
+mod provider_prefs;
 mod qwen_token_plan;
 mod reset_plausibility;
 mod runtime;
@@ -192,6 +193,7 @@ fn main() {
             runtime::set_refresh_interval,
             runtime::set_quota_notifications_enabled,
             runtime::set_wallet_monitoring,
+            runtime::set_provider_monitoring,
             runtime::get_operational_settings,
             runtime::get_codex_accounts,
             runtime::set_codex_accounts,
