@@ -33,19 +33,13 @@
 //!   stored or shown;
 //! - reset-cycle re-arm: fired thresholds re-arm only when the window
 //!   reports a genuinely new cycle. A changed, valid `resetAt` is treated as
-//!   the SAME cycle — the bound is updated and the peak advances, but the
-//!   fired marks and the crossing baseline are kept — when it moved by at
-//!   most 60s in either direction (provider jitter), or when it moved
-//!   forward while the previous `resetAt` had not yet passed at the
-//!   evaluation time (60s of clock slack) and usage did not drop by more
-//!   than 5 points from the last baseline: that is a rolling window
-//!   re-anchoring `now + window`, not a reset. Anything else — a forward
-//!   move whose predecessor already elapsed or that arrives with a
-//!   > 5-point usage drop, or a backward move larger than 60s — re-arms as
-//!   before. Recovery additionally requires the new `resetAt` to be later
-//!   than the previous valid one. A window without a usable `resetAt` is
-//!   undatable and never re-arms — no time-of-day guessing, no usage-drop
-//!   heuristics;
+//!   the same cycle within 60s of its opening reset time in either direction.
+//!   Larger forward moves also stay in that cycle while the opening reset
+//!   is still ahead (60s clock slack) and usage has fallen at most 5 points
+//!   since the last sample. Rolling observations advance the peak without
+//!   moving the anchor. Alerts show the latest usable reset time instead.
+//!   Other changes re-arm thresholds. Only forward transitions can recover.
+//!   Undatable windows never re-arm by time or usage alone.
 //! - eligibility: notifications require a usable current observation, using
 //!   exactly the history store's recording rules
 //!   (`history::observations_from_usages`): failed, stale, errored
@@ -156,8 +150,7 @@ struct WindowState {
     account: Option<String>,
     window_label: String,
     /// Canonical `resetAt` of the cycle these `fired` marks belong to.
-    /// A same-cycle rolling or jitter move updates this bound without
-    /// voiding the marks. `None` (or an unparseable stored value) means
+    /// This anchor stays fixed across rolling and jitter observations. `None` (or an unparseable stored value) means
     /// undatable: no re-arm.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     reset_at: Option<String>,
@@ -351,12 +344,12 @@ impl NotificationLane {
                 // A changed, valid `resetAt` is a genuinely new cycle only
                 // when the evidence says the window actually reset. A move
                 // within the 60s jitter tolerance (either direction), or a
-                // forward roll whose previous resetAt has not yet passed at
+                // forward roll whose opening resetAt has not yet passed at
                 // this evaluation time (60s of clock slack) while usage did
                 // not drop by more than 5 points from the last baseline, is
                 // the SAME cycle — typically a rolling window re-anchoring
-                // `now + window` on every sample. Same cycle: track the new
-                // bound and advance the peak, but keep the fired marks, the
+                // `now + window` on every sample. Same cycle: keep the anchor
+                // and advance the peak, but keep the fired marks, the
                 // crossing baseline, and the recovery evidence. Anything
                 // else re-arms as before; recovery additionally needs the
                 // forward transition captured here.
@@ -388,10 +381,7 @@ impl NotificationLane {
                                 && current > now_ms.saturating_add(60_000)
                                 && matches!(entry.last_percent, Some(last) if observation.used_percent >= last - 5.0);
                             if within_jitter || rolling_forward {
-                                // Same cycle: update the bound, keep fired /
-                                // last_percent / prev evidence, advance the
-                                // peak. No re-arm, no recovery evaluation.
-                                entry.reset_at = Some(canonical_timestamp(new_reset));
+                                // Moving the anchor here would postpone re-arm forever.
                                 entry.cycle_peak = Some(
                                     entry
                                         .cycle_peak
@@ -462,6 +452,9 @@ impl NotificationLane {
                     );
                 }
 
+                let display_reset = || new_reset_ms.map(canonical_timestamp)
+                    .or_else(|| entry.reset_at.clone());
+
                 // ---- recovery detection (v0.6, conservative) ----
                 // Fires ONLY on the reset-transition observation itself:
                 // previous valid reset, new valid reset later, previous peak
@@ -484,7 +477,7 @@ impl NotificationLane {
                         window_label: observation.window_label.clone(),
                         used_percent: observation.used_percent,
                         account: observation.account.clone(),
-                        reset_at: entry.reset_at.clone(),
+                        reset_at: display_reset(),
                     };
                     pending.push(Pending {
                         key: key.clone(),
@@ -528,7 +521,7 @@ impl NotificationLane {
                         window_label: observation.window_label.clone(),
                         used_percent: observation.used_percent,
                         account: observation.account.clone(),
-                        reset_at: entry.reset_at.clone(),
+                        reset_at: display_reset(),
                     };
                     pending.push(Pending {
                         key,
@@ -1156,7 +1149,75 @@ mod tests {
         assert_eq!(harness.deliveries().len(), 2);
     }
 
-    // 5b. a rolling resetAt never re-arms: 70 -> 82 fires NEAR LIMIT exactly once
+    fn rolling_sample(h: &Harness, minute: i64, percent: f64) -> Vec<QuotaNotification> {
+        let now = NOW_MS + minute * 60_000;
+        let reset = canonical_timestamp(now + 300 * 60_000);
+        h.cycle_at(&[with_reset_at(usage(percent), &reset)], now)
+    }
+
+    fn assert_rolling_rearms(cadence: i64) {
+        let h = enabled_harness("rolling-rearm");
+        assert!(rolling_sample(&h, 0, 70.0).is_empty());
+        let first = rolling_sample(&h, cadence, 82.0);
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].kind, ThresholdKind::NearLimit);
+        let mut recoveries = Vec::new();
+        for minute in (2 * cadence..=300).step_by(cadence as usize) {
+            let percent = (82.0 - (minute - cadence) as f64 / 3.0).max(0.0);
+            recoveries.extend(rolling_sample(&h, minute, percent));
+        }
+        assert_eq!(recoveries.len(), 1);
+        assert_eq!(recoveries[0].kind, ThresholdKind::Recovery);
+        assert!(rolling_sample(&h, 1440, 0.0).is_empty());
+        let next = rolling_sample(&h, 1440 + cadence, 85.0);
+        assert_eq!(next.len(), 1);
+        assert_eq!(next[0].kind, ThresholdKind::NearLimit);
+    }
+
+    #[test]
+    fn five_minute_rolling_window_recovers_and_alerts_the_next_day() {
+        assert_rolling_rearms(5);
+    }
+
+    #[test]
+    fn one_minute_rolling_window_recovers_and_alerts_the_next_day() {
+        assert_rolling_rearms(1);
+    }
+
+    #[test]
+    fn minute_steps_eventually_exceed_jitter_and_allow_a_real_drop() {
+        let h = enabled_harness("minute-drop");
+        assert!(rolling_sample(&h, 0, 95.0).is_empty());
+        assert!(rolling_sample(&h, 1, 95.0).is_empty());
+        let notes = rolling_sample(&h, 2, 0.0);
+        assert_eq!(notes.len(), 1);
+        assert_eq!(notes[0].kind, ThresholdKind::Recovery);
+    }
+
+    #[test]
+    fn elapsed_anchor_is_a_baseline_not_a_repeat_crossing() {
+        let h = enabled_harness("rolling-high");
+        assert!(rolling_sample(&h, 0, 70.0).is_empty());
+        assert_eq!(rolling_sample(&h, 5, 85.0).len(), 1);
+        assert!(rolling_sample(&h, 301, 85.0).is_empty());
+        assert!(rolling_sample(&h, 302, 85.0).is_empty());
+    }
+
+    #[test]
+    fn rolling_alert_displays_the_latest_bound() {
+        let h = enabled_harness("rolling-copy");
+        let now = Utc::now().timestamp_millis();
+        let anchor = canonical_timestamp(now + 60 * 60_000);
+        let latest = canonical_timestamp(now + 305 * 60_000 + 30_000);
+        h.cycle_at(&[with_reset_at(usage(70.0), &anchor)], now);
+        let notes = h.cycle_at(&[with_reset_at(usage(82.0), &latest)], now + 5 * 60_000);
+        let note = &notes[0];
+        assert_eq!(note.reset_at.as_ref(), Some(&latest));
+        let (_, body) = notification_copy("Tool", "5h", note.kind, 82.0, note.reset_at.as_deref());
+        assert_eq!(body, "5h · resets in 5h 5m");
+    }
+
+    // 5b. before the anchor elapses: 70 -> 82 fires NEAR LIMIT exactly once
     #[test]
     fn rolling_reset_at_fires_near_limit_exactly_once() {
         let harness = enabled_harness("rolling-reset");
