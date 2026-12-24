@@ -655,25 +655,33 @@ fn validate_canonical(
 // ---------- reset detection ----------
 
 /// True when `curr` opens a new quota reset cycle relative to `prev`.
-/// Detects two signals:
-/// 1. `used_percent` dropped significantly (> 5% drop, matching engine reset detection);
-/// 2. `reset_at` moved forward by > 1 minute (or changed presence/value).
+/// Two signals, mirroring the prediction engine's `opensNewSegment`:
+/// 1. `used_percent` dropped by more than 5 points — a smaller drop is
+///    provider rounding noise, not a reset;
+/// 2. both `reset_at` stamps are valid, the new one is later by more than
+///    60s, AND the previous `reset_at` had already passed at the current
+///    sample's `observed_at` (60s of clock slack) — the provider announced
+///    a new cycle whose predecessor already elapsed.
+///
+/// Anything else is not a boundary: a `reset_at` that keeps moving forward
+/// while its predecessor is still in the future is a rolling window (the
+/// source re-anchors `now + window` on every sample), and a `reset_at`
+/// appearing, disappearing, or moving backward is a correction, not a cycle.
 pub(crate) fn is_reset_boundary(prev: &QuotaObservation, curr: &QuotaObservation) -> bool {
     if curr.used_percent < prev.used_percent - 5.0 {
         return true;
     }
-    match (&prev.reset_at, &curr.reset_at) {
-        (Some(prev_r), Some(curr_r)) => {
-            if let (Some(prev_ms), Some(curr_ms)) = (parse_epoch_ms(prev_r), parse_epoch_ms(curr_r))
-            {
-                curr_ms.saturating_sub(prev_ms) > 60_000
-            } else {
-                prev_r != curr_r
-            }
-        }
-        (None, Some(_)) | (Some(_), None) => true,
-        (None, None) => false,
-    }
+    let (Some(prev_r), Some(curr_r)) = (&prev.reset_at, &curr.reset_at) else {
+        return false;
+    };
+    let (Some(prev_ms), Some(curr_ms), Some(observed_ms)) = (
+        parse_epoch_ms(prev_r),
+        parse_epoch_ms(curr_r),
+        parse_epoch_ms(&curr.observed_at),
+    ) else {
+        return false;
+    };
+    curr_ms.saturating_sub(prev_ms) > 60_000 && prev_ms <= observed_ms.saturating_add(60_000)
 }
 
 // ---------- bounding rules (exact TS `applyRetention` parity) ----------
@@ -2792,6 +2800,86 @@ mod tests {
         );
         assert_eq!(trend2[0].used_percent, 90.0);
         assert_eq!(trend2[1].used_percent, 10.0);
+    }
+
+    // ---------- reset boundary rule: a rolling resetAt is not a reset ----------
+
+    fn observed_with_reset(
+        percent: f64,
+        observed_at_ms: i64,
+        reset_at_ms: Option<i64>,
+    ) -> QuotaObservation {
+        let mut entry = observation(
+            "zai",
+            "5-hour",
+            percent,
+            &canonical_timestamp(observed_at_ms),
+        );
+        entry.reset_at = reset_at_ms.map(canonical_timestamp);
+        entry
+    }
+
+    fn count_boundaries(samples: &[QuotaObservation]) -> usize {
+        samples
+            .windows(2)
+            .filter(|pair| is_reset_boundary(&pair[0], &pair[1]))
+            .count()
+    }
+
+    #[test]
+    fn rolling_reset_at_with_flat_usage_never_opens_a_boundary() {
+        // 288 five-minute samples (24h) of a source that re-anchors its
+        // resetAt to `now + 5h` on every sample: the bound moves forward
+        // five minutes each time, but the previous one never elapses, so
+        // not one of the 287 transitions is a reset.
+        let start = NOW_MS - 288 * 5 * 60_000;
+        let samples: Vec<QuotaObservation> = (0..288)
+            .map(|index| {
+                let observed = start + index * 5 * 60_000;
+                observed_with_reset(40.0, observed, Some(observed + 5 * 60 * 60_000))
+            })
+            .collect();
+        assert_eq!(count_boundaries(&samples), 0);
+    }
+
+    #[test]
+    fn flapping_reset_at_presence_never_opens_a_boundary() {
+        // resetAt appearing and disappearing between samples is a
+        // correction, not a cycle boundary.
+        let samples: Vec<QuotaObservation> = (0..24)
+            .map(|index| {
+                let observed = NOW_MS - (24 - index) * 5 * 60_000;
+                let reset = if index % 2 == 0 {
+                    Some(observed + 60 * 60_000)
+                } else {
+                    None
+                };
+                observed_with_reset(40.0, observed, reset)
+            })
+            .collect();
+        assert_eq!(count_boundaries(&samples), 0);
+    }
+
+    #[test]
+    fn genuine_reset_with_elapsed_reset_at_and_small_drop_opens_one_boundary() {
+        // 3% -> 0% is below the 5-point drop signal, but the previous
+        // resetAt had already passed at the current sample and the new bound
+        // is hours later: a genuine reset.
+        let prev = observed_with_reset(3.0, NOW_MS - 2 * 60 * 60_000, Some(NOW_MS - 60 * 60_000));
+        let curr = observed_with_reset(0.0, NOW_MS, Some(NOW_MS + 4 * 60 * 60_000));
+        assert!(is_reset_boundary(&prev, &curr));
+        assert_eq!(count_boundaries(&[prev, curr]), 1);
+    }
+
+    #[test]
+    fn early_reset_with_a_large_drop_opens_one_boundary() {
+        // The new bound arrives before the previous resetAt elapsed, but
+        // usage collapsed by more than 5 points: the drop itself is the
+        // reset evidence.
+        let prev = observed_with_reset(90.0, NOW_MS - 5 * 60_000, Some(NOW_MS + 5 * 60 * 60_000));
+        let curr = observed_with_reset(10.0, NOW_MS, Some(NOW_MS + 10 * 60 * 60_000));
+        assert!(is_reset_boundary(&prev, &curr));
+        assert_eq!(count_boundaries(&[prev, curr]), 1);
     }
 
     // 10 & 11. prediction 24h query unchanged & compacted history not accidentally used by prediction

@@ -172,8 +172,13 @@ describe("predictWindow — resets", () => {
     expect(p.confidence).toBe("low");
   });
 
-  it("splits when resetAt moves forward, even without a visible drop", () => {
-    const firstCycle = series(0, 150, 30, (m) => 10 + 5 * (m / 60), iso(480));
+  it("splits when resetAt moves forward past an elapsed predecessor, even without a visible drop", () => {
+    // The first cycle's resetAt (minute 160) has already passed by the
+    // transition sample (minute 180), so the forward jump to minute 960
+    // announces a genuine new cycle even though the percentage did not
+    // visibly drop. A forward move whose predecessor is still in the
+    // future would be a rolling bound, not a reset (see below).
+    const firstCycle = series(0, 150, 30, (m) => 10 + 5 * (m / 60), iso(160));
     const secondCycle = series(180, 360, 30, (m) => 22.5 + 5 * ((m - 180) / 60), iso(960));
     const p = predict([...firstCycle, ...secondCycle])!;
     expect(p.basis.segmentCount).toBe(2);
@@ -207,6 +212,75 @@ describe("predictWindow — resets", () => {
     expect(p.willExhaustBeforeReset).toBeUndefined();
     expect(p.confidence).toBe("low");
     expect(p.risk).toBeUndefined();
+  });
+});
+
+describe("predictWindow — rolling resetAt (reset-boundary rule)", () => {
+  // A source that re-anchors resetAt to `now + window` on every sample moves
+  // its bound forward at every sample while the previous bound never
+  // elapses. That is one continuous cycle, not a reset per sample.
+
+  it("keeps 288 rolling samples with flat usage in a single segment (0 boundaries)", () => {
+    const rolling = Array.from({ length: 288 }, (_, index) => {
+      const observedAtMs = BASE + index * 5 * 60_000;
+      return {
+        providerId: "p",
+        windowLabel: "w",
+        usedPercent: 40,
+        observedAt: new Date(observedAtMs).toISOString(),
+        resetAt: new Date(observedAtMs + 5 * HOUR_MS).toISOString(),
+      };
+    });
+    expect(buildSegments(rolling)).toHaveLength(1);
+  });
+
+  it("treats a flapping resetAt (appearing and disappearing) as no boundary", () => {
+    const flapping = Array.from({ length: 24 }, (_, index) => {
+      const observedAtMs = BASE + index * 5 * 60_000;
+      return {
+        providerId: "p",
+        windowLabel: "w",
+        usedPercent: 40,
+        observedAt: new Date(observedAtMs).toISOString(),
+        ...(index % 2 === 0
+          ? { resetAt: new Date(observedAtMs + HOUR_MS).toISOString() }
+          : {}),
+      };
+    });
+    expect(buildSegments(flapping)).toHaveLength(1);
+  });
+
+  it("splits a genuine reset whose previous resetAt elapsed, even on a 3% -> 0% drop", () => {
+    // The 3-point drop is below the drop signal, but the previous resetAt
+    // (minute 60) had passed by the current sample (minute 120) and the new
+    // bound is hours later: a genuine reset.
+    const segments = buildSegments([obsAt(0, 3, iso(60)), obsAt(120, 0, iso(360))]);
+    expect(segments).toHaveLength(2);
+    expect(segments[1].openedByReset).toBe(true);
+  });
+
+  it("splits an early reset when the usage drop is large, even before the old resetAt elapsed", () => {
+    // The new bound (minute 600) arrives while the previous one (minute 300)
+    // is still in the future, but usage collapsed by 80 points: the drop
+    // itself is the reset evidence.
+    const segments = buildSegments([obsAt(0, 90, iso(300)), obsAt(5, 10, iso(600))]);
+    expect(segments).toHaveLength(2);
+    expect(segments[1].openedByReset).toBe(true);
+  });
+
+  it("fits a usable burn rate for a rolling resetAt with steadily rising usage", () => {
+    // Six hours of 15-minute samples at 4%/h, resetAt re-anchored to
+    // now + 5h on every sample. The old rule split every sample into its
+    // own segment, leaving the newest segment with a single sample and no
+    // burn rate at all.
+    const rolling = series(0, 360, 15, (m) => 10 + 4 * (m / 60)).map((o) => ({
+      ...o,
+      resetAt: new Date(Date.parse(o.observedAt) + 5 * HOUR_MS).toISOString(),
+    }));
+    expect(buildSegments(rolling)).toHaveLength(1);
+    const p = predict(rolling)!;
+    expect(p.basis.segmentCount).toBe(1);
+    expect(p.burnRatePerHour).toBeCloseTo(4, 6);
   });
 });
 
@@ -498,8 +572,11 @@ describe("predictWindows", () => {
 // App render, unmounting the entire tree (black window).
 describe("predictWindow — runaway exhaustion projection (MIC-298 regression)", () => {
   // The exact series that crashed v0.3.0 in the field: Z.ai "5-hour" at a
-  // constant 63%, whose resetAt jumped forward mid-session, splitting the
-  // history so the newest segment holds these three samples over ~1.4 min.
+  // constant 63%, whose resetAt jumped forward mid-session. Under the
+  // current boundary rule that jump is a rolling bound (the previous
+  // resetAt had not elapsed at the jump sample and usage never dropped),
+  // so all seven samples form ONE segment — and its constant percentage
+  // still leaves only rounding noise in the fit.
   const crashedZai: QuotaObservation[] = [
     { providerId: "zai", windowLabel: "5-hour", usedPercent: 63, observedAt: "2026-09-28T11:56:29.984Z", resetAt: "2026-09-28T14:54:58.990Z" },
     { providerId: "zai", windowLabel: "5-hour", usedPercent: 63, observedAt: "2026-09-28T11:56:50.675Z", resetAt: "2026-09-28T14:54:58.990Z" },
@@ -511,17 +588,19 @@ describe("predictWindow — runaway exhaustion projection (MIC-298 regression)",
   ];
   const crashNow = "2026-09-28T12:01:30.000Z";
 
-  it("does not throw when float noise makes an idle series' burn rate tiny but positive", () => {
+  it("does not throw when float noise makes an idle series' burn rate tiny", () => {
     const p = predictWindow({
       observations: crashedZai,
       providerId: "zai",
       windowLabel: "5-hour",
       now: crashNow,
     });
-    // The engine segments on the resetAt jump and fits the newest segment,
-    // where the constant percentage leaves only rounding noise.
-    expect(p.burnRatePerHour).toBeGreaterThan(0);
-    expect(p.burnRatePerHour!).toBeLessThan(1e-6);
+    // One segment over the constant percentage: the fit leaves only
+    // rounding noise, clamped at zero from below.
+    expect(p.basis.segmentCount).toBe(1);
+    expect(p.burnRatePerHour).toBeDefined();
+    expect(p.burnRatePerHour!).toBeGreaterThanOrEqual(0);
+    expect(p.burnRatePerHour!).toBeLessThan(1e-8);
     // Before the fix this line itself threw; the estimate is now omitted.
     expect(p.estimatedExhaustionAt).toBeUndefined();
     // The bounded projection fields stay intact.

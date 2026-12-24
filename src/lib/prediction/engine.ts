@@ -112,11 +112,16 @@ function toObservation(
  * Two signals, both deliberately cheap and deterministic:
  * 1. the percentage dropped by more than `resetDropPoints` — a smaller drop
  *    is provider rounding noise, not a reset;
- * 2. `resetAt` moved *forward* by more than the tolerance — the provider
- *    announced a new cycle even if the percentage had not visibly dropped yet.
+ * 2. both `resetAt` stamps are valid, the new one moved *forward* by more
+ *    than the tolerance, AND the previous `resetAt` had already passed at
+ *    the current sample's `observedAt` (the same tolerance serves as the
+ *    clock slack) — the provider announced a new cycle whose predecessor
+ *    already elapsed.
  *
- * A backward `resetAt` movement with no consumption drop is not a reset; the
- * newest value simply supersedes the older one, as a provider correction.
+ * Anything else is not a new cycle: a `resetAt` that keeps moving forward
+ * while its predecessor is still in the future is a rolling window (the
+ * source re-anchors `now + window` on every sample), and a `resetAt` that
+ * appears, disappears, or moves backward is a correction, not a reset.
  */
 function opensNewSegment(
   previous: Sample,
@@ -129,7 +134,8 @@ function opensNewSegment(
   if (
     previous.resetAtMs !== undefined &&
     sample.resetAtMs !== undefined &&
-    sample.resetAtMs - previous.resetAtMs > options.resetAtChangeToleranceMs
+    sample.resetAtMs - previous.resetAtMs > options.resetAtChangeToleranceMs &&
+    previous.resetAtMs <= sample.observedAtMs + options.resetAtChangeToleranceMs
   ) {
     return true;
   }
