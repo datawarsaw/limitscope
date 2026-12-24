@@ -267,12 +267,16 @@ pub fn get_usage_analytics(
         .unwrap_or_default();
     let filtered = crate::history::isolate_codex_accounts_for_fence(observations.clone(), &first);
     let settled = handle.snapshot();
+    let disabled = settled.disabled_provider_ids;
     let settled = crate::history::CodexSnapshotFence::new(&settled.codex_identity_states);
     // The settlement is per Codex slot: a slot whose ownership both
     // captures agree on keeps its rows, a slot that moved loses only its
     // own rows, and every unrelated provider is retained either way.
-    let settled_rows =
+    let mut settled_rows =
         crate::history::settle_codex_accounts_for_fences(filtered, &first, &settled);
+    // Exclude off tools from both trend series and aggregate statistics.
+    // The stored history remains intact for re-enabling.
+    settled_rows.retain(|row| !disabled.contains(&row.provider_id));
     let mut analytics = build_usage_analytics(settled_rows, now_ms, query);
     // The projection is stamped with the scope it was computed under, so a
     // consumer can tell it apart from a response that belongs to an older

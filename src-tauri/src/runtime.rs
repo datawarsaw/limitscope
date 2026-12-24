@@ -3638,14 +3638,15 @@ impl RuntimeCore {
             // forward frozen, and a tool with no reading yet keeps an
             // explicit unknown placeholder so Settings can turn it back on.
             // Stored history and last-good data are kept, never deleted.
-            let disabled_now = self.provider_disabled_locked(&inner, spec.kind);
-            if paused_now || disabled_now {
+            // Enabling during a cycle cannot retroactively schedule a fetch.
+            let skipped = disabled_ids.contains(id) || self.provider_disabled_locked(&inner, spec.kind);
+            if paused_now || skipped {
                 // A paused account or an off tool did not run. Its last
                 // accepted reading is intentionally frozen until collection
                 // resumes.
                 if let Some(frozen) = inner.usages.iter().find(|usage| usage.id == id) {
                     usages.push(frozen.clone());
-                } else if disabled_now {
+                } else if skipped {
                     usages.push(base_usage(spec.kind, ProviderHealth::Unknown, Vec::new()));
                 }
             } else if discarded_codex_ids.contains(id) {
@@ -14129,6 +14130,67 @@ mod tests {
         assert_eq!(calls[1].load(Ordering::SeqCst), 1, "corrupt file: Grok keeps its default ON");
         assert_eq!(core.snapshot().disabled_provider_ids, vec!["zai".to_string()]);
         remove_provider_prefs(&path);
+    }
+
+    #[tokio::test]
+    async fn enabling_mid_cycle_keeps_the_skipped_tool_until_the_follow_up() {
+        let prefs_path = provider_prefs_path("enable-mid-cycle");
+        let prefs = Arc::new(crate::provider_prefs::ProviderPrefsStore::open(prefs_path.clone()));
+        let calls = Arc::new(AtomicUsize::new(0));
+        // The second fetch blocks on the gate until the test opens it.
+        // Mistral has no cadence cache, so the second cycle really fetches.
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        let spec = {
+            let calls = calls.clone();
+            let gate = gate.clone();
+            ProviderSpec {
+                kind: ProviderKind::Mistral,
+                fetch: Arc::new(move || {
+                    let calls = calls.clone();
+                    let gate = gate.clone();
+                    Box::pin(async move {
+                        let nth = calls.fetch_add(1, Ordering::SeqCst) + 1;
+                        if nth >= 2 {
+                            let _permit = gate.acquire_owned().await.unwrap();
+                        }
+                        Ok(ok_usage("mistral", "Mistral", if nth == 1 { 42.0 } else { 77.0 }))
+                    }) as FetchFuture
+                }),
+            }
+        };
+        let core = Arc::new(
+            RuntimeCore::with_injections(
+                vec![spec, counting_spec(ProviderKind::Zai, Arc::new(AtomicUsize::new(0)), |_| {
+                    Ok(ok_usage("zai", "Z.ai", 42.0))
+                })],
+                5,
+                Box::new(|| 0),
+                Box::new(fixed_now),
+            )
+            .with_provider_preferences(Some(prefs)),
+        );
+        // Z.ai starts with an unknown placeholder.
+        core.run_cycle().await;
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // A second cycle whose fetch blocks until the test opens the gate.
+        let cycling = {
+            let core = core.clone();
+            tokio::spawn(async move { core.run_cycle().await })
+        };
+        while calls.load(Ordering::SeqCst) < 2 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        assert!(core.set_provider_monitoring(&HashMap::from([("zai".to_string(), true)])));
+        gate.add_permits(1);
+        cycling.await.unwrap();
+        let snapshot = core.snapshot();
+        assert!(snapshot.disabled_provider_ids.is_empty());
+        assert_eq!(snapshot.providers[1].id, "zai");
+        assert_eq!(snapshot.providers[1].health, ProviderHealth::Unknown);
+        core.run_cycle().await;
+        assert_eq!(core.snapshot().providers[1].limits[0].used_percent, 42.0);
+        remove_provider_prefs(&prefs_path);
     }
 
     #[tokio::test]
