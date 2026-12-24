@@ -54,6 +54,9 @@ const IPC_SURFACE = new Set([
   "runtime::set_quota_notifications_enabled",
   "runtime::set_codex_accounts",
   "runtime::set_wallet_monitoring",
+  // Per-tool on/off switches (main window only): the runtime gates each
+  // tool's collection on the persisted flags; TS never fetches.
+  "runtime::set_provider_monitoring",
   "history::get_history",
   "history::get_history_range",
   "history::clear_history",

@@ -618,9 +618,19 @@ where
 /// Reads OpenDesign Cloud's Plan & balance values once, through Windows UI
 /// Automation, and returns the attempt plus the retained last-known reading.
 /// Callers must invoke this only on explicit user action — nothing in this
-/// module ever schedules itself.
+/// module ever schedules itself. A tool the user turned off refuses the
+/// scan: the on/off switch means the source is not touched at all, an
+/// explicit scan included.
 #[tauri::command]
-pub async fn refresh_opendesign_usage(app: tauri::AppHandle) -> OpenDesignRefresh {
+pub async fn refresh_opendesign_usage(app: tauri::AppHandle) -> Result<OpenDesignRefresh, String> {
+    {
+        use tauri::Manager;
+        if let Some(handle) = app.try_state::<crate::runtime::RuntimeHandle>() {
+            if !handle.provider_tool_monitored(crate::runtime::ProviderKind::OpenDesign.id()) {
+                return Err("OpenDesign is turned off".to_string());
+            }
+        }
+    }
     let observed_at = wire_stamp(Utc::now());
     let outcome = tauri::async_runtime::spawn_blocking(perform_scan)
         .await
@@ -656,7 +666,7 @@ pub async fn refresh_opendesign_usage(app: tauri::AppHandle) -> OpenDesignRefres
     use tauri::Manager;
     app.state::<crate::runtime::RuntimeHandle>()
         .publish_opendesign_manual();
-    refresh
+    Ok(refresh)
 }
 
 /// Dispatches to the platform reader. Off-Windows builds answer unknown:

@@ -513,9 +513,19 @@ where
 /// Reads Grok Bot's Usage & Billing values once, through Windows UI
 /// Automation, and returns the attempt plus the retained last-known reading.
 /// Callers must invoke this only on explicit user action — nothing in this
-/// module ever schedules itself.
+/// module ever schedules itself. The observation rides the Grok tool, so a
+/// Grok the user turned off refuses the scan too: the on/off switch means
+/// the source is not touched at all, an explicit scan included.
 #[tauri::command]
-pub async fn refresh_grok_bot_usage() -> GrokBotRefresh {
+pub async fn refresh_grok_bot_usage(app: tauri::AppHandle) -> Result<GrokBotRefresh, String> {
+    {
+        use tauri::Manager;
+        if let Some(handle) = app.try_state::<crate::runtime::RuntimeHandle>() {
+            if !handle.provider_tool_monitored(crate::runtime::ProviderKind::Grok.id()) {
+                return Err("Grok is turned off".to_string());
+            }
+        }
+    }
     let observed_at = wire_stamp(Utc::now());
     let outcome = tauri::async_runtime::spawn_blocking(perform_scan)
         .await
@@ -532,14 +542,14 @@ pub async fn refresh_grok_bot_usage() -> GrokBotRefresh {
         retain_reading(&mut cache, &outcome)
     };
 
-    GrokBotRefresh {
+    Ok(GrokBotRefresh {
         status: outcome.status,
         observed_at,
         used_percent: snapshot.used_percent,
         reset_text: snapshot.reset_text,
         app_version: snapshot.app_version,
         last_known,
-    }
+    })
 }
 
 /// Dispatches to the platform reader. Off-Windows builds answer `unknown`:
