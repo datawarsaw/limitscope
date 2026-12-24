@@ -2551,6 +2551,7 @@ struct RuntimeInner {
     /// candidates were never persisted, so nothing is lost).
     pending_confirmations: HashMap<WindowKey, PendingConfirmation>,
     opendesign_manual_revision: u64,
+    opendesign_scan_generation: u64,
 }
 
 
@@ -2779,6 +2780,7 @@ impl RuntimeCore {
                 store.hydrate_wallets(&self.wallet_specs, (self.now)());
             let mut inner = self.inner.lock().unwrap();
             inner.usages = usages;
+            self.seed_disabled_tools(&mut inner, &specs);
             inner.last_good = last_good;
             merge_hydrated_wallets(&mut inner.wallets, wallets);
             inner.wallet_last_good = wallet_last_good;
@@ -3054,21 +3056,25 @@ impl RuntimeCore {
             // Seed an explicit placeholder for every off tool that has no
             // entry yet, so it stays visible in the snapshot (and in
             // Settings) from the first snapshot on.
-            for spec in specs.iter() {
-                if self.provider_disabled_locked(&inner, spec.kind)
-                    && !inner.usages.iter().any(|usage| usage.id == spec.kind.id())
-                {
-                    inner.usages.push(base_usage(spec.kind, ProviderHealth::Unknown, Vec::new()));
-                }
-            }
-            inner.usages.sort_by_key(|usage| {
-                specs
-                    .iter()
-                    .position(|spec| spec.kind.id() == usage.id)
-                    .unwrap_or(usize::MAX)
-            });
+            self.seed_disabled_tools(&mut inner, &specs);
         }
         self
+    }
+
+    fn seed_disabled_tools(&self, inner: &mut RuntimeInner, specs: &[ProviderSpec]) {
+        for spec in specs.iter() {
+            if self.provider_disabled_locked(inner, spec.kind)
+                && !inner.usages.iter().any(|usage| usage.id == spec.kind.id())
+            {
+                inner.usages.push(base_usage(spec.kind, ProviderHealth::Unknown, Vec::new()));
+            }
+        }
+        inner.usages.sort_by_key(|usage| {
+            specs
+                .iter()
+                .position(|spec| spec.kind.id() == usage.id)
+                .unwrap_or(usize::MAX)
+        });
     }
 
     /// Whether this tool is collected. An explicit persisted flag wins;
@@ -3155,22 +3161,13 @@ impl RuntimeCore {
                 return false;
             }
             inner.provider_monitored = effective;
+            if self.provider_disabled_locked(&inner, ProviderKind::OpenDesign) {
+                inner.opendesign_scan_generation += 1;
+            }
             // A tool that just went off keeps an explicit snapshot entry, so
             // Settings can turn it back on even when no reading was ever
             // retained for it.
-            for spec in specs.iter() {
-                if self.provider_disabled_locked(&inner, spec.kind)
-                    && !inner.usages.iter().any(|usage| usage.id == spec.kind.id())
-                {
-                    inner.usages.push(base_usage(spec.kind, ProviderHealth::Unknown, Vec::new()));
-                }
-            }
-            inner.usages.sort_by_key(|usage| {
-                specs
-                    .iter()
-                    .position(|spec| spec.kind.id() == usage.id)
-                    .unwrap_or(usize::MAX)
-            });
+            self.seed_disabled_tools(&mut inner, &specs);
             inner.seq += 1;
         }
         if let Some(store) = &self.provider_prefs {
@@ -3230,6 +3227,7 @@ impl RuntimeCore {
                 interval_minutes,
                 pending_confirmations: HashMap::new(),
                 opendesign_manual_revision: 0,
+                opendesign_scan_generation: 0,
             }),
             codex_lifecycle: Mutex::new(CodexLifecycle::default()),
             specs: RwLock::new(Arc::new(specs)),
@@ -4916,6 +4914,12 @@ impl RuntimeCore {
         self.snapshot_locked(&mut lifecycle)
     }
 
+    fn opendesign_scan_generation(&self) -> Option<u64> {
+        let inner = self.inner.lock().unwrap();
+        (!self.provider_disabled_locked(&inner, ProviderKind::OpenDesign))
+            .then_some(inner.opendesign_scan_generation)
+    }
+
     /// Publishes the latest explicit OpenDesign attempt without starting a
     /// network refresh chain. Revision checks and entry replacement share
     /// the state lock; completed cycles preserve a newer manual publication.
@@ -4933,7 +4937,9 @@ impl RuntimeCore {
     ) -> RuntimeSnapshot {
         let dto = normalize_opendesign_manual(refresh, self.now());
         let mut inner = self.inner.lock().unwrap();
-        if revision < inner.opendesign_manual_revision {
+        if self.provider_disabled_locked(&inner, ProviderKind::OpenDesign)
+            || revision < inner.opendesign_manual_revision
+        {
             drop(inner);
             return self.snapshot();
         }
@@ -5228,9 +5234,25 @@ impl RuntimeHandle {
 
     /// Emits the immediately updated shared snapshot for an explicit
     /// OpenDesign scan. It does not schedule other provider fetches.
-    pub fn publish_opendesign_manual(&self) {
+    pub(crate) fn commit_opendesign_scan(
+        &self,
+        generation: u64,
+        record: impl FnOnce() -> OpenDesignRefresh,
+    ) -> Result<OpenDesignRefresh, String> {
+        // Serialize the short cache commit and publication with switch writes.
+        // Never hold this lock during the accessibility scan.
+        let _settings = self.settings_revision.lock().unwrap();
+        if self.core.opendesign_scan_generation() != Some(generation) {
+            return Err("OpenDesign was turned off".into());
+        }
+        let refresh = record();
         let snapshot = self.core.publish_opendesign_manual();
         let _ = self.app.emit(SNAPSHOT_EVENT, &snapshot);
+        Ok(refresh)
+    }
+
+    pub(crate) fn opendesign_scan_generation(&self) -> Option<u64> {
+        self.core.opendesign_scan_generation()
     }
 
     /// Whether one tool is currently collected (the per-tool on/off
@@ -5640,8 +5662,8 @@ pub fn start(app: AppHandle) -> RuntimeHandle {
                 .with_codex_accounts(codex_accounts.clone())
                 .with_wallets(production_wallets())
                 .with_wallet_preferences(wallet_prefs.clone())
-                .with_provider_preferences(provider_prefs.clone())
                 .with_last_good_store(last_good.clone())
+                .with_provider_preferences(provider_prefs.clone())
                 .with_history_store(history.clone())
                 .with_usage_intelligence_store(usage_intelligence.clone())
                 .with_notification_lane(notifications.clone()),
@@ -14019,6 +14041,47 @@ mod tests {
             core = core.with_provider_preferences(Some(store));
         }
         (Arc::new(core), calls)
+    }
+
+    #[test]
+    fn disabled_placeholders_survive_both_startup_store_orders() {
+        for prefs_first in [true, false] {
+            let path = provider_prefs_path("startup-order");
+            let prefs = Some(Arc::new(crate::provider_prefs::ProviderPrefsStore::open(path.clone())));
+            let cache = Some(Arc::new(ProviderLastGoodStore::open(path.with_extension("cache"))));
+            let spec = counting_spec(ProviderKind::Zai, Arc::new(AtomicUsize::new(0)), |_| {
+                panic!("startup must not fetch")
+            });
+            let core = RuntimeCore::with_injections(vec![spec], 5, Box::new(|| 0), Box::new(fixed_now));
+            let core = if prefs_first {
+                core.with_provider_preferences(prefs).with_last_good_store(cache)
+            } else {
+                core.with_last_good_store(cache).with_provider_preferences(prefs)
+            };
+            let snapshot = core.snapshot();
+            assert_eq!(snapshot.providers.len(), 1);
+            assert_eq!(snapshot.providers[0].id, "zai");
+            assert_eq!(snapshot.providers[0].health, ProviderHealth::Unknown);
+            remove_provider_prefs(&path);
+        }
+    }
+
+    #[test]
+    fn opendesign_off_discards_in_flight_scan_even_after_reenable() {
+        let (core, _, path) = provider_prefs_core(&[ProviderKind::OpenDesign]);
+        let generation = core.opendesign_scan_generation().unwrap();
+        core.set_provider_monitoring(&HashMap::from([("opendesign".into(), false)]));
+        assert_eq!(core.opendesign_scan_generation(), None);
+        let before = core.snapshot();
+        let after = core.publish_opendesign_manual_result(1, Some(opendesign_refresh(
+            OpenDesignStatus::Ok, "late", Some(opendesign_snapshot(&fixed_now().to_rfc3339())),
+        )));
+        assert_eq!(after.seq, before.seq);
+        assert_eq!(after.providers[0].health, ProviderHealth::Unknown);
+        assert!(!core.inner.lock().unwrap().last_good.contains_key("opendesign"));
+        core.set_provider_monitoring(&HashMap::new());
+        assert_ne!(core.opendesign_scan_generation().unwrap(), generation);
+        remove_provider_prefs(&path);
     }
 
     #[test]

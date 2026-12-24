@@ -623,50 +623,43 @@ where
 /// explicit scan included.
 #[tauri::command]
 pub async fn refresh_opendesign_usage(app: tauri::AppHandle) -> Result<OpenDesignRefresh, String> {
-    {
-        use tauri::Manager;
-        if let Some(handle) = app.try_state::<crate::runtime::RuntimeHandle>() {
-            if !handle.provider_tool_monitored(crate::runtime::ProviderKind::OpenDesign.id()) {
-                return Err("OpenDesign is turned off".to_string());
-            }
-        }
-    }
+    use tauri::Manager;
+    let handle = app.state::<crate::runtime::RuntimeHandle>();
+    let generation = handle.opendesign_scan_generation()
+        .ok_or_else(|| "OpenDesign is turned off".to_string())?;
     let observed_at = wire_stamp(Utc::now());
     let outcome = tauri::async_runtime::spawn_blocking(perform_scan)
         .await
         .unwrap_or_else(|_| ScanOutcome::unknown());
 
-    let snapshot = outcome.snapshot.clone();
-    let last_known = {
-        let mut cache = last_known().lock().unwrap();
-        retain_reading(&mut cache, &outcome)
-    };
+    handle.commit_opendesign_scan(generation, || {
+        let snapshot = outcome.snapshot.clone();
+        let last_known = {
+            let mut cache = last_known().lock().unwrap();
+            retain_reading(&mut cache, &outcome)
+        };
 
-    let refresh = match snapshot {
-        Some(snapshot) => OpenDesignRefresh {
-            status: outcome.status,
-            observed_at,
-            windows: Some(snapshot.windows),
-            plan: snapshot.plan,
-            period_ends_text: snapshot.period_ends_text,
-            last_known,
-        },
-        None => OpenDesignRefresh {
-            status: outcome.status,
-            observed_at,
-            windows: None,
-            plan: None,
-            period_ends_text: None,
-            last_known,
-        },
-    };
-    record_manual_refresh(refresh.clone());
-    // Publish only the in-memory manual result now. This does not wait for
-    // or trigger other provider fetches; ordinary cycles read the same slot.
-    use tauri::Manager;
-    app.state::<crate::runtime::RuntimeHandle>()
-        .publish_opendesign_manual();
-    Ok(refresh)
+        let refresh = match snapshot {
+            Some(snapshot) => OpenDesignRefresh {
+                status: outcome.status,
+                observed_at,
+                windows: Some(snapshot.windows),
+                plan: snapshot.plan,
+                period_ends_text: snapshot.period_ends_text,
+                last_known,
+            },
+            None => OpenDesignRefresh {
+                status: outcome.status,
+                observed_at,
+                windows: None,
+                plan: None,
+                period_ends_text: None,
+                last_known,
+            },
+        };
+        record_manual_refresh(refresh.clone());
+        refresh
+    })
 }
 
 /// Dispatches to the platform reader. Off-Windows builds answer unknown:
