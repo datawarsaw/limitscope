@@ -1085,7 +1085,12 @@ mod tests {
             NOW_MS - 29 * HOUR_MS + MINUTE_MS,
         );
         reset.reset_at = Some(crate::history::canonical_timestamp(NOW_MS - 5 * HOUR_MS));
-        let recent = observation("zai", None, "5-hour", 25.0, NOW_MS - HOUR_MS);
+        // The newest sample opens the post-reset cycle with genuine forward
+        // evidence: the previous resetAt (NOW-5h) has already elapsed at this
+        // sample and the new bound is later. A resetAt that merely disappears
+        // is not a boundary, so the cycle start must come from real evidence.
+        let mut recent = observation("zai", None, "5-hour", 25.0, NOW_MS - HOUR_MS);
+        recent.reset_at = Some(crate::history::canonical_timestamp(NOW_MS + 19 * HOUR_MS));
         let day = build_usage_analytics(
             vec![old.clone(), reset.clone(), recent.clone()],
             NOW_MS,
