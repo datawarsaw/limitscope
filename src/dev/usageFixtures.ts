@@ -43,6 +43,7 @@ const MINUTE = 60 * 1000;
 const HOUR = 60 * MINUTE;
 
 export type DevFixture = {
+  disabledProviderIds?: string[];
   name: string;
   usages: ProviderUsage[];
   /** Prepaid balances for the floating API Wallets slot (dev only). */
@@ -721,6 +722,10 @@ function buildFixtures(): Record<string, DevFixture> {
       usages: fiveProviders,
       byRange: { "24h": e, "7d": e7 },
     },
+    "tools-off": {
+      usages: connectionStates.filter(u => !u.id.startsWith("openai-codex")),
+      byRange: { "24h": e, "7d": e7 },
+    },
     "settings-connections": {
       usages: connectionStates,
       byRange: { "24h": e, "7d": e7 },
@@ -732,6 +737,8 @@ function buildFixtures(): Record<string, DevFixture> {
     built[name] = {
       name,
       usages: fixture.usages,
+      disabledProviderIds: name === "tools-off" ? fixture.usages.map(u => u.id)
+        : name === "settings-connections" ? ["zai"] : undefined,
       wallets:
         name === "floating-two-accounts" || name === "floating-paused-account"
           ? [openRouter]

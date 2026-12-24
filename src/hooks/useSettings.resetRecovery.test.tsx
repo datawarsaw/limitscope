@@ -7,6 +7,7 @@ import type { CodexAccountSettings } from "../lib/codexAccounts";
 import { disable, enable, isEnabled } from "@tauri-apps/plugin-autostart";
 
 type OperationalSettings = {
+  providerMonitored?: Record<string, boolean>;
   revision: number;
   quotaNotifications: boolean;
   monitored: Record<string, boolean>;
@@ -84,6 +85,7 @@ beforeEach(() => {
   rustUsage = true;
   rustOperational = {
     revision: 0,
+    providerMonitored: { zai: true, mistral: false },
     quotaNotifications: true,
     monitored: { ...originalMonitored },
   };
@@ -116,6 +118,18 @@ beforeEach(() => {
         };
         successfulWrites.push({ command, args });
         return structuredClone(rustOperational);
+      case "set_provider_monitoring": {
+        const patch = args.monitored as Record<string, boolean>;
+        rustOperational = {
+          ...rustOperational,
+          revision: rustOperational.revision + 1,
+          providerMonitored: Object.keys(patch).length
+            ? { ...rustOperational.providerMonitored, ...patch }
+            : { zai: false, mistral: true },
+        };
+        successfulWrites.push({ command, args });
+        return structuredClone(rustOperational);
+      }
       case "set_wallet_monitoring":
         rustOperational = {
           ...rustOperational,
@@ -148,6 +162,24 @@ afterEach(() => {
 });
 
 describe("preference reset recovery", () => {
+  it("keeps tool switches in Rust, recovers a failed edit and resets via an empty map", async () => {
+    const { result } = renderHook(() => useSettings());
+    await hydrated(result);
+    expect(successfulWrites).toEqual([]);
+    expect(result.current.providerMonitored).toEqual({ zai: true, mistral: false });
+    failNext("set_provider_monitoring");
+    await act(async () => result.current.setProviderMonitored("mistral", true));
+    expect(result.current.startupError).toContain("Could not save the tool switch");
+    expect(result.current.providerMonitored?.mistral).toBe(false);
+    await act(async () => result.current.setProviderMonitored("mistral", true));
+    expect(result.current.providerMonitored).toEqual({ zai: true, mistral: true });
+    expect(stored()).not.toHaveProperty("providerMonitored");
+    await act(async () => { await result.current.resetPreferences(); });
+    expect(mocks.invoke).toHaveBeenCalledWith("set_provider_monitoring", { monitored: {} });
+    expect(result.current.providerMonitored).toEqual({ zai: false, mistral: true });
+    expect(stored()).not.toHaveProperty("providerMonitored");
+  });
+
   it("reconciles React and the local cache with Rust after a partial reset", async () => {
     failNext("set_refresh_interval");
     const { result } = renderHook(() => useSettings());
@@ -453,6 +485,7 @@ describe("preference reset recovery", () => {
     expect(stored()).toMatchObject(DEFAULT_SETTINGS);
     expect(result.current.unverifiedPreferences).toEqual([
       "quotaNotifications",
+      "providerMonitoring",
       "walletMonitoring",
       "codexAccounts",
       "usageIntelligence",
@@ -528,10 +561,12 @@ describe("preference reset recovery", () => {
     ).toEqual([
       "set_quota_notifications_enabled",
       "set_refresh_interval",
+      "set_provider_monitoring",
       "set_wallet_monitoring",
       "set_codex_accounts",
       "set_quota_notifications_enabled",
       "set_refresh_interval",
+      "set_provider_monitoring",
       "set_wallet_monitoring",
       "set_codex_accounts",
     ]);
@@ -558,6 +593,7 @@ describe("preference reset recovery", () => {
     expect(successfulWrites.map(({ command }) => command)).toEqual([
       "set_quota_notifications_enabled",
       "set_refresh_interval",
+      "set_provider_monitoring",
       "set_wallet_monitoring",
       "set_codex_accounts",
       "set_usage_intelligence_enabled",
@@ -725,6 +761,7 @@ describe("preference reset recovery", () => {
     expect(successfulWrites.map(({ command }) => command)).toEqual([
       "set_quota_notifications_enabled",
       "set_refresh_interval",
+      "set_provider_monitoring",
       "set_wallet_monitoring",
       "set_codex_accounts",
       "set_usage_intelligence_enabled",
@@ -758,6 +795,7 @@ describe("preference reset recovery", () => {
     expect(successfulWrites.map(({ command }) => command)).toEqual([
       "set_quota_notifications_enabled",
       "set_refresh_interval",
+      "set_provider_monitoring",
       "set_wallet_monitoring",
       "set_codex_accounts",
       "set_usage_intelligence_enabled",

@@ -30,6 +30,7 @@ import {
 } from "./lib/dashboard";
 import { formatRunElapsed } from "./lib/executionRuns";
 import { readDevFixture } from "./dev/usageFixtures";
+import { monitoredTools } from "./lib/monitoredTools";
 import { orderVisibleProviders } from "./lib/providerPreferences";
 
 // Re-exported from its own home for the existing updater state-machine tests.
@@ -75,6 +76,8 @@ function RefreshIcon() {
 export default function App() {
   const {
     settings,
+    providerMonitored,
+    setProviderMonitored,
     setLaunchAtStartup,
     setRefreshInterval,
     setTheme,
@@ -94,6 +97,7 @@ export default function App() {
   } = useSettings();
   const {
     usages: runtimeUsages,
+    disabledProviderIds,
     wallets: runtimeWallets,
     loading,
     lastUpdatedAt,
@@ -116,7 +120,8 @@ export default function App() {
     import.meta.env.DEV && typeof window !== "undefined"
       ? readDevFixture(window.location.search)
       : null;
-  const usages = devFixture?.usages ?? runtimeUsages;
+  const allUsages = devFixture?.usages ?? runtimeUsages;
+  const usages = monitoredTools(allUsages, providerMonitored, devFixture?.disabledProviderIds ?? disabledProviderIds);
   // An older runtime (or a test surface without the field) yields no wallets.
   const wallets = runtimeWallets ?? [];
   const codexAccounts = settings.codexAccounts?.accounts ?? [];
@@ -246,7 +251,8 @@ export default function App() {
     "remaining",
   );
 
-  const updatedLabel = refreshOverdue
+  const allOff = allUsages.length > 0 && usages.length === 0;
+  const updatedLabel = allOff ? "Monitoring off" : refreshOverdue
     ? "Refresh overdue"
     : stale
       ? lastUpdatedAt
@@ -371,7 +377,8 @@ export default function App() {
               startupPending={startupPending}
               startupError={startupError}
               unverifiedPreferences={unverifiedPreferences}
-              usages={usages}
+              usages={allUsages}
+              setProviderMonitored={setProviderMonitored}
               wallets={wallets}
               visibleUsages={visibleUsages}
               registryIds={registryIds}
@@ -391,6 +398,8 @@ export default function App() {
               refreshingQuota={loading}
             />
           </main>
+        ) : allOff ? (
+          <main className="provider-main empty">All tools are off. Turn one on in Settings → Providers &amp; Wallets.</main>
         ) : (
           <>
             <ProviderRail
@@ -409,8 +418,9 @@ export default function App() {
                 aria-label="Insights"
               >
                 <UsageView
+                  key={registryIds.join("|")}
                   usages={usages}
-                  scopeProviderId={usageScopeProviderId}
+                  scopeProviderId={usages.some(u => u.id === usageScopeProviderId) ? usageScopeProviderId : null}
                   onScopeProvider={setUsageScopeProviderId}
                   historyRevision={historyRevision}
                   perspective={settings.quotaPerspective}
@@ -477,7 +487,7 @@ export default function App() {
       <footer className="utility-bar">
         <span
           className={
-            refreshOverdue || stale
+            !allOff && (refreshOverdue || stale)
               ? "utility-updated stale"
               : "utility-updated"
           }

@@ -37,9 +37,9 @@ import {
   isCodexAccountConfigured,
   type CodexAccountSettings,
 } from "../../lib/codexAccounts";
-import { isCodexAuthExpired } from "../../lib/codexAccountRelogin";
+
 import type { CodexAccountReloginController } from "../../hooks/useCodexAccountRelogin";
-import { CodexReloginControl } from "../CodexReloginControl";
+
 import { CODEX_PROVIDER_ID } from "../../lib/providerIds";
 import {
   preferenceScopeUnverifiedNote,
@@ -75,6 +75,7 @@ export type SettingsViewProps = {
   setWalletInFloatingBar: (walletId: string, visible: boolean) => void;
   /** One OpenAI/Codex account: its alias, its own Codex home, or whether
    * it is still monitored. */
+  setProviderMonitored?: (id: string, value: boolean) => void;
   setCodexAccount: (
     accountId: string,
     patch: Partial<
@@ -129,6 +130,7 @@ export function SettingsView({
   moveProvider,
   setWalletMonitored,
   setWalletInFloatingBar,
+  setProviderMonitored,
   setCodexAccount,
   resetPreferences,
   startupPending,
@@ -405,7 +407,13 @@ export function SettingsView({
       <div hidden={section !== "providers"}>
       <h2 className="settings-page-title">Providers &amp; Wallets</h2>
       <section className="settings-section" aria-label="Provider connections">
+        {unverifiedNote("providerMonitoring")}
         <ProviderConnectionsSection
+          enabledIds={registryIds}
+          setProviderMonitored={setProviderMonitored}
+          setCodexAccount={setCodexAccount}
+          codexRelogin={codexRelogin}
+          refreshingQuota={refreshingQuota}
           usages={usages}
           codexAccounts={settings.codexAccounts.accounts}
           now={now ?? new Date()}
@@ -421,14 +429,14 @@ export function SettingsView({
         <div className="providers-prefs" role="group" aria-label="Providers">
           <span className="setting-label">Providers</span>
           <p className="providers-prefs-note">
-            Visibility and order affect the floating bar. Hidden providers
-            keep refreshing, keep their history, and keep notifications.
+            Visibility and order apply to Status, Insights choices and the floating bar.
+            Hiding a tool keeps monitoring and notifications on.
           </p>
-          {usages.length === 0 ? (
-            <p className="providers-prefs-note">No providers yet.</p>
+          {registryIds.length === 0 ? (
+            <p className="providers-prefs-note">No tools to show.</p>
           ) : (
             <>
-            <div className="provider-prefs-head" aria-hidden="true"><span>Provider</span><span>Floating bar</span><span>Order</span></div>
+            <div className="provider-prefs-head" aria-hidden="true"><span>Provider</span><span>Visible</span><span>Order</span></div>
             <ul className="providers-prefs-list">
               {fullDisplayOrder(registryIds, settings.providerPreferences).map(
                 (providerId, index, all) => {
@@ -602,9 +610,6 @@ export function SettingsView({
           <ul className="providers-prefs-list">
             {settings.codexAccounts.accounts.map((account) => {
               const configured = isCodexAccountConfigured(account);
-              const accountUsage = usages.find(
-                (item) => item.id === account.accountId,
-              );
               const fallbackName =
                 account.accountId === CODEX_PROVIDER_ID
                   ? "Primary account"
@@ -621,21 +626,6 @@ export function SettingsView({
                 <li key={account.accountId} className="codex-account">
                   <div className="codex-account-head">
                     <span className="provider-prefs-name">{name}</span>
-                    <label className="provider-prefs-visibility">
-                      <input
-                        type="checkbox"
-                        role="switch"
-                        aria-label={
-                          "Monitor the " + name + " OpenAI / Codex account"
-                        }
-                        checked={account.monitored}
-                        onChange={(event) =>
-                          setCodexAccount(account.accountId, {
-                            monitored: event.target.checked,
-                          })
-                        }
-                      />
-                    </label>
                   </div>
                   <label className="setting-row codex-account-field">
                     <span className="setting-copy">
@@ -687,17 +677,6 @@ export function SettingsView({
                     />
                   </label>
                   <p className="setting-note">{status}</p>
-                  {codexRelogin &&
-                  accountUsage &&
-                  isCodexAuthExpired(accountUsage) ? (
-                    <CodexReloginControl
-                      usage={accountUsage}
-                      accounts={settings.codexAccounts.accounts}
-                      relogin={codexRelogin}
-                      refreshingQuota={refreshingQuota}
-                      compact
-                    />
-                  ) : null}
                 </li>
               );
             })}

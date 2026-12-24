@@ -120,6 +120,7 @@ html[data-window="floating"] body {
 }
 
 .fq-item {
+  container: quota-slot / inline-size;
   /* Semantic quota color; the level classes below retune it per state. */
   --fq-quota: var(--green);
   position: relative;
@@ -320,6 +321,21 @@ html[data-window="floating"] body {
   border-radius: 99px;
   background: var(--amber);
   box-shadow: 0 0 0 2px rgba(251, 191, 36, 0.18);
+}
+
+/* When the window is squeezed, stack the mark and value in the same
+   segment so a warning never overlaps the next tool. */
+@container quota-slot (max-width: 62px) {
+  .fq-mark, .fq-readout, .fq-meter {
+    position: absolute;
+    left: 50%;
+    transform: translateX(-50%);
+  }
+  .fq-mark { top: 1px; grid-row: auto; }
+  .fq-readout { top: 21px; gap: 2px; }
+  .fq-percent { font-size: 11px; }
+  .fq-meter { bottom: 4px; width: 70%; }
+  .fq-warn { width: 11px; height: 11px; font-size: 9px; }
 }
 
 /* The API wallet slot: one fixed 44px segment after the providers. It has

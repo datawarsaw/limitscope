@@ -109,6 +109,24 @@ describe('provider presentation preferences', () => {
     cleanup();
   });
 
+  it('counts only enabled tools when guarding the last visible provider', () => {
+    render(<App />);
+    openSettings();
+    const tools = screen.getByRole('group', { name: 'Tools' });
+    for (const toggle of within(tools).getAllByRole('switch')) {
+      if (!toggle.getAttribute('aria-label')?.includes('Codex')) fireEvent.click(toggle);
+    }
+    expect(providerSwitchLabels()).toEqual(['Show OpenAI / Codex in the floating bar']);
+    fireEvent.click(screen.getByRole('switch', { name: 'Show OpenAI / Codex in the floating bar' }));
+    expect(screen.getByText('At least one provider stays visible.')).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: 'Status' }));
+    expect(document.body.textContent).not.toContain('Grok');
+    openSettings();
+    fireEvent.click(screen.getByText('Turned off (5)'));
+    fireEvent.click(screen.getByRole('switch', { name: 'Monitor Grok' }));
+    expect(providerSwitchLabels()).toContain('Show Grok (xAI) in the floating bar');
+  });
+
   it('lists providers in the default order with visibility switches', () => {
     render(<App />);
     openSettings();

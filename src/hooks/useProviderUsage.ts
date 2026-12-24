@@ -601,6 +601,7 @@ export function useProviderUsage(options?: ProviderUsageOptions) {
 
   return {
     usages: visibleUsages,
+    disabledProviderIds: snapshot?.disabledProviderIds,
     // The runtime's current per-slot observation. A consumer that reads
     // user-bound history uses it to tell a current projection from one
     // that belongs to an older session.

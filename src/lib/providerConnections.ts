@@ -84,13 +84,13 @@ const STATE_PRESENTATION: Record<
   collision: {
     label: "Shared Codex home",
     tone: "error",
-    summary: "Both Codex accounts resolve to the same folder. Choose a separate folder before signing in.",
+    summary: "Choose a different Codex home for each account.",
   },
   ambiguous: {
     label: "Ambiguous credential",
     tone: "error",
     summary:
-      "More than one stored credential could belong to this provider, so none is used. LimitScope will not guess.",
+      "Several credentials match this tool.",
   },
   unreadable: {
     label: "Credential unreadable",
@@ -350,7 +350,7 @@ export function connectionGuidance(
   return Object.prototype.hasOwnProperty.call(STATIC_GUIDANCE, id) ? STATIC_GUIDANCE[id](state) : null;
 }
 
-/** Guidance is open by default only when the account needs action. */
+/** Offer a collapsed disclosure when the account needs action. */
 export function connectionNeedsAction(state: ConnectionState): boolean {
   return (
     state === "collision" ||

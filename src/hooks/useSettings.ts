@@ -39,7 +39,12 @@ import {
 } from "../lib/preferenceScopes";
 
 
-type OperationalSettings = { revision: number; quotaNotifications: boolean; monitored: Record<string, boolean> };
+type OperationalSettings = {
+  revision: number;
+  quotaNotifications: boolean;
+  monitored: Record<string, boolean>;
+  providerMonitored: Record<string, boolean>;
+};
 
 export type { PreferenceScope } from "../lib/preferenceScopes";
 
@@ -118,6 +123,7 @@ export function useSettings() {
   const scopeTokens = useRef<Record<PreferenceScope, number>>({
     launchAtStartup: 0,
     quotaNotifications: 0,
+    providerMonitoring: 0,
     walletMonitoring: 0,
     refreshIntervalMinutes: 0,
     codexAccounts: 0,
@@ -365,6 +371,8 @@ export function useSettings() {
   // Every explicit operational edit bumps this counter. A reset that is
   // already recovering must not push an older runtime snapshot over a newer
   // user choice; the counter is checked again inside the state updater.
+  // Runtime projection only. Never include these switches in saveSettings.
+  const [providerMonitored, setProviderMap] = useState<Record<string, boolean>>();
   const operationalEdit = useRef(0);
   const applyOperational = useCallback(
     (
@@ -376,6 +384,7 @@ export function useSettings() {
       if (fence !== undefined && operationalEdit.current !== fence) return;
       if (value.revision < operationalRevision.current) return;
       operationalRevision.current = value.revision;
+      if (value.providerMonitored) setProviderMap(value.providerMonitored);
       setSettings(prev => {
         // A user edit may start while this reply is in flight. The edit owns
         // React and the local cache from that point on.
@@ -457,7 +466,9 @@ export function useSettings() {
         // failure that lands after a newer edit took over must not erase the
         // newer result or its message.
         if (fence === operationalEdit.current) {
-          publishStartupError("operational", OPERATIONAL_SAVE_ERROR, action);
+          publishStartupError("operational", command === "set_provider_monitoring"
+            ? "Could not save the tool switch. Showing the last known setting."
+            : OPERATIONAL_SAVE_ERROR, action);
         }
       }
     });
@@ -924,6 +935,14 @@ export function useSettings() {
     [writeOperational],
   );
 
+  const setProviderMonitored = useCallback((id: string, monitored: boolean) => {
+    if (isRunningInTauri()) {
+      writeOperational("set_provider_monitoring", { monitored: { [id]: monitored } }, ["providerMonitoring"]);
+    } else {
+      setProviderMap(prev => ({ ...prev, [id]: monitored }));
+    }
+  }, [writeOperational]);
+
   /**
    * Turns one wallet's automatic balance collection on or off. The runtime
    * enforces the flag (its own persisted mirror is loaded before the first
@@ -1199,6 +1218,7 @@ export function useSettings() {
     const resetScopeTokens = {
       launchAtStartup: beginScopeCheck("launchAtStartup"),
       quotaNotifications: beginScopeCheck("quotaNotifications"),
+      providerMonitoring: beginScopeCheck("providerMonitoring"),
       walletMonitoring: beginScopeCheck("walletMonitoring"),
       refreshIntervalMinutes: beginScopeCheck("refreshIntervalMinutes"),
       codexAccounts: beginScopeCheck("codexAccounts"),
@@ -1209,6 +1229,7 @@ export function useSettings() {
     const resetOperationalFence = operationalEdit.current;
     const { settings: defaults } = resetPreferenceStores();
     setSettings(defaults);
+    if (!isRunningInTauri()) setProviderMap(undefined);
     if (!isRunningInTauri()) return { ok: true, removed: true };
     beginStartupOperation();
     const operation = queueRuntimePreferenceWrite(async () => {
@@ -1287,6 +1308,9 @@ export function useSettings() {
             resetScopeTokens.refreshIntervalMinutes,
             true,
           );
+          const tools = await invoke<OperationalSettings>("set_provider_monitoring", { monitored: {} });
+          applyOperational(tools, { fence: resetOperationalFence });
+          settleScopeCheck("providerMonitoring", resetScopeTokens.providerMonitoring, true);
           const wallets = await invoke<OperationalSettings>(
             "set_wallet_monitoring",
             { monitored: defaults.walletPreferences.monitored },
@@ -1339,6 +1363,7 @@ export function useSettings() {
           ]);
 
           if (operational.status === "fulfilled") {
+            settleScopeCheck("providerMonitoring", resetScopeTokens.providerMonitoring, true);
             applyOperational(operational.value, {
               persistCache: true,
               fence: resetOperationalFence,
@@ -1354,12 +1379,13 @@ export function useSettings() {
               true,
             );
           } else {
-            unverified.push("quotaNotifications", "walletMonitoring");
+            unverified.push("quotaNotifications", "providerMonitoring", "walletMonitoring");
             settleScopeCheck(
               "quotaNotifications",
               resetScopeTokens.quotaNotifications,
               false,
             );
+            settleScopeCheck("providerMonitoring", resetScopeTokens.providerMonitoring, false);
             settleScopeCheck(
               "walletMonitoring",
               resetScopeTokens.walletMonitoring,
@@ -1514,6 +1540,8 @@ export function useSettings() {
     setQuotaNotifications,
     setUsageIntelligence,
     setQuotaPerspective,
+    providerMonitored,
+    setProviderMonitored,
     setProviderPreferences,
     setProviderHidden,
     moveProvider,
