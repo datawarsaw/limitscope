@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import type { CodexIdentityState, ProviderUsage, RuntimeSnapshot } from "../types";
@@ -21,6 +21,44 @@ function isRunningInTauri(): boolean {
   return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
 }
 
+/**
+ * Structural equality for runtime payloads — plain JSON only: no Date, Map,
+ * or class instance crosses the IPC boundary. The 1s revalidation re-reads
+ * an unchanged snapshot while idle, and committing fresh-but-equal objects
+ * would re-render every consumer and recompute every prediction once per
+ * second. Comparing content against the committed-state refs lets the hook
+ * skip the setState call entirely when nothing changed. When in doubt
+ * (shapes differ), this reports "not equal" and the state commits — fail
+ * open toward rendering, never toward hiding a change.
+ */
+function structurallyEqual(a: unknown, b: unknown): boolean {
+  if (Object.is(a, b)) return true;
+  if (
+    typeof a !== "object" ||
+    typeof b !== "object" ||
+    a === null ||
+    b === null
+  ) {
+    return false;
+  }
+  if (Array.isArray(a) || Array.isArray(b)) {
+    if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) {
+      return false;
+    }
+    return a.every((item, index) => structurallyEqual(item, b[index]));
+  }
+  const aRecord = a as Record<string, unknown>;
+  const bRecord = b as Record<string, unknown>;
+  const aKeys = Object.keys(aRecord);
+  const bKeys = Object.keys(bRecord);
+  if (aKeys.length !== bKeys.length) return false;
+  return aKeys.every(
+    (key) =>
+      Object.prototype.hasOwnProperty.call(bRecord, key) &&
+      structurallyEqual(aRecord[key], bRecord[key]),
+  );
+}
+
 // The accepted reading of one Codex slot, fenced by the session generation
 // the runtime observed for that slot. The generation is per slot: one
 // account changing never moves another account's generation.
@@ -38,6 +76,9 @@ type CodexSlotEntry = {
  *
  * - subscribes to runtime events and pulls the current snapshot once on
  *   attach (the `seq` guard makes pull/event ordering irrelevant);
+ * - re-reads the snapshot every second as a credential-safety boundary, but
+ *   commits React state only when the accepted content actually changed, so
+ *   an idle read schedules no render and no consumer recomputes;
  * - runs the optional attach hand-off exactly once, so the settings lane
  *   can push the persisted refresh interval to the runtime through its own
  *   write queue — no provider timer lives in TS anymore;
@@ -85,6 +126,25 @@ export function useProviderUsage(options?: ProviderUsageOptions) {
     ReadonlySet<string>
   >(new Set());
   const codexSlotsRef = useRef<CodexSlotEntry[]>([]);
+  // The content actually committed to React state, per slice. The 1s
+  // revalidation re-reads an unchanged snapshot while idle; comparing the
+  // accepted content against these refs lets the hook skip the setState
+  // call entirely when nothing changed, so an idle read never schedules a
+  // render. (A functional updater that returns the previous state would
+  // still cost React one bail-out render after every real commit.) The
+  // refs mirror the committed state because these are the only writers.
+  const committedSnapshotRef = useRef<RuntimeSnapshot | null>(null);
+  const committedCodexSlotsRef = useRef<CodexSlotEntry[]>([]);
+  const committedCodexStatesRef = useRef<CodexIdentityState[]>([]);
+  // Mirrors of the remaining state slices, so the read path can skip a
+  // same-value dispatch entirely: React's eager bail-out is unavailable on
+  // the first dispatch after a commit, and even a same-value setState would
+  // then cost one render. Each ref is updated at the same site that
+  // dispatches its state, so the two never drift.
+  const requestedRef = useRef(false);
+  const walletRequestedRef = useRef(false);
+  const initialReadFailedRef = useRef(false);
+  const unconfirmedCodexSlotsRef = useRef<ReadonlySet<string>>(new Set());
   // The runtime's newest observation for every Codex slot. It is the
   // session scope a consumer compares its responses against, so it must
   // not lag behind the accepted readings.
@@ -228,8 +288,19 @@ export function useProviderUsage(options?: ProviderUsageOptions) {
     }
     const nextCodexSlots = [...accepted.values()];
     codexSlotsRef.current = nextCodexSlots;
-    setCodexSlots(nextCodexSlots);
-    setCodexStates([...observedStates.values()]);
+    // Commit React state only when the accepted content actually changed;
+    // an idle revalidation read commits nothing and schedules no render.
+    // The fence refs above still advance unconditionally — the seq/generation
+    // fences are ref-based and must never depend on a render happening.
+    if (!structurallyEqual(committedCodexSlotsRef.current, nextCodexSlots)) {
+      committedCodexSlotsRef.current = nextCodexSlots;
+      setCodexSlots(nextCodexSlots);
+    }
+    const nextCodexStates = [...observedStates.values()];
+    if (!structurallyEqual(committedCodexStatesRef.current, nextCodexStates)) {
+      committedCodexStatesRef.current = nextCodexStates;
+      setCodexStates(nextCodexStates);
+    }
 
     if (!sequenceAdvanced) {
       // The snapshot as a whole is older than the accepted one. Its Codex
@@ -239,18 +310,33 @@ export function useProviderUsage(options?: ProviderUsageOptions) {
     }
     lastSeqRef.current = next.seq;
     if (source === "event") eventGenerationRef.current += 1;
-    setSnapshot(next);
-    if (source === "revalidation") {
+    if (
+      committedSnapshotRef.current === null ||
+      !structurallyEqual(committedSnapshotRef.current, next)
+    ) {
+      committedSnapshotRef.current = next;
+      setSnapshot(next);
+    }
+    if (source === "revalidation" && initialReadFailedRef.current) {
       // This read is the fence that may confirm Codex again after a failed
-      // read; stale events cannot clear it.
+      // read; stale events cannot clear it. The first successful read after
+      // a failure clears the flag even when the snapshot content is
+      // unchanged, so the gate checks the flag, not the content.
+      initialReadFailedRef.current = false;
       setInitialReadFailed(false);
     }
     if (!next.cycleInFlight) {
-      setRequested(false);
+      if (requestedRef.current) {
+        requestedRef.current = false;
+        setRequested(false);
+      }
       // Wallet jobs run inside the cycle and publish with it. A background
       // identity read can observe an in-flight cycle before that close, and
       // must not hide the wallet action's busy state prematurely.
-      setWalletRequested(false);
+      if (walletRequestedRef.current) {
+        walletRequestedRef.current = false;
+        setWalletRequested(false);
+      }
     }
     return confirmed;
   },
@@ -272,21 +358,26 @@ export function useProviderUsage(options?: ProviderUsageOptions) {
     // A failed read proves nothing about any slot, so every slot this hook
     // knows about becomes unconfirmed. Each one is confirmed again by its
     // own later read.
-    setUnconfirmedCodexSlots(
-      new Set(codexSlotsRef.current.map((entry) => entry.providerId)),
+    const next = new Set(
+      codexSlotsRef.current.map((entry) => entry.providerId),
     );
+    unconfirmedCodexSlotsRef.current = next;
+    setUnconfirmedCodexSlots(next);
   }, []);
 
   const confirmCodexSlots = useCallback((confirmed: CodexIdentityState[]) => {
     if (confirmed.length === 0) return;
     const observed = new Set(confirmed.map((state) => state.providerId));
-    setUnconfirmedCodexSlots((previous) => {
-      if (previous.size === 0) return previous;
-      const remaining = new Set(
-        [...previous].filter((providerId) => !observed.has(providerId)),
-      );
-      return remaining.size === previous.size ? previous : remaining;
-    });
+    const previous = unconfirmedCodexSlotsRef.current;
+    if (previous.size === 0) return;
+    const remaining = new Set(
+      [...previous].filter((providerId) => !observed.has(providerId)),
+    );
+    // No slot left the unconfirmed set: skip the dispatch so an idle read
+    // never schedules a render.
+    if (remaining.size === previous.size) return;
+    unconfirmedCodexSlotsRef.current = remaining;
+    setUnconfirmedCodexSlots(remaining);
   }, []);
 
   useEffect(() => {
@@ -328,7 +419,10 @@ export function useProviderUsage(options?: ProviderUsageOptions) {
         confirmCodexSlots(confirmed);
       } catch (error) {
         if (cancelled || readId !== latestSnapshotReadRef.current) return;
-        setInitialReadFailed(true);
+        if (!initialReadFailedRef.current) {
+          initialReadFailedRef.current = true;
+          setInitialReadFailed(true);
+        }
         invalidateCodexUsage();
         console.error("Failed to revalidate the runtime snapshot", error);
       } finally {
@@ -345,6 +439,7 @@ export function useProviderUsage(options?: ProviderUsageOptions) {
         (event) => applyEventSnapshot(event.payload),
       );
       const unlistenStarted = await listen(CYCLE_STARTED_EVENT, () => {
+        requestedRef.current = true;
         setRequested(true);
       });
       if (cancelled) {
@@ -406,11 +501,13 @@ export function useProviderUsage(options?: ProviderUsageOptions) {
 
   const refresh = useCallback(() => {
     if (!isRunningInTauri()) return;
+    requestedRef.current = true;
     setRequested(true);
     void invoke("request_refresh").catch((error) => {
       // The request never reached the runtime; no snapshot will close the
       // optimistic loading span, so clear it here.
       console.error("Failed to request a runtime refresh", error);
+      requestedRef.current = false;
       setRequested(false);
     });
   }, []);
@@ -419,9 +516,11 @@ export function useProviderUsage(options?: ProviderUsageOptions) {
   // provider cycle; this hook only marks the wallet action busy.
   const refreshWallet = useCallback(() => {
     if (!isRunningInTauri()) return;
+    walletRequestedRef.current = true;
     setWalletRequested(true);
     void invoke("request_wallet_refresh").catch((error) => {
       console.error("Failed to request a wallet refresh", error);
+      walletRequestedRef.current = false;
       setWalletRequested(false);
     });
   }, []);
@@ -436,32 +535,35 @@ export function useProviderUsage(options?: ProviderUsageOptions) {
   // snapshot, and every Codex slot from its own accepted reading. A slot
   // that moved is never replaced by an older session, and a slot whose
   // login could not be confirmed is hidden on its own.
-  const usages: ProviderUsage[] = [];
-  const mergedCodexSlots = new Set<string>();
-  // The index the Codex entries occupy, so a slot the accepted snapshot
-  // does not carry keeps its registry neighbours instead of moving to the
-  // end of the list.
-  let lastCodexIndex = -1;
-  for (const usage of snapshot?.providers ?? []) {
-    if (!isCodexProviderId(usage.id)) {
-      usages.push(usage);
-      continue;
+  // Memoized on the committed inputs so the returned array keeps its
+  // identity while nothing changed: consumers key their prediction fits on
+  // this identity, and a fresh array on every render would recompute them.
+  const visibleUsages = useMemo(() => {
+    const usages: ProviderUsage[] = [];
+    const mergedCodexSlots = new Set<string>();
+    // The index the Codex entries occupy, so a slot the accepted snapshot
+    // does not carry keeps its registry neighbours instead of moving to the
+    // end of the list.
+    let lastCodexIndex = -1;
+    for (const usage of snapshot?.providers ?? []) {
+      if (!isCodexProviderId(usage.id)) {
+        usages.push(usage);
+        continue;
+      }
+      const entry = codexSlots.find((slot) => slot.providerId === usage.id);
+      if (!entry) continue;
+      mergedCodexSlots.add(entry.providerId);
+      usages.push(entry.usage);
+      lastCodexIndex = usages.length - 1;
     }
-    const entry = codexSlots.find((slot) => slot.providerId === usage.id);
-    if (!entry) continue;
-    mergedCodexSlots.add(entry.providerId);
-    usages.push(entry.usage);
-    lastCodexIndex = usages.length - 1;
-  }
-  for (const entry of codexSlots) {
-    if (mergedCodexSlots.has(entry.providerId)) continue;
-    const insertAt = lastCodexIndex < 0 ? usages.length : lastCodexIndex + 1;
-    usages.splice(insertAt, 0, entry.usage);
-    lastCodexIndex = insertAt;
-  }
-  const visibleUsages = usages.filter(
-    (usage) => !unconfirmedCodexSlots.has(usage.id),
-  );
+    for (const entry of codexSlots) {
+      if (mergedCodexSlots.has(entry.providerId)) continue;
+      const insertAt = lastCodexIndex < 0 ? usages.length : lastCodexIndex + 1;
+      usages.splice(insertAt, 0, entry.usage);
+      lastCodexIndex = insertAt;
+    }
+    return usages.filter((usage) => !unconfirmedCodexSlots.has(usage.id));
+  }, [snapshot, codexSlots, unconfirmedCodexSlots]);
   const wallets = snapshot?.wallets ?? [];
   // Loading spans a whole chain: from the request (or the runtime's
   // cycle-started event) until the closing snapshot of the chain.

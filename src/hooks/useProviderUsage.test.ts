@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { act } from "react";
+import { act, useMemo } from "react";
 import { cleanup, renderHook, waitFor } from "@testing-library/react";
 import type { ProviderUsage, RuntimeSnapshot } from "../types";
 import { floatingQuotaItems } from "../lib/floatingQuota";
@@ -876,6 +876,183 @@ describe("useProviderUsage (shared runtime consumer)", () => {
       expect(result.current.stale).toBe(true);
       expect(result.current.staleMinutes).toBe(60);
     } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("keeps 60 idle revalidation seconds from re-rendering or recomputing predictions", async () => {
+    vi.useFakeTimers();
+    try {
+      let renders = 0;
+      let predictionRuns = 0;
+      const { result } = renderHook(() => {
+        renders += 1;
+        const state = useProviderUsage();
+        // A consumer keyed on the usages identity, like the prediction fit:
+        // it recomputes only when the accepted content actually changed.
+        const prediction = useMemo(() => {
+          predictionRuns += 1;
+          return state.usages.map((usage) => usage.limits[0]?.usedPercent);
+        }, [state.usages]);
+        return { state, prediction };
+      });
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(result.current.state.loading).toBe(false);
+      const readsAfterAttach = mocks.invocations.filter(
+        (call) => call.command === "get_runtime_snapshot",
+      ).length;
+      const rendersAfterAttach = renders;
+      const predictionsAfterAttach = predictionRuns;
+
+      // 29 idle seconds: 29 reads, and no clock tick has fired yet — not one
+      // read may commit new state.
+      for (let second = 0; second < 29; second += 1) {
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(1000);
+        });
+      }
+      expect(
+        mocks.invocations.filter((call) => call.command === "get_runtime_snapshot").length -
+          readsAfterAttach,
+      ).toBe(29);
+      expect(renders).toBe(rendersAfterAttach);
+      expect(predictionRuns).toBe(predictionsAfterAttach);
+
+      // 31 more seconds (60 total): 60 reads. The only renders allowed are
+      // the hook's intentional 30s relative-time clock ticks — never a read.
+      for (let second = 0; second < 31; second += 1) {
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(1000);
+        });
+      }
+      expect(
+        mocks.invocations.filter((call) => call.command === "get_runtime_snapshot").length -
+          readsAfterAttach,
+      ).toBe(60);
+      expect(renders - rendersAfterAttach).toBe(2);
+      expect(predictionRuns).toBe(predictionsAfterAttach);
+      expect(result.current.state.usages[0]?.limits[0]?.usedPercent).toBe(42);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("renders on the next read when the accepted percentage changes", async () => {
+    vi.useFakeTimers();
+    try {
+      let renders = 0;
+      const { result } = renderHook(() => {
+        renders += 1;
+        return useProviderUsage();
+      });
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(result.current.usages[0]?.limits[0]?.usedPercent).toBe(42);
+      const rendersBefore = renders;
+      const zai = currentSnapshot().providers[0];
+      mocks.snapshotResponses.push(() =>
+        snapshotWith({
+          providers: [{ ...zai, limits: [{ label: "5-hour", usedPercent: 55 }] }],
+        }),
+      );
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(1000);
+      });
+      expect(result.current.usages[0]?.limits[0]?.usedPercent).toBe(55);
+      expect(renders).toBeGreaterThan(rendersBefore);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("renders on the next read when a Codex slot's generation advances", async () => {
+    vi.useFakeTimers();
+    try {
+      const zai = currentSnapshot().providers[0];
+      mocks.snapshotResponses.push(() =>
+        snapshotWith({
+          providers: [codexUsage(14, "account-a"), zai],
+          codexIdentityStates: [codexState("openai-codex", 5, "account-a")],
+        }),
+      );
+      let renders = 0;
+      const { result } = renderHook(() => {
+        renders += 1;
+        return useProviderUsage();
+      });
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(result.current.usages[0]?.limits[0]?.usedPercent).toBe(14);
+      const rendersBefore = renders;
+      // Same global seq, but the slot's own generation advanced: the fence
+      // accepts the new session and the read must render it.
+      mocks.snapshotResponses.push(() =>
+        snapshotWith({
+          providers: [codexUsage(38, "account-b"), zai],
+          codexIdentityStates: [codexState("openai-codex", 6, "account-b")],
+        }),
+      );
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(1000);
+      });
+      expect(result.current.usages[0]?.limits[0]?.usedPercent).toBe(38);
+      expect(renders).toBeGreaterThan(rendersBefore);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("re-confirms Codex slots on the first successful read after a failure, even when the content is unchanged", async () => {
+    vi.useFakeTimers();
+    const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const zai = currentSnapshot().providers[0];
+      const settled = () =>
+        snapshotWith({
+          providers: [codexUsage(14, "account-a"), zai],
+          codexIdentityStates: [codexState("openai-codex", 5, "account-a")],
+        });
+      mocks.snapshotResponses.push(
+        settled,
+        () => Promise.reject(new Error("snapshot read failed")),
+        settled,
+      );
+      const { result } = renderHook(() => useProviderUsage());
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(result.current.usages.map((usage) => usage.id)).toEqual([
+        "openai-codex",
+        "zai",
+      ]);
+
+      // The first revalidation fails: every known slot becomes unconfirmed.
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(1000);
+      });
+      expect(result.current.usages.map((usage) => usage.id)).toEqual(["zai"]);
+
+      // The next read succeeds with content structurally equal to the
+      // committed snapshot. The equality gate must not skip the confirmation
+      // fence: the slot is confirmed again and the failure flag clears.
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(1000);
+      });
+      expect(result.current.usages.map((usage) => usage.id)).toEqual([
+        "openai-codex",
+        "zai",
+      ]);
+      expect(result.current.loading).toBe(false);
+    } finally {
+      consoleError.mockRestore();
       vi.useRealTimers();
     }
   });
