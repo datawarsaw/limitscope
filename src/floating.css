@@ -980,6 +980,15 @@ html[data-window="floating"] body {
   line-height: 1.3;
 }
 
+/* The label cell: the window name with, in the per-row age mode, its own
+   age beneath it — so the value line in the body column never wraps. */
+.fq-window-head {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
 .fq-window-body {
   min-width: 0;
 }
@@ -1010,11 +1019,15 @@ html[data-window="floating"] body {
 /* A source-relative reset may be a sentence, rather than a short clock. */
 .fq-observed-reset { white-space: normal; overflow-wrap: anywhere; }
 
-/* A window's own age moves to its own line as a unit, never splitting
- * "2 min" from "ago". Same inline-block rule as the countdown above. */
+/* A window's own age, on the label line in the per-row age mode: small,
+   muted, never splitting "2 min" from "ago". In the single age mode no row
+   renders one — the card's bottom line carries it. */
 .fq-window-age {
-  display: inline-block;
+  display: block;
   white-space: nowrap;
+  color: var(--text-dim);
+  font-size: 10.5px;
+  font-variant-numeric: tabular-nums;
 }
 
 .fq-popover-note {

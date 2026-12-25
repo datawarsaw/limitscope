@@ -1231,8 +1231,25 @@ function claudeLiveFixtures(
   );
 
   return {
-    // Healthy: both windows dated, the next check scheduled.
+    // Healthy: both windows dated, the next check scheduled. The windows
+    // were observed 7 minutes apart, so each row states its own age.
     "claude-live": entry(healthy),
+    // Healthy with both windows observed within a minute of each other:
+    // the card and the dashboard drop the per-row ages and show one bottom
+    // line ("Updated 2 min ago · next check in about 4 min") instead.
+    "claude-synced": entry(
+      claudeLiveUsage(
+        now,
+        {
+          fiveHour: { usedPercent: 23.5, observedAgoMs: 2 * MIN },
+          weekly: { usedPercent: 41.2, observedAgoMs: 2 * MIN },
+        },
+        live("ok", {
+          observedAt: iso(now - 2 * MIN),
+          nextCheckAt: iso(now + 4 * MIN),
+        }),
+      ),
+    ),
     // A check is running right now: the mark pulses, no schedule is stated.
     "claude-checking": entry(
       claudeLiveUsage(

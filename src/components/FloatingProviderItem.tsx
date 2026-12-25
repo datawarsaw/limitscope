@@ -333,7 +333,12 @@ export function FloatingProviderItem({
       </span>
       <span className="fq-readout">
         {windowTag ? (
-          <RollingPercent text={percent} />
+          // Keyed by the shown window: when the window itself changes (a
+          // reset can make the 5-hour window absent for a minute, handing
+          // the segment to the weekly window), the reading remounts and swaps
+          // instantly — no roll from one window's number to the other's.
+          // Same-window value changes keep the key and roll as before.
+          <RollingPercent key={item.windowLabel ?? "none"} text={percent} />
         ) : (
           <span className="fq-percent">{percent}</span>
         )}
@@ -362,7 +367,11 @@ export function FloatingProviderItem({
         aria-valuenow={presentation.meterAriaValueNow ?? undefined}
         aria-valuetext={presentation.meterAriaValueText}
       >
+        {/* Keyed by the shown window like the number: a window switch snaps
+            the meter to the new window's level instead of sweeping from the
+            old window's fill. */}
         <span
+          key={item.windowLabel ?? "none"}
           className="fq-meter-fill"
           style={{ width: `${presentation.meterPercent ?? 0}%` }}
         />
@@ -374,6 +383,7 @@ export function FloatingProviderItem({
           aria-hidden="true"
         >
           <span
+            key={item.secondary.label}
             className="fq-meter-fill"
             style={{ width: `${secondary.meterPercent ?? 0}%` }}
           />

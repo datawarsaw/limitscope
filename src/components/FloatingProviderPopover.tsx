@@ -1,7 +1,12 @@
 import { useEffect, useRef } from "react";
 import type { CSSProperties, FocusEvent } from "react";
 import type { ClaudeLiveUsage } from "../types";
-import { claudeLiveNoteLines, formatReadingAge } from "../lib/claudeLive";
+import {
+  claudeAgePresentation,
+  claudeLiveNoteLines,
+  formatReadingAge,
+  type ClaudeAgePresentation,
+} from "../lib/claudeLive";
 import { formatCountdown } from "../lib/format";
 import { claudeTimesNote } from "../lib/v03Integration";
 import type { FloatingQuotaItem } from "../lib/floatingQuota";
@@ -51,11 +56,13 @@ function primaryResetLine(
  * thin semantic meter. Values stay neutral text; the meter carries the
  * quota color, matching the approved card.
  *
- * While the runtime reports a live block, a dated window also states its
- * own age ("2 min ago"), so the two Claude Code windows can never read as
- * one equally fresh pair. The age is plain text, not a live region: it
- * changes with the clock and must not be announced every time it does. A
- * window that has not started says so instead of showing a percentage.
+ * Ages follow the shared rule (claudeAgePresentation): in "rows" mode a
+ * dated window states its own age on the label line, so the value line below
+ * never wraps onto a second line at normal card width; in "single" mode no
+ * row states an age — the card's bottom line carries it. The age is plain
+ * text, not a live region: it changes with the clock and must not be
+ * announced every time it does. A window that has not started says so
+ * instead of showing a percentage.
  */
 function WindowRow({
   item,
@@ -65,6 +72,7 @@ function WindowRow({
   resetText,
   observedAt,
   notStarted = false,
+  ageMode,
   now,
 }: {
   item: FloatingQuotaItem;
@@ -74,6 +82,7 @@ function WindowRow({
   resetText?: string;
   observedAt?: string;
   notStarted?: boolean;
+  ageMode: ClaudeAgePresentation["mode"];
   now: Date;
 }) {
   const presentation = floatingQuotaPresentation(
@@ -81,10 +90,13 @@ function WindowRow({
     FLOATING_QUOTA_PERSPECTIVE,
   );
   const countdown = resetAt ? formatCountdown(resetAt, now) : null;
-  const age = item.claudeLive ? formatReadingAge(observedAt, now) : null;
+  const age = ageMode === "rows" ? formatReadingAge(observedAt, now) : null;
   return (
     <div className="fq-window-row" key={label}>
-      <span className="fq-window-label">{label}</span>
+      <div className="fq-window-head">
+        <span className="fq-window-label">{label}</span>
+        {age ? <span className="fq-window-age">{age}</span> : null}
+      </div>
       <div className="fq-window-body">
         <p className="fq-window-line">
           {notStarted ? (
@@ -109,12 +121,6 @@ function WindowRow({
                 </>
               ) : null}
               {resetText ? <span className="fq-observed-reset">{` · At observation: ${resetText}`}</span> : null}
-              {age ? (
-                <>
-                  {" "}
-                  <span className="fq-window-age">{`· ${age}`}</span>
-                </>
-              ) : null}
             </>
           )}
         </p>
@@ -145,23 +151,32 @@ function WindowRow({
  * the quota windows. A healthy check states only when the next one is due;
  * a check that cannot run says so, and that the reading shown is the last
  * one, in the amber a retained reading wears elsewhere on the card.
+ *
+ * In "single" age mode the second line is the combined age line ("Updated
+ * 2 min ago · next check in about 4 min") instead of the bare next-check
+ * line, so the schedule is never stated twice; in "rows" mode each window
+ * row carries its own age and this keeps the plain next-check line.
  */
 function ClaudeLiveNote({
   live,
   hasReading,
+  agePres,
   now,
 }: {
   live: ClaudeLiveUsage;
   hasReading: boolean;
+  agePres: ClaudeAgePresentation;
   now: Date;
 }) {
   const note = claudeLiveNoteLines(live, hasReading, now);
-  if (!note.state && !note.nextCheck) return null;
+  const secondLine =
+    agePres.mode === "single" && agePres.line ? agePres.line : note.nextCheck;
+  if (!note.state && !secondLine) return null;
   const className = "fq-popover-note" + (note.degraded ? " is-degraded" : "");
   return (
     <>
       {note.state ? <p className={className}>{note.state}</p> : null}
-      {note.nextCheck ? <p className={className}>{note.nextCheck}</p> : null}
+      {secondLine ? <p className="fq-popover-note">{secondLine}</p> : null}
     </>
   );
 }
@@ -208,6 +223,14 @@ export function FloatingProviderPopover({
     FLOATING_QUOTA_PERSPECTIVE,
   );
   const reset = primaryResetLine(item, now);
+  // The shared age rule for this card: one bottom line when both windows
+  // were observed within a minute of each other, per-row ages otherwise.
+  const agePres = claudeAgePresentation(
+    item.claudeLive ?? null,
+    item.windows,
+    item.windowLabel,
+    now,
+  );
   const resetCredits = formatResetCredits(
     { id: item.providerId, resetCredits: item.resetCredits },
     now.getTime(),
@@ -311,6 +334,7 @@ export function FloatingProviderPopover({
                 resetText={window.resetText}
                 observedAt={window.observedAt}
                 notStarted={window.notStarted === true}
+                ageMode={agePres.mode}
                 now={now}
               />
             ))}
@@ -356,7 +380,7 @@ export function FloatingProviderPopover({
             must not be announced each time it does. Without a live block —
             an older runtime — the statusLine explanation stays. */}
         {item.claudeLive ? (
-          <ClaudeLiveNote live={item.claudeLive} hasReading={item.windows.some((window) => !window.notStarted)} now={now} />
+          <ClaudeLiveNote live={item.claudeLive} hasReading={item.windows.some((window) => !window.notStarted)} agePres={agePres} now={now} />
         ) : item.providerId === "claude-code" && !note ? (
           <p className="fq-popover-note">{claudeTimesNote(item.claudeStatuslineTimes, now)}</p>
         ) : null}
