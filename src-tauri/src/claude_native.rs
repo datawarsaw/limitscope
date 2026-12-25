@@ -17,16 +17,16 @@ pub(crate) fn request(id: Uuid) -> String {
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Window {
-    used_percent: f64,
-    resets_at: i64,
+    pub(crate) used_percent: f64,
+    pub(crate) resets_at: i64,
 }
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Observation {
-    received_at: i64,
-    five_hour: Option<Window>,
-    seven_day: Option<Window>,
+    pub(crate) received_at: i64,
+    pub(crate) five_hour: Option<Window>,
+    pub(crate) seven_day: Option<Window>,
 }
 
 fn window(value: &Value, received: i64, horizon: i64) -> Option<Window> {

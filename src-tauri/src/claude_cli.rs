@@ -52,7 +52,6 @@ mod native;
 /// worker threads) and shares the attempt lock with the manual button.
 /// This is the ONE reviewed runtime entry point into the native reader.
 pub(crate) use native::refresh as refresh_native_blocking;
-pub(crate) use native::Observation as NativeObservation;
 pub(crate) use native::Failure as NativeFailure;
 
 #[tauri::command]
