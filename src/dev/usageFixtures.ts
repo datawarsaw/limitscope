@@ -1250,7 +1250,7 @@ function claudeLiveFixtures(
         }),
       ),
     ),
-    // A check is running right now: the mark pulses, no schedule is stated.
+    // A check is running right now: no schedule is stated while it runs.
     "claude-checking": entry(
       claudeLiveUsage(
         now,
@@ -1276,8 +1276,8 @@ function claudeLiveFixtures(
         }),
       ),
     ),
-    // The weekly window is nearly spent and more used than the 5-hour one,
-    // so it leads the segment.
+    // The weekly window is nearly spent: it leads the segment like every
+    // other provider's long-term window, whatever the 5-hour one reads.
     "claude-weekly": entry(
       claudeLiveUsage(
         now,
@@ -1291,8 +1291,8 @@ function claudeLiveFixtures(
         }),
       ),
     ),
-    // No session is running: the 5-hour window has not started, so the
-    // weekly window leads and the card says "Not started" for the other.
+    // No session is running: the 5-hour window has not started, so the card
+    // says "Not started" for it instead of presenting 0% as a reading.
     "claude-not-started": entry(
       claudeLiveUsage(
         now,
@@ -1377,9 +1377,10 @@ function claudeLiveFixtures(
 
 /**
  * Dev-only "a real new value arrives" step for `?tick=<ms>`: the Claude
- * Code 5-hour reading moves between two fixture values, each stamped as a
- * new observation, so the segment's value motion can be watched in a
- * browser. Fixture-side only — the runtime delivers real snapshots.
+ * Code weekly reading — the window the bar shows — moves between two
+ * fixture values, each stamped as a new observation, so a fresh reading
+ * arriving can be watched in a browser. Fixture-side only — the runtime
+ * delivers real snapshots.
  */
 export function devTickClaude(
   usages: readonly ProviderUsage[],
@@ -1392,7 +1393,7 @@ export function devTickClaude(
     return {
       ...entry,
       limits: entry.limits.map((limit) =>
-        limit.label === "5-hour"
+        limit.label === "7-day"
           ? {
               ...limit,
               usedPercent: limit.usedPercent + (step % 2 === 1 ? 6.4 : 0),

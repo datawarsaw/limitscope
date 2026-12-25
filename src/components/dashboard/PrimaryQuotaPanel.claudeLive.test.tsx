@@ -89,10 +89,12 @@ describe("Claude Code live panel", () => {
 
   afterEach(cleanup);
 
-  it("leads with the same window and wording as the floating bar", () => {
+  it("leads with the most-depleted window under the rule shared by all providers", () => {
     const { container } = renderPanel(liveUsage);
-    expect(container.querySelector(".primary-window")?.textContent).toBe("5-hour");
-    expect(container.querySelector(".primary-percent")?.textContent).toBe("24% used");
+    // The weekly pool (41%) is the most depleted of the two windows, so the
+    // panel headlines it, worded the way every surface words it.
+    expect(container.querySelector(".primary-window")?.textContent).toBe("Weekly");
+    expect(container.querySelector(".primary-percent")?.textContent).toBe("41% used");
   });
 
   it("words a leading weekly window Weekly, as the bar does", () => {
