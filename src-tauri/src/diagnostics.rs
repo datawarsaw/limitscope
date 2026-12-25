@@ -665,6 +665,7 @@ mod tests {
             error_category: None,
             error_http_status: None,
             claude_statusline_times: None,
+            claude_live: None,
             source_updated_at: None,
             data_freshness: Some("fresh"),
             reset_credits: None,

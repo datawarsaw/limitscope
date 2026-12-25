@@ -123,7 +123,7 @@ pub(crate) enum Failure {
 
 static ATTEMPT: Mutex<Option<Instant>> = Mutex::new(None);
 
-pub(super) fn refresh() -> Result<Observation, Failure> {
+pub(crate) fn refresh() -> Result<Observation, Failure> {
     attempt(&ATTEMPT, read_once)
 }
 
