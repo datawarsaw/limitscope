@@ -2,12 +2,24 @@ import type { QuotaPrediction } from "./prediction/types";
 import { isUsableQuotaWindow, primaryQuotaWindow } from "./quotaStrip";
 import { visiblePrediction } from "./v03Integration";
 import { baseProviderId, isCodexAccountScopedId } from "./providerIds";
+import { claudeWindowDisplayLabel, isClaudeProviderId } from "./claudeLive";
 import type { LimitWindow, ProviderUsage } from "../types";
 import {
   quotaPresentation,
   type QuotaPerspective,
 } from "./quotaPresentation";
 import { CRITICAL_PERCENT, NEAR_LIMIT_PERCENT } from "./thresholds";
+
+/**
+ * The window name a surface displays: Claude Code's windows use the shared
+ * wording (the weekly pool reads "Weekly", as the floating bar's rows do);
+ * every other provider keeps its raw label, trimmed.
+ */
+export function displayWindowLabel(usage: ProviderUsage, rawLabel: string): string {
+  return isClaudeProviderId(usage.id)
+    ? claudeWindowDisplayLabel(rawLabel)
+    : rawLabel.trim();
+}
 
 /**
  * Presentation-only derivations for the v0.5 main-window dashboard: which
@@ -235,7 +247,7 @@ function attentionItemFor(
   // screen through stale and retained-error states, so it outranks the
   // freshness caveats those states add.
   if (primary !== undefined && percent !== undefined) {
-    const windowLabel = primary.label.trim();
+    const windowLabel = displayWindowLabel(usage, primary.label);
     const presentation = quotaPresentation(primary.usedPercent, displayPerspective);
     if (percent >= ATTENTION_CRITICAL_PERCENT) {
       return {
@@ -265,14 +277,17 @@ function attentionItemFor(
     return { providerId: usage.id, providerName: shortName, kind: "stale", line: "Source data stale" };
   }
   if (primary !== undefined && percent !== undefined) {
-    const windowLabel = primary.label.trim();
+    // The prediction gate keys on the raw label history records; only the
+    // displayed line uses the shared wording.
+    const rawLabel = primary.label.trim();
+    const windowLabel = displayWindowLabel(usage, primary.label);
     const presentation = quotaPresentation(primary.usedPercent, displayPerspective);
     // The gate wants the raw window percent: the display figure is rounded,
     // and a 99.6% window must still read as <100 while it truly is.
     const prediction = visiblePrediction(
       usage,
       primary.usedPercent,
-      predictionFor(usage.id, windowLabel),
+      predictionFor(usage.id, rawLabel),
     );
     if (prediction?.willExhaustBeforeReset === true) {
       return {

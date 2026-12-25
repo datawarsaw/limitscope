@@ -659,7 +659,7 @@ describe("floating primary quota selection", () => {
     expect(plain[0].mistralBudgets).toBeUndefined();
   });
 
-  it("leaves every other provider's primary window untouched", () => {
+  it("leaves every non-Claude provider's primary window untouched", () => {
     const cases: [string, string][] = [
       ["openai-codex", "Weekly"],
       ["antigravity", "Gemini Weekly"],
@@ -669,7 +669,6 @@ describe("floating primary quota selection", () => {
       ["qwen-token-plan", "Monthly"],
       ["minimax-token-plan", "Weekly"],
       ["opendesign", "7-day"],
-      ["claude-code", "7-day"],
     ];
     for (const [id, expected] of cases) {
       const items = floatingQuotaItems([
@@ -681,6 +680,64 @@ describe("floating primary quota selection", () => {
       ]);
       expect(items[0].windowLabel, id).toBe(expected);
     }
+  });
+
+  it("leads Claude Code with the 5-hour window and marks the weekly window secondary", () => {
+    const items = floatingQuotaItems([
+      usage(
+        "claude-code",
+        [limit("5-hour", 23.5, RESET_AT), limit("7-day", 41.2, RESET_AT)],
+        { name: "Claude Code" },
+      ),
+    ]);
+    expect(items[0].windowLabel).toBe("5-hour");
+    expect(items[0].usedPercent).toBe(23.5);
+    expect(items[0].secondary).toEqual({ label: "7-day", usedPercent: 41.2 });
+    // Percent, label and countdown all describe the leading window.
+    expect(items[0].primaryReset).toEqual({ label: "5-hour", resetAt: RESET_AT });
+  });
+
+  it("lets Claude Code's weekly window take over at 80% used and above the 5-hour window", () => {
+    const items = floatingQuotaItems([
+      usage(
+        "claude-code",
+        [limit("5-hour", 46, RESET_AT), limit("7-day", 86.3, RESET_AT)],
+        { name: "Claude Code" },
+      ),
+    ]);
+    expect(items[0].windowLabel).toBe("7-day");
+    expect(items[0].usedPercent).toBe(86.3);
+    expect(items[0].secondary).toEqual({ label: "5-hour", usedPercent: 46 });
+    expect(items[0].primaryReset).toEqual({ label: "7-day", resetAt: RESET_AT });
+  });
+
+  it("keeps the 5-hour window leading while the weekly window is under 80%", () => {
+    const items = floatingQuotaItems([
+      usage(
+        "claude-code",
+        [limit("5-hour", 10, RESET_AT), limit("7-day", 79.9, RESET_AT)],
+        { name: "Claude Code" },
+      ),
+    ]);
+    expect(items[0].windowLabel).toBe("5-hour");
+  });
+
+  it("lets Claude Code's weekly window lead when the 5-hour window has not started", () => {
+    const items = floatingQuotaItems([
+      usage(
+        "claude-code",
+        [limit("5-hour", 0), limit("7-day", 38, RESET_AT)],
+        { name: "Claude Code" },
+      ),
+    ]);
+    expect(items[0].windowLabel).toBe("7-day");
+    // A 5-hour window that has not started is never summarized as a 0%
+    // reading: no secondary marker, and the row says so instead.
+    expect(items[0].secondary).toBeUndefined();
+    expect(items[0].windows).toEqual([
+      expect.objectContaining({ label: "5-hour", usedPercent: 0, notStarted: true }),
+      expect.objectContaining({ label: "7-day", usedPercent: 38 }),
+    ]);
   });
 
   it("keeps Antigravity's families separate: Gemini Weekly over a depleted Claude Weekly", () => {

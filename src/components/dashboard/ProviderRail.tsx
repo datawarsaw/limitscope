@@ -2,6 +2,7 @@ import { useCallback, useRef } from "react";
 import {
   providerRailEntries,
   toneFor,
+  displayWindowLabel,
   type ProviderRailEntry,
 } from "../../lib/dashboard";
 import { providerStatusPresentation } from "../../lib/v03Integration";
@@ -153,8 +154,10 @@ function RailItem({
   const tone = percent === undefined ? undefined : toneFor(percent);
   const meterWidth = Math.min(100, Math.max(0, presentation.meterPercent ?? 0));
   const state = status.label.toLowerCase();
+  // The window is named the way the floating bar words it, so the rail and
+  // the bar never describe one window differently.
   const spoken = primary
-    ? `${usage.name}: ${presentation.label} in the ${primary.label.trim()} window, ${state}. Show provider details.`
+    ? `${usage.name}: ${presentation.label} in the ${displayWindowLabel(usage, primary.label)} window, ${state}. Show provider details.`
     : `${usage.name}: ${state}. Show provider details.`;
 
   return (

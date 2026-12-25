@@ -3,6 +3,12 @@ import {
   primaryQuotaWindow,
 } from "../../lib/quotaStrip";
 import { formatResetLine } from "../../lib/format";
+import {
+  claudeAgePresentation,
+  claudeLiveFor,
+  claudeWindowPair,
+  formatReadingAge,
+} from "../../lib/claudeLive";
 import { formatResetCredits } from "../../lib/resetCredits";
 import {
   providerSourceNote,
@@ -10,7 +16,7 @@ import {
   visiblePrediction,
 } from "../../lib/v03Integration";
 import type { QuotaPrediction } from "../../lib/prediction/types";
-import { toneFor } from "../../lib/dashboard";
+import { displayWindowLabel, toneFor } from "../../lib/dashboard";
 import {
   mainQuotaPresentation,
   type QuotaPerspective,
@@ -60,7 +66,44 @@ export function PrimaryQuotaPanel({
   const primary = primaryQuotaWindow(usage);
   const presentation = mainQuotaPresentation(primary?.usedPercent, usage.id === "opendesign" ? "remaining" : perspective);
   const tone = primary === undefined ? "calm" : toneFor(primary.usedPercent);
-  const resetLine = primary?.resetText ? `At observation: ${primary.resetText}` : primary?.resetAt ? formatResetLine(primary.resetAt, now) : null;
+  // Claude Code's live block: while the runtime reports one, the panel leads
+  // with the data (headline, then the window list and the check note, which
+  // the list renders at its bottom) and pushes Ping, the statusLine setup and
+  // the native read into one collapsed "More Claude options" details that the
+  // app renders after the list. A 5-hour window that has not started is not a
+  // reading, so it is never the headline; when it is the only window, the
+  // panel says so.
+  const live = claudeLiveFor(usage);
+  const isClaude = usage.id === "claude-code";
+  const isClaudeLive = isClaude && live !== null;
+  // The opt-in statusLine setup still needs the user while no statusLine
+  // event has ever arrived: that unfinished step stays visible without
+  // opening anything, instead of hiding inside the collapsed options.
+  const setupOutstanding = isClaudeLive && !usage.claudeStatuslineTimes?.receiptAt;
+  const claudeNotStarted =
+    primary === undefined ? claudeWindowPair(usage).notStarted : undefined;
+  // Ages follow the shared rule (claudeAgePresentation): per-window ages only
+  // when the two windows were observed more than a minute apart; when they
+  // were observed together, one bottom line in the window list carries the
+  // age and the headline stays free of it.
+  const agePres = claudeAgePresentation(live, usage.limits, primary?.label ?? null, now);
+  const primaryAge =
+    live && agePres.mode === "rows" && primary?.observedAt
+      ? formatReadingAge(primary.observedAt, now)
+      : null;
+  const primaryReset = primary?.resetText
+    ? `At observation: ${primary.resetText}`
+    : primary?.resetAt
+      ? formatResetLine(primary.resetAt, now)
+      : null;
+  const resetLine = [primaryReset, primaryAge].filter(Boolean).join(" · ");
+  // The window is named the way the floating bar words it; the prediction
+  // gate keeps keying on the raw label history records.
+  const windowName = primary ? displayWindowLabel(usage, primary.label) : null;
+  // While a live block is reported the check note moves to the bottom of the
+  // window list (after both windows' information), so the panel does not
+  // render the source note for Claude Code live panels.
+  const sourceNote = isClaudeLive ? null : providerSourceNote(usage, now);
   const resetCredits = formatResetCredits(usage, now.getTime());
   const prediction =
     primary === undefined
@@ -82,17 +125,29 @@ export function PrimaryQuotaPanel({
       </header>
       {usage.id === "opendesign" && usage.planType ? <p className="opendesign-plan">{`OpenDesign ${usage.planType}`}</p> : null}
       {usage.id === "opendesign" ? <OpenDesignRefreshControl /> : null}
-      {usage.id === "claude-code" ? <ClaudeRefreshControl /> : null}
-      {usage.id === "claude-code" ? <ClaudeStatuslineSetup /> : null}
-      {usage.id === "claude-code" ? <ClaudeNativeQuota now={now} /> : null}
+      {/* Without a live block the Claude controls stay inline exactly as
+          before; with one, the app renders them after the window list inside
+          one collapsed "More Claude options" details (see ClaudeMoreOptions). */}
+      {isClaude && !isClaudeLive ? (
+        <>
+          <ClaudeRefreshControl live={false} />
+          <ClaudeStatuslineSetup live={false} />
+          <ClaudeNativeQuota now={now} live={false} />
+        </>
+      ) : null}
 
       {primary === undefined || presentation.displayPercent === null ? (
         // An errored provider's own source note already says "No saved
         // provider data"; only a quiet provider needs the empty line here.
-        usage.error ? null : <p className="primary-empty">No quota windows</p>
+        usage.error ? null : claudeNotStarted ? (
+          <>
+            <p className="primary-window">{displayWindowLabel(usage, claudeNotStarted.label)}</p>
+            <p className="primary-empty">Not started</p>
+          </>
+        ) : <p className="primary-empty">No quota windows</p>
       ) : (
         <>
-          <p className="primary-window">{primary.label.trim()}</p>
+          <p className="primary-window">{windowName}</p>
           <div className="primary-metric-row">
             {/* Neutral by design: severity is carried by the meter (and the
                 attention rail), so a high quota never floods the panel red. */}
@@ -104,7 +159,7 @@ export function PrimaryQuotaPanel({
           <div
             className="bar primary-bar"
             role="progressbar"
-            aria-label={`${primary.label.trim()} quota · ${presentation.label}`}
+            aria-label={`${windowName} quota · ${presentation.label}`}
             aria-valuenow={presentation.meterAriaValueNow ?? undefined}
             aria-valuemin={0}
             aria-valuemax={100}
@@ -126,6 +181,9 @@ export function PrimaryQuotaPanel({
           {usage.error}
         </p>
       ) : null}
+      {/* An unfinished setup step that needs the user stays visible without
+          opening the collapsed options. */}
+      {setupOutstanding ? <ClaudeStatuslineSetup live /> : null}
       {codexRelogin && isCodexAuthExpired(usage) ? (
         <CodexReloginControl
           usage={usage}
@@ -141,9 +199,16 @@ export function PrimaryQuotaPanel({
           <span>{resetCredits.applicabilityLine}</span>
         </div>
       ) : null}
-      <p className="source-note primary-source">
-        {providerSourceNote(usage, now)}
-      </p>
+      {/* The source note is the provider's usual note. For a Claude Code live
+          panel it is null: the check note renders at the bottom of the window
+          list instead, after both windows' information. Plain text on purpose
+          — any countdown in it changes with the clock and must not be
+          announced each time it does. */}
+      {sourceNote ? (
+        <p className="source-note primary-source">
+          {sourceNote}
+        </p>
+      ) : null}
       {usage.account?.note ? (
         <p className="account-note">{usage.account.note}</p>
       ) : null}

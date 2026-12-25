@@ -1,5 +1,11 @@
 import type { LimitWindow, ProviderUsage } from "../types";
 import {
+  claudeWindowDisplayLabel,
+  claudeWindowPair,
+  isClaudeProviderId,
+} from "./claudeLive";
+import { isUsableQuotaWindow } from "./quotaWindow";
+import {
   providerStatusPresentation,
   type ProviderStatusPresentation,
 } from "./v03Integration";
@@ -21,20 +27,11 @@ export type QuotaStripItem = {
 };
 
 /**
- * A window is usable for the strip when it can be shown as a real number:
- * a labeled window with a finite percentage inside 0–100. Anything else is a
- * malformed window and is ignored rather than displayed, so a broken payload
- * can neither invent a number nor dominate the summary. (The adapters clamp
- * what they receive; this is the strip's own guard against a bad payload.)
+ * A window is usable for the strip when it can be shown as a real number.
+ * The rule itself lives in quotaWindow.ts and is re-exported here for the
+ * callers that already import it from this module.
  */
-export function isUsableQuotaWindow(limit: LimitWindow): boolean {
-  return (
-    limit.label.trim().length > 0 &&
-    Number.isFinite(limit.usedPercent) &&
-    limit.usedPercent >= 0 &&
-    limit.usedPercent <= 100
-  );
-}
+export { isUsableQuotaWindow } from "./quotaWindow";
 
 /**
  * Deterministic primary window: the usable window with the highest used
@@ -42,10 +39,19 @@ export function isUsableQuotaWindow(limit: LimitWindow): boolean {
  * their limit?". Ties keep the earliest window in the provider's own order.
  * Windows are never averaged or summed into a number the provider never
  * reported.
+ *
+ * Claude Code is the one exception: it answers with its own pair rule (see
+ * claudeWindowPair) so every single-number surface — the rail, the headline
+ * panel, the strip, the attention texts — shows the same window the floating
+ * bar shows, under the same 80% takeover rule and the same not-started
+ * handling. A 5-hour window that has not started is never a reading.
  */
 export function primaryQuotaWindow(
   usage: ProviderUsage,
 ): LimitWindow | undefined {
+  if (isClaudeProviderId(usage.id)) {
+    return claudeWindowPair(usage).primary;
+  }
   let primary: LimitWindow | undefined;
   for (const limit of usage.limits) {
     if (!isUsableQuotaWindow(limit)) continue;
@@ -83,7 +89,11 @@ export function quotaStripItems(
       providerId: usage.id,
       name: usage.name,
       percent: Math.round(primary.usedPercent),
-      windowLabel: primary.label.trim(),
+      // Spoken context names the window the way the floating surface words
+      // it, so a strip row and the bar never name one window differently.
+      windowLabel: isClaudeProviderId(usage.id)
+        ? claudeWindowDisplayLabel(primary.label)
+        : primary.label.trim(),
       status: providerStatusPresentation(usage),
     });
   }

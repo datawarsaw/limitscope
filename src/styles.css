@@ -585,6 +585,12 @@ body {
   color: var(--text-faint);
 }
 
+/* A live check that cannot run: the note says the reading shown is the last
+ * one, and wears the amber a retained reading wears on the status dot. */
+.source-note.is-degraded {
+  color: var(--amber);
+}
+
 .provider-error {
   margin: 10px 0 0;
   color: var(--red);
@@ -631,6 +637,22 @@ body {
   gap: 8px;
 }
 
+/* The row's right side: the percent (or not-started word) plus, in the
+   per-row age mode, that window's own age — kept on the label line so the
+   reset line below never wraps at normal width. */
+.limit-figures {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 8px;
+  min-width: 0;
+}
+.limit-age {
+  color: var(--text-faint);
+  font-size: 10.5px;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+
 .limit-label {
   font-size: 11.5px;
   color: var(--text-dim);
@@ -640,6 +662,13 @@ body {
   font-size: 12.5px;
   font-weight: 600;
   font-variant-numeric: tabular-nums;
+}
+
+/* A window that has not started states that instead of a percentage: muted,
+ * because there is no quota level to colour it by. */
+.limit-not-started {
+  font-size: 12.5px;
+  color: var(--text-dim);
 }
 
 .tone-calm {
@@ -3487,6 +3516,19 @@ body {
 }
 .claude-setup details > summary {
   cursor: pointer;
+}
+
+/* The collapsed Claude controls on a live panel: one details element below
+   the data, keyboard-operable through its native summary. */
+.claude-more-options {
+  margin: 0.8rem 0 0.2rem;
+}
+.claude-more-options > summary {
+  font-weight: 600;
+}
+.claude-more-options > summary:focus-visible {
+  outline: 2px solid var(--teal, currentColor);
+  outline-offset: 2px;
 }
 .claude-setup pre {
   margin: 0.4rem 0;
