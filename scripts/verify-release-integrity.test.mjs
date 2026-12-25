@@ -518,13 +518,27 @@ describe("S8 Claude registration boundary", () => {
     expect(issues).toContain(
       "unreviewed native Claude call site in src-tauri/src/evil.rs: only src-tauri/src/runtime.rs may reference refresh_native_blocking",
     );
-    // PR18: a `use` import also bypasses nothing — it is flagged too.
+    // PR18: a `use` import or alias also bypasses nothing — it is flagged too.
     const useSource = (file) =>
       file === "src-tauri/src/evil.rs"
-        ? "use crate::claude_cli::{refresh_native_blocking};\nfn f() { let _ = refresh_native_blocking(); }"
+        ? "use crate::claude_cli::{refresh_native_blocking as sneaky};\nfn f() { let _ = sneaky(); }"
         : source(file);
     const useIssues = auditClaudeCli(main, useSource, listSrcFiles);
     expect(useIssues.some((i) => i.includes("evil.rs"))).toBe(true);
+    // Glob import of claude_cli is forbidden too.
+    const globSource = (file) =>
+      file === "src-tauri/src/evil.rs"
+        ? "use crate::claude_cli::*;\nfn f() {}"
+        : source(file);
+    const globIssues = auditClaudeCli(main, globSource, listSrcFiles);
+    expect(globIssues.some((i) => i.includes("evil.rs") && i.includes("glob"))).toBe(true);
+    // A second call site inside runtime.rs itself must fail the exactly-1 count.
+    const doubleRuntime = (file) =>
+      file === "src-tauri/src/runtime.rs"
+        ? `${source(file)}\nfn extra() { let _ = crate::claude_cli::refresh_native_blocking(); }`
+        : source(file);
+    const doubleIssues = auditClaudeCli(main, doubleRuntime, listSrcFiles);
+    expect(doubleIssues.some((i) => i.includes("expected exactly 1") && i.includes("found 2"))).toBe(true);
     // The real tree: runtime.rs has exactly one call site, no other file
     // references the symbol.
     const realList = () => {

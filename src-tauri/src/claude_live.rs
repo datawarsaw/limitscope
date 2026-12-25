@@ -220,20 +220,35 @@ fn merge_same_window(
     } else {
         // The statusLine reading is at least as new. Its own no-advance
         // rule is already encoded in `sl.observed_at`: a replay keeps the
-        // old time. But a statusLine value LOWER than the shown one never
-        // wins — a lagging session replays old values. Only the server may
-        // lower the shown value.
-        if let Some(shown) = rounding_baseline {
-            if sl.used_percent < shown {
-                // Keep the shown value and its observation time; the lower
-                // statusLine replay is not new information.
-                return MergeOutcome::Reading(MergedWindow {
-                    used_percent: shown,
-                    resets_at: Some(canonical_resets),
-                    observed_at: previous.map(|p| p.observed_at).unwrap_or(sl.observed_at),
-                    source: previous.map(|p| p.source).unwrap_or(MergeSource::Statusline),
-                });
+        // old time. A statusLine value LOWER than the server's value or the
+        // shown value in the same window NEVER wins — a lagging session
+        // replays old values, including right after startup when `previous`
+        // is `None`. Only the server may lower the shown value.
+        let prev_same = previous.filter(|p| {
+            p.resets_at
+                .is_some_and(|r| (r - server_resets).abs() <= SAME_WINDOW_TOLERANCE_S && r > now_s)
+        });
+        let floor_from_server = (sv.used_percent, server_observed_at, MergeSource::Server);
+        let highest_floor = match prev_same {
+            Some(p) if p.used_percent > floor_from_server.0 => {
+                (p.used_percent, p.observed_at, p.source)
             }
+            Some(p) if (p.used_percent - floor_from_server.0).abs() <= f64::EPSILON => {
+                if floor_from_server.1 > p.observed_at {
+                    floor_from_server
+                } else {
+                    (p.used_percent, p.observed_at, p.source)
+                }
+            }
+            _ => floor_from_server,
+        };
+        if sl.used_percent < highest_floor.0 {
+            return MergeOutcome::Reading(MergedWindow {
+                used_percent: highest_floor.0,
+                resets_at: Some(canonical_resets),
+                observed_at: highest_floor.1,
+                source: highest_floor.2,
+            });
         }
         MergeOutcome::Reading(MergedWindow {
             used_percent: sl.used_percent,

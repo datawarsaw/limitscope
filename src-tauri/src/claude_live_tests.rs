@@ -483,9 +483,10 @@ fn statusline_higher_value_wins_same_window() {
 }
 
 #[test]
-fn statusline_lower_without_previous_wins() {
-    // M14 applies only when there IS a shown value to protect. With no
-    // previous reading, the newer statusLine value wins normally.
+fn defect_i_statusline_lower_than_server_never_wins_without_previous() {
+    // Defect i: right after startup `previous` is `None`. Even then, a
+    // lagging statusLine reading (40%) lower than the server's value (50%) in
+    // the same window must NEVER win — only the server may lower usage.
     let outcome = merge_window(
         Some(sl_window(40.0, NOW + 3600, NOW - 10)),
         Some(sv_window(50.0, Some(NOW + 3600))),
@@ -495,7 +496,7 @@ fn statusline_lower_without_previous_wins() {
     );
     assert_eq!(
         outcome,
-        MergeOutcome::Reading(merged(40.0, Some(NOW + 3600), NOW - 10, MergeSource::Statusline))
+        MergeOutcome::Reading(merged(50.0, Some(NOW + 3600), NOW - 60, MergeSource::Server))
     );
 }
 

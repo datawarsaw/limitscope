@@ -424,9 +424,15 @@ const CLAUDE_S8_GRAPH = {
 /// Claude reader. Every other src-tauri/src file must not reference it.
 const CLAUDE_NATIVE_ENTRY_POINT = "runtime.rs";
 /// PR18: flag ANY mention of refresh_native_blocking — direct path, `use`
-/// import, or alias — outside claude_cli.rs and the one entry point.
-const CLAUDE_NATIVE_CALL_PATTERN = /refresh_native_blocking/;
-const CLAUDE_NATIVE_USE_PATTERN = /use\s+(?:crate::)?claude_cli::[^;]*refresh_native_blocking|use\s+(?:crate::)?claude_cli::\{[^}]*refresh_native_blocking/;
+/// import, glob import, or alias — outside claude_cli.rs and the one entry
+/// point, and count EVERY occurrence in runtime.rs (global regex).
+const CLAUDE_NATIVE_CALL_PATTERN = /\brefresh_native_blocking\b/g;
+const CLAUDE_NATIVE_GLOB_PATTERN = /\buse\s+(?:crate::)?claude_cli::\*/;
+const CLAUDE_NATIVE_IMPL_FILES = new Set([
+  "src-tauri/src/claude_cli.rs",
+  "src-tauri/src/claude_native.rs",
+  "src-tauri/src/claude_native_windows.rs",
+]);
 
 /** Audit the pinned source graph and reject unreviewed module indirection. */
 export function auditClaudeCli(mainRs, readAtTree, listSrcFiles = null) {
@@ -460,10 +466,10 @@ export function auditClaudeCli(mainRs, readAtTree, listSrcFiles = null) {
     }
   }
   // PR18: call-site audit. Flag ANY mention of refresh_native_blocking —
-  // direct path, `use` import, or alias — outside claude_cli.rs and the one
-  // entry point. Search recursively. Assert exactly one call site in the
-  // entry point. Test files (*_tests.rs, #[cfg(test)] modules) are excluded:
-  // they are not part of the production binary.
+  // direct path, `use` import, glob import, or alias — outside claude_cli.rs
+  // and the one entry point. Search recursively. Assert exactly one call site
+  // in the entry point. Test files (*_tests.rs, /tests/) are excluded:
+  // they are #[cfg(test)] and not part of the production binary.
   if (typeof listSrcFiles === "function") {
     const entryFile = `src-tauri/src/${CLAUDE_NATIVE_ENTRY_POINT}`;
     let entryCallSites = 0;
@@ -473,6 +479,9 @@ export function auditClaudeCli(mainRs, readAtTree, listSrcFiles = null) {
       const source = readAtTree(file);
       if (source === null) continue;
       const stripped = source.replace(/\/\*[\s\S]*?\*\//g, " ").replace(/\/\/[^\n]*/g, " ");
+      if (!CLAUDE_NATIVE_IMPL_FILES.has(file) && CLAUDE_NATIVE_GLOB_PATTERN.test(stripped)) {
+        issues.push(`unreviewed native Claude glob import in ${file}: claude_cli::* is forbidden`);
+      }
       const mentions = (stripped.match(CLAUDE_NATIVE_CALL_PATTERN) || []).length;
       if (mentions === 0) continue;
       if (file === entryFile) {
@@ -481,7 +490,7 @@ export function auditClaudeCli(mainRs, readAtTree, listSrcFiles = null) {
       }
       // claude_cli.rs defines the re-export; the native modules are the
       // implementation. Any other file mentioning the symbol is unreviewed.
-      if (file.endsWith("claude_cli.rs") || file.endsWith("claude_native.rs") || file.endsWith("claude_native_windows.rs")) continue;
+      if (CLAUDE_NATIVE_IMPL_FILES.has(file)) continue;
       issues.push(`unreviewed native Claude call site in ${file}: only src-tauri/src/${CLAUDE_NATIVE_ENTRY_POINT} may reference refresh_native_blocking`);
     }
     // PR18: assert exactly one call site in the entry point.
