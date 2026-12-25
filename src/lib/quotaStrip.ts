@@ -1,4 +1,6 @@
 import type { LimitWindow, ProviderUsage } from "../types";
+import { isClaudeWindowNotStarted } from "./claudeLive";
+import { isUsableQuotaWindow } from "./quotaWindow";
 import {
   providerStatusPresentation,
   type ProviderStatusPresentation,
@@ -21,20 +23,11 @@ export type QuotaStripItem = {
 };
 
 /**
- * A window is usable for the strip when it can be shown as a real number:
- * a labeled window with a finite percentage inside 0–100. Anything else is a
- * malformed window and is ignored rather than displayed, so a broken payload
- * can neither invent a number nor dominate the summary. (The adapters clamp
- * what they receive; this is the strip's own guard against a bad payload.)
+ * A window is usable for the strip when it can be shown as a real number.
+ * The rule itself lives in quotaWindow.ts and is re-exported here for the
+ * callers that already import it from this module.
  */
-export function isUsableQuotaWindow(limit: LimitWindow): boolean {
-  return (
-    limit.label.trim().length > 0 &&
-    Number.isFinite(limit.usedPercent) &&
-    limit.usedPercent >= 0 &&
-    limit.usedPercent <= 100
-  );
-}
+export { isUsableQuotaWindow } from "./quotaWindow";
 
 /**
  * Deterministic primary window: the usable window with the highest used
@@ -42,6 +35,11 @@ export function isUsableQuotaWindow(limit: LimitWindow): boolean {
  * their limit?". Ties keep the earliest window in the provider's own order.
  * Windows are never averaged or summed into a number the provider never
  * reported.
+ *
+ * A Claude Code 5-hour window that has not started is not a reading (see
+ * isClaudeWindowNotStarted), so it never stands in as the primary: at 0% it
+ * could only win an all-zero tie, and "100% remaining" is the wrong thing
+ * to say about a session that has not begun.
  */
 export function primaryQuotaWindow(
   usage: ProviderUsage,
@@ -49,6 +47,7 @@ export function primaryQuotaWindow(
   let primary: LimitWindow | undefined;
   for (const limit of usage.limits) {
     if (!isUsableQuotaWindow(limit)) continue;
+    if (isClaudeWindowNotStarted(limit)) continue;
     if (primary === undefined || limit.usedPercent > primary.usedPercent) {
       primary = limit;
     }
