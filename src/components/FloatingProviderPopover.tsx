@@ -405,7 +405,8 @@ export function FloatingProviderPopover({
         ) : null}
 
         {/* The "use first" note: one line as the last note on the winner's
-            card only. Names the pool for Antigravity's two families. */}
+            card only. Flame inline with ONE text block that wraps normally.
+            Names the pool for Antigravity's two families. */}
         {useFirst ? (
           <p className="fq-popover-note fq-use-first-note">
             <UseFirstFlame />
@@ -413,11 +414,11 @@ export function FloatingProviderPopover({
               {useFirst.familyName
                 ? `Use first with ${useFirst.familyName} models.`
                 : "Use first."}
-            </span>
-            <span className="fq-use-first-dim">
-              {useFirst.usableWeekly < 15
-                ? ` Finish the last ${Math.max(1, Math.round(useFirst.usableWeekly))}% before it resets.`
-                : " Resets soonest with plenty left."}
+              <span className="fq-use-first-dim">
+                {useFirst.usableWeekly < 15
+                  ? ` Finish the last ${Math.max(1, Math.round(useFirst.usableWeekly))}% before it resets.`
+                  : " Resets soonest with plenty left."}
+              </span>
             </span>
           </p>
         ) : null}

@@ -1443,6 +1443,15 @@ function useFirstFixtures(
   });
   const H = 60 * 60 * 1000;
 
+  // A fresh claudeLive block so Claude entries show their intended state
+  // (not stale). Without it, the statusLine fallback can mark them stale.
+  const freshClaudeLive = (): ClaudeLiveUsage => ({
+    state: "ok",
+    source: "server",
+    observedAt: iso(now - 2 * MINUTE),
+    nextCheckAt: iso(now + 4 * MINUTE),
+  });
+
   // use-first: the secondary Codex account wins — 48% left on its Weekly,
   // reset in 1d 4h (28h). The main account has more usable but a later
   // reset, so it loses on earliest-reset.
@@ -1463,7 +1472,7 @@ function useFirstFixtures(
     barUsage("claude-code", "Claude Code", [
       { label: "7-day", usedPercent: 80, resetAt: iso(now + 50 * H) },
       { label: "5-hour", usedPercent: 40, resetAt: iso(now + 4 * H) },
-    ]),
+    ], { claudeLive: freshClaudeLive() }),
   ];
 
   // use-first-5h-out: the secondary's 5-hour is exhausted (100% used,
@@ -1485,7 +1494,7 @@ function useFirstFixtures(
     barUsage("claude-code", "Claude Code", [
       { label: "7-day", usedPercent: 60, resetAt: iso(now + 30 * H) },
       { label: "5-hour", usedPercent: 40, resetAt: iso(now + 4 * H) },
-    ]),
+    ], { claudeLive: freshClaudeLive() }),
   ];
 
   // use-first-reserve: the main Codex account is at 5% left after the 5pt
@@ -1498,7 +1507,7 @@ function useFirstFixtures(
     barUsage("claude-code", "Claude Code", [
       { label: "7-day", usedPercent: 90, resetAt: iso(now + 96 * H) },
       { label: "5-hour", usedPercent: 40, resetAt: iso(now + 4 * H) },
-    ]),
+    ], { claudeLive: freshClaudeLive() }),
   ];
 
   // use-first-none: every weekly reset is beyond 72h. No winner.
@@ -1510,7 +1519,7 @@ function useFirstFixtures(
     barUsage("claude-code", "Claude Code", [
       { label: "7-day", usedPercent: 40, resetAt: iso(now + 120 * H) },
       { label: "5-hour", usedPercent: 20, resetAt: iso(now + 4 * H) },
-    ]),
+    ], { claudeLive: freshClaudeLive() }),
   ];
 
   // use-first-antigravity: Antigravity's Gemini pool wins — Gemini Weekly

@@ -83,7 +83,17 @@ function codexSecondary(
   );
 }
 
-/** A claude-code account with 7-day + 5-hour windows. */
+/** A fresh claudeLive block for test Claude entries. */
+function freshClaudeLive(): ProviderUsage["claudeLive"] {
+  return {
+    state: "ok",
+    source: "server",
+    observedAt: iso(NOW_MS - 2 * MIN),
+    nextCheckAt: iso(NOW_MS + 4 * MIN),
+  };
+}
+
+/** A claude-code account with 7-day + 5-hour windows and fresh claudeLive. */
 function claude(
   weeklyUsed: number,
   weeklyResetMs: number,
@@ -97,7 +107,7 @@ function claude(
       limit("7-day", weeklyUsed, iso(weeklyResetMs)),
       limit("5-hour", fiveHourUsed, iso(fiveHourResetMs)),
     ],
-    extra,
+    { claudeLive: freshClaudeLive(), ...extra },
   );
 }
 
@@ -479,7 +489,7 @@ describe("computeUseFirst — 5-hour availability", () => {
         usage("claude-code", [
           limit("7-day", 50, iso(NOW_MS + 24 * HOUR)),
           { label: "5-hour", usedPercent: 0 }, // not started: 0%, no reset
-        ]),
+        ], { claudeLive: freshClaudeLive() }),
       ],
       NOW,
     );
@@ -985,5 +995,236 @@ describe("useFirstEqual", () => {
     };
     const b = { ...a, poolKey: "antigravity:claude" };
     expect(useFirstEqual(a, b)).toBe(false);
+  });
+
+  it("returns false when rounded usableWeekly differs (review fix 4)", () => {
+    const a = {
+      accountId: "openai-codex",
+      poolKey: "openai-codex:main",
+      usableWeekly: 20.4,
+      weeklyResetAt: iso(NOW_MS + 24 * HOUR),
+    };
+    const b = { ...a, usableWeekly: 14.6 };
+    // 20.4 rounds to 20, 14.6 rounds to 15 — different rounded values.
+    expect(useFirstEqual(a, b)).toBe(false);
+  });
+
+  it("returns true when usableWeekly differs but rounds the same", () => {
+    const a = {
+      accountId: "openai-codex",
+      poolKey: "openai-codex:main",
+      usableWeekly: 20.2,
+      weeklyResetAt: iso(NOW_MS + 24 * HOUR),
+    };
+    const b = { ...a, usableWeekly: 20.4 };
+    expect(useFirstEqual(a, b)).toBe(true);
+  });
+});
+
+// ---------- Review fixes (each test fails on 6657c6a) ----------
+
+describe("review fix 1: stale account never wins", () => {
+  it("excludes non-Claude account with health=stale", () => {
+    const result = computeUseFirst(
+      [
+        codexSecondary(50, NOW_MS + 24 * HOUR, 20, NOW_MS + 2 * HOUR, {
+          health: "stale",
+        }),
+        codexMain(50, NOW_MS + 48 * HOUR, 20, NOW_MS + 2 * HOUR),
+      ],
+      NOW,
+    );
+    // Secondary is stale → main wins (if it qualifies) or null.
+    expect(result?.accountId).not.toBe("openai-codex:secondary");
+  });
+
+  it("excludes non-Claude account with dataFreshness=stale", () => {
+    const result = computeUseFirst(
+      [
+        codexSecondary(50, NOW_MS + 24 * HOUR, 20, NOW_MS + 2 * HOUR, {
+          dataFreshness: "stale",
+        }),
+      ],
+      NOW,
+    );
+    expect(result).toBeNull();
+  });
+
+  it("excludes non-Claude account where providerStatusPresentation says stale (sourceUpdatedAt without fresh dataFreshness)", () => {
+    // A source snapshot with sourceUpdatedAt but dataFreshness not "fresh"
+    // makes providerStatusPresentation return className "stale".
+    const result = computeUseFirst(
+      [
+        codexSecondary(50, NOW_MS + 24 * HOUR, 20, NOW_MS + 2 * HOUR, {
+          sourceUpdatedAt: iso(NOW_MS - 2 * HOUR),
+          dataFreshness: "stale",
+        }),
+      ],
+      NOW,
+    );
+    expect(result).toBeNull();
+  });
+
+  it("excludes Claude without claudeLive when statusLine fallback says stale", () => {
+    // Claude without claudeLive and with old statusLine times → the
+    // providerStatusPresentation fallback returns className "stale".
+    const result = computeUseFirst(
+      [
+        usage(
+          "claude-code",
+          [
+            limit("7-day", 50, iso(NOW_MS + 24 * HOUR)),
+            limit("5-hour", 20, iso(NOW_MS + 2 * HOUR)),
+          ],
+          {
+            // No claudeLive. Old statusLine times → stale.
+            claudeStatuslineTimes: {
+              receiptAt: iso(NOW_MS - 2 * HOUR),
+              fiveHourChangedAt: iso(NOW_MS - 2 * HOUR),
+              sevenDayChangedAt: iso(NOW_MS - 2 * HOUR),
+            },
+            checkedAt: iso(NOW_MS - 2 * HOUR),
+          },
+        ),
+      ],
+      NOW,
+    );
+    expect(result).toBeNull();
+  });
+
+  it("excludes Claude with claudeLive last-known", () => {
+    const result = computeUseFirst(
+      [
+        usage(
+          "claude-code",
+          [
+            limit("7-day", 50, iso(NOW_MS + 24 * HOUR)),
+            limit("5-hour", 20, iso(NOW_MS + 2 * HOUR)),
+          ],
+          {
+            claudeLive: {
+              state: "backoff",
+              source: "server",
+              observedAt: iso(NOW_MS - 60 * MIN),
+            },
+          },
+        ),
+      ],
+      NOW,
+    );
+    expect(result).toBeNull();
+  });
+
+  it("a stale account never wins even when it has the earliest reset", () => {
+    const result = computeUseFirst(
+      [
+        // Stale secondary has the earliest reset and most usable.
+        codexSecondary(30, NOW_MS + 12 * HOUR, 20, NOW_MS + 2 * HOUR, {
+          health: "stale",
+        }),
+        // Fresh main has a later reset.
+        codexMain(50, NOW_MS + 48 * HOUR, 20, NOW_MS + 2 * HOUR),
+      ],
+      NOW,
+    );
+    expect(result).not.toBeNull();
+    expect(result!.accountId).toBe("openai-codex");
+  });
+});
+
+describe("review fix 5: tie comparator is transitive", () => {
+  it("three pools at 0, 8, 16 min: earliest reset group wins by usable", () => {
+    // A at 0min (usable 20), B at 8min (usable 50), C at 16min (usable 90).
+    // Old pairwise comparator: A vs B → within 10min → B wins (usable 50>20).
+    // B vs C → beyond 10min → B wins (earlier reset).
+    // A vs C → beyond 10min → A wins (earlier reset). CYCLE!
+    // New two-pass: earliest is A (0min). Tied set = {A, B} (within 10min of A).
+    // C is at 16min > 10min from A, so C is excluded from the tie.
+    // Among {A, B}: B has larger usable → B wins.
+    const result = computeUseFirst(
+      [
+        codexSecondary(80, NOW_MS + 24 * HOUR, 20, NOW_MS + 2 * HOUR), // A: 0min, usable 20
+        claude(50, NOW_MS + 24 * HOUR + 8 * MIN, 20, NOW_MS + 2 * HOUR), // B: 8min, usable 50
+        antigravity(
+          10, NOW_MS + 24 * HOUR + 16 * MIN, 20, NOW_MS + 2 * HOUR, // C: 16min, usable 90
+          90, NOW_MS + 48 * HOUR, 20, NOW_MS + 3 * HOUR,
+        ),
+      ],
+      NOW,
+    );
+    expect(result).not.toBeNull();
+    // B (claude) wins: within 10min of earliest (A), larger usable than A.
+    // C is 16min from earliest — outside the tie window.
+    expect(result!.accountId).toBe("claude-code");
+  });
+
+  it("three pools at 0, 8, 16 min where the 16min pool has the most usable — still excluded", () => {
+    // Same as above but C has usable 99. C is still 16min from earliest,
+    // outside the 10min tie window, so it cannot win.
+    const result = computeUseFirst(
+      [
+        codexSecondary(80, NOW_MS + 24 * HOUR, 20, NOW_MS + 2 * HOUR), // A: 0min, usable 20
+        claude(50, NOW_MS + 24 * HOUR + 8 * MIN, 20, NOW_MS + 2 * HOUR), // B: 8min, usable 50
+        antigravity(
+          1, NOW_MS + 24 * HOUR + 16 * MIN, 20, NOW_MS + 2 * HOUR, // C: 16min, usable 99
+          90, NOW_MS + 48 * HOUR, 20, NOW_MS + 3 * HOUR,
+        ),
+      ],
+      NOW,
+    );
+    expect(result).not.toBeNull();
+    expect(result!.accountId).toBe("claude-code");
+  });
+
+  it("pools within 10min of earliest: largest usable wins regardless of order", () => {
+    // A at 0min (usable 30), B at 5min (usable 50), C at 9min (usable 40).
+    // All within 10min of A. B has the largest usable → B wins.
+    const result = computeUseFirst(
+      [
+        codexSecondary(70, NOW_MS + 24 * HOUR, 20, NOW_MS + 2 * HOUR), // A: 0min, usable 30
+        claude(50, NOW_MS + 24 * HOUR + 5 * MIN, 20, NOW_MS + 2 * HOUR), // B: 5min, usable 50
+        antigravity(
+          60, NOW_MS + 24 * HOUR + 9 * MIN, 20, NOW_MS + 2 * HOUR, // C: 9min, usable 40
+          90, NOW_MS + 48 * HOUR, 20, NOW_MS + 3 * HOUR,
+        ),
+      ],
+      NOW,
+    );
+    expect(result).not.toBeNull();
+    expect(result!.accountId).toBe("claude-code");
+    expect(result!.usableWeekly).toBe(50);
+  });
+});
+
+describe("review fix 6: failed localStorage write prefers memory", () => {
+  it("remembers qualification in memory when setItem throws but getItem works", () => {
+    const originalSetItem = Storage.prototype.setItem;
+    const originalGetItem = Storage.prototype.getItem;
+    // getItem works (returns null), setItem throws.
+    Storage.prototype.getItem = () => null;
+    Storage.prototype.setItem = () => {
+      throw new Error("quota exceeded");
+    };
+    try {
+      // First computation: qualifies and tries to persist (fails).
+      const first = computeUseFirst(
+        [codexSecondary(80, NOW_MS + 24 * HOUR, 20, NOW_MS + 2 * HOUR)],
+        NOW,
+      );
+      expect(first).not.toBeNull();
+
+      // Second computation: usable dropped below 15 but above 1.
+      // Sticky memory (in-memory) should keep it eligible.
+      const laterNow = new Date(NOW_MS + 1 * HOUR);
+      const second = computeUseFirst(
+        [codexSecondary(90, NOW_MS + 24 * HOUR, 20, NOW_MS + 2 * HOUR)],
+        laterNow,
+      );
+      expect(second).not.toBeNull();
+      expect(second!.usableWeekly).toBe(10);
+    } finally {
+      Storage.prototype.getItem = originalGetItem;
+      Storage.prototype.setItem = originalSetItem;
+    }
   });
 });

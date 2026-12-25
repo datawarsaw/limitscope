@@ -1,6 +1,8 @@
 import type { LimitWindow, ProviderUsage } from "../types";
-import { claudeLiveFreshness, isClaudeProviderId, isClaudeWindowNotStarted } from "./claudeLive";
+import { isClaudeWindowNotStarted } from "./claudeLive";
+import { baseProviderId, CLAUDE_CODE_PROVIDER_ID } from "./providerIds";
 import { isUsableQuotaWindow } from "./quotaWindow";
+import { providerStatusPresentation } from "./v03Integration";
 
 /**
  * "Use first": which subscription to burn down before its weekly reset.
@@ -160,6 +162,8 @@ type StickyStore = {
 // ---------- Sticky-eligibility memory ----------
 
 let memoryFallback: StickyStore = { entries: [] };
+/** True when memory holds newer data than localStorage (a write failed). */
+let memoryDirty = false;
 
 function safeParseStore(raw: string | null): StickyStore {
   if (!raw) return { entries: [] };
@@ -195,6 +199,8 @@ function safeParseStore(raw: string | null): StickyStore {
 }
 
 function loadStore(): StickyStore {
+  // After a failed write, memory holds newer data than localStorage.
+  if (memoryDirty) return memoryFallback;
   try {
     if (typeof localStorage === "undefined") return memoryFallback;
     return safeParseStore(localStorage.getItem(USE_FIRST_STORAGE_KEY));
@@ -206,11 +212,15 @@ function loadStore(): StickyStore {
 function saveStore(store: StickyStore): void {
   memoryFallback = store;
   try {
-    if (typeof localStorage === "undefined") return;
+    if (typeof localStorage === "undefined") {
+      memoryDirty = true;
+      return;
+    }
     localStorage.setItem(USE_FIRST_STORAGE_KEY, JSON.stringify(store));
+    memoryDirty = false;
   } catch {
-    // Storage unavailable (private mode, quota); the in-memory fallback
-    // already holds the value.
+    // Write failed (quota, private mode): prefer memory on next load.
+    memoryDirty = true;
   }
 }
 
@@ -235,14 +245,9 @@ function pruneExpired(store: StickyStore, nowMs: number): StickyStore {
  */
 function rememberQualification(poolKey: string, resetAt: string): void {
   const store = loadStore();
-  const resetMs = Date.parse(resetAt);
-  const existing = store.entries.findIndex((e) => e.poolKey === poolKey);
   const entries = store.entries.filter((e) => e.poolKey !== poolKey);
   entries.push({ poolKey, resetAt });
-  // Keep the store small: at most one entry per pool.
   saveStore({ entries });
-  void resetMs;
-  void existing;
 }
 
 /**
@@ -272,25 +277,38 @@ function isStickyEligible(
 // ---------- Freshness ----------
 
 /**
+ * The exact same `stale` flag the floating item computes in
+ * `floatingQuotaItems`: for Claude it is `status.className === "stale"`
+ * (which covers claudeLive "last-known" AND the no-live-block statusLine
+ * fallback); for every other provider it is `isStaleSnapshot(usage) ||
+ * status.className === "stale"`. An account whose floating item is stale,
+ * for any reason and any provider, must never win.
+ */
+function computeStaleFlag(usage: ProviderUsage, now: Date): boolean {
+  const status = providerStatusPresentation(usage, now);
+  const isClaude = baseProviderId(usage.id) === CLAUDE_CODE_PROVIDER_ID;
+  if (isClaude) {
+    return status.className === "stale";
+  }
+  return (
+    usage.health === "stale" ||
+    usage.dataFreshness === "stale" ||
+    status.className === "stale"
+  );
+}
+
+/**
  * Whether an account's reading is fresh enough to consider. Excludes
  * error, unavailable, paused, switched-off, hidden or stale accounts.
- * For Claude, the shared claudeLive freshness helper decides: "Last known"
- * is excluded, "Recent" and "Live" are fine.
+ * The stale check uses the exact same source of truth as the floating
+ * item's `stale` flag.
  */
 function isAccountFresh(usage: ProviderUsage, now: Date): boolean {
   if (usage.monitoringPaused === true) return false;
   if (usage.health === "error") return false;
   if (usage.health === "unavailable") return false;
-  if (usage.health === "stale") return false;
-  if (usage.dataFreshness === "stale") return false;
   if (usage.error) return false;
-  // Hidden / switched-off accounts never reach this module (they are
-  // filtered upstream), but the health checks above catch everything that
-  // does.
-  if (isClaudeProviderId(usage.id)) {
-    const freshness = claudeLiveFreshness(usage, now);
-    if (freshness === "last-known") return false;
-  }
+  if (computeStaleFlag(usage, now)) return false;
   return true;
 }
 
@@ -394,7 +412,10 @@ export function computeUseFirst(
     if (short) {
       if (!Number.isFinite(short.usedPercent)) {
         available = false;
-      } else if (isClaudeProviderId(usage.id) && isClaudeWindowNotStarted(short)) {
+      } else if (
+        baseProviderId(usage.id) === CLAUDE_CODE_PROVIDER_ID &&
+        isClaudeWindowNotStarted(short)
+      ) {
         // A not-started Claude 5-hour window is absent for this purpose.
         available = true;
       } else {
@@ -439,22 +460,25 @@ export function computeUseFirst(
 
   if (candidates.length === 0) return null;
 
-  // Winner: earliest weekly reset. Resets within 10 min tie: larger usable
-  // wins, then fixed account order.
-  candidates.sort((a, b) => {
-    const resetDiff = a.weeklyResetMs - b.weeklyResetMs;
-    if (Math.abs(resetDiff) > USE_FIRST_TIE_TOLERANCE_MS) {
-      return resetDiff;
-    }
-    // Within tolerance: larger usable wins.
+  // Winner: earliest weekly reset first. Then, only among pools within
+  // 10 min of that earliest reset, larger usable wins, then fixed account
+  // order. This two-pass approach is transitive: a pairwise comparator
+  // that mixes reset distance with usable can produce cycles (A beats B
+  // on usable, B beats C on usable, C beats A on reset distance).
+  const earliestResetMs = Math.min(
+    ...candidates.map((c) => c.weeklyResetMs),
+  );
+  const tied = candidates.filter(
+    (c) => c.weeklyResetMs - earliestResetMs <= USE_FIRST_TIE_TOLERANCE_MS,
+  );
+  tied.sort((a, b) => {
     if (a.usableWeekly !== b.usableWeekly) {
       return b.usableWeekly - a.usableWeekly;
     }
-    // Then fixed account order.
     return a.pool.accountOrder - b.pool.accountOrder;
   });
 
-  const winner = candidates[0];
+  const winner = tied[0];
   return {
     accountId: winner.pool.accountId,
     poolKey: winner.pool.poolKey,
@@ -477,7 +501,8 @@ export function useFirstEqual(
   return (
     a.accountId === b.accountId &&
     a.poolKey === b.poolKey &&
-    a.weeklyResetAt === b.weeklyResetAt
+    a.weeklyResetAt === b.weeklyResetAt &&
+    Math.round(a.usableWeekly) === Math.round(b.usableWeekly)
   );
 }
 
@@ -486,6 +511,7 @@ export function useFirstEqual(
  */
 export function clearUseFirstMemory(): void {
   memoryFallback = { entries: [] };
+  memoryDirty = false;
   try {
     if (typeof localStorage !== "undefined") {
       localStorage.removeItem(USE_FIRST_STORAGE_KEY);
