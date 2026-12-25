@@ -1,6 +1,12 @@
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
-import { DOCK_HEIGHT } from "./lib/floatingQuota";
+import {
+  ANTIGRAVITY_DETAIL_CARD_WIDTH,
+  DETAIL_CARD_WIDTH,
+  DOCK_FLAME_SIZE,
+  DOCK_HEIGHT,
+  DOCK_METER_TOP,
+} from "./lib/floatingQuota";
 import { HALO_REMAINING_QUOTA_SCALE } from "./lib/quotaPresentation";
 
 const css = readFileSync(new URL("./floating.css", import.meta.url), "utf8");
@@ -357,7 +363,7 @@ describe("resting dock guards", () => {
   it("renders the resting dock as a bare 3px meter strip", () => {
     const meterBlock = css.match(/\.fq-dock-meter \{[^}]*\}/)?.[0] ?? "";
     expect(meterBlock).toContain("height: 3px");
-    expect(meterBlock).toContain("top: 6px");
+    expect(meterBlock).toContain(`top: ${DOCK_METER_TOP}px`);
     // No glow on the resting meters — the primary card meter keeps the only
     // one, and the strip never shows it.
     expect(meterBlock).not.toContain("box-shadow");
@@ -365,6 +371,22 @@ describe("resting dock guards", () => {
     expect(sepBlock).toContain("width: 1px");
     expect(sepBlock).toContain("height: 5px");
     expect(sepBlock).toContain("var(--divider)");
+  });
+
+  it("paints the use-first flame as an inert 10px marker with no motion of its own", () => {
+    const flameBlock = css.match(/\.fq-dock-flame \{[^}]*\}/)?.[0] ?? "";
+    expect(flameBlock).toContain("position: absolute");
+    expect(flameBlock).toContain("pointer-events: none");
+    expect(flameBlock).toContain(`width: ${DOCK_FLAME_SIZE}px`);
+    expect(flameBlock).toContain(`height: ${DOCK_FLAME_SIZE}px`);
+    expect(flameBlock).toContain("var(--use-first)");
+    // No animation or transition of its own: it fades with the strip.
+    expect(flameBlock).not.toContain("animation");
+    expect(flameBlock).not.toContain("transition");
+    // The shared flame component is resized inside the dock slot only.
+    const inner = css.match(/\.fq-dock-flame \.fq-use-first-flame \{[^}]*\}/)?.[0] ?? "";
+    expect(inner).toContain(`width: ${DOCK_FLAME_SIZE}px`);
+    expect(inner).toContain(`height: ${DOCK_FLAME_SIZE}px`);
   });
 
   it("shows no readouts, marks, or labels in the resting surface", () => {
@@ -429,6 +451,37 @@ describe("resting dock guards", () => {
     expect(block).toContain(".fq-dock-meter");
     expect(block).toContain(".fq-dock-strip.is-exiting");
     expect(block).toContain('.fq-root[data-dock-state="revealing"] .fq-shell');
+  });
+});
+
+describe("wide Antigravity detail card guards", () => {
+  it("keeps every card at the shared width except Antigravity's", () => {
+    const popoverBlock = css.match(/\.fq-popover \{[^}]*\}/)?.[0] ?? "";
+    expect(popoverBlock).toContain(`width: min(${DETAIL_CARD_WIDTH}px, 100%)`);
+    const wideBlock = css.match(/\.fq-popover\.is-wide \{[^}]*\}/)?.[0] ?? "";
+    expect(wideBlock).toContain(
+      `width: min(${ANTIGRAVITY_DETAIL_CARD_WIDTH}px, 100%)`,
+    );
+    // The TS constants the alignment clamp uses are the CSS widths.
+    expect(DETAIL_CARD_WIDTH).toBe(300);
+    expect(ANTIGRAVITY_DETAIL_CARD_WIDTH).toBe(344);
+  });
+
+  it("keeps the wide card's quota rows on one line, with wrapping as the narrow fallback", () => {
+    const nowrap = css.match(
+      /\.fq-popover\.is-wide \.fq-window-line \{[^}]*\}/,
+    )?.[0];
+    expect(nowrap).toContain("white-space: nowrap");
+    // When the window is narrower than the card, min(…, 100%) has shrunk it
+    // and the rows wrap normally again — never an overflow.
+    const fallback = css.match(
+      /@container \(max-width: [\d.]+px\) \{\s*\.fq-popover\.is-wide \.fq-window-line \{[^}]*\}/,
+    )?.[0];
+    expect(fallback).toBeDefined();
+    expect(fallback).toContain("white-space: normal");
+    // No provider-id attribute selectors on the floating surface (the mark
+    // tone guard below forbids them); the wide card is a class.
+    expect(css).not.toContain('[data-provider="antigravity"]');
   });
 });
 

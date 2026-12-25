@@ -95,6 +95,7 @@ vi.mock("../lib/floatingWindowChrome", () => ({
 import {
   DOCK_WALLET_DOT_RADIUS,
   dockMeterRects,
+  dockUseFirstFlameRect,
   floatingBarWidth,
   haloWalletRect,
 } from "../lib/floatingQuota";
@@ -527,6 +528,65 @@ describe("FloatingQuotaWindow resting dock", () => {
       expect(dockStrip()!.querySelector(".fq-percent, .fq-mark, .fq-readout")).toBeNull();
     },
   );
+
+  it("shows the use-first flame on the resting strip for the winner only", async () => {
+    // A qualifying pool: the secondary Codex account, 48% usable on its
+    // Weekly, reset in 28h, 5-hour window available. useUseFirst computes
+    // against the real clock, so the resets are relative to Date.now().
+    const now = Date.now();
+    const iso = (ms: number) => new Date(ms).toISOString();
+    mocks.extraProviders.push({
+      id: "openai-codex:secondary",
+      name: "OpenAI / Codex",
+      status: "ok",
+      health: "live",
+      checkedAt: iso(now - 60_000),
+      limits: [
+        { label: "Weekly", usedPercent: 52, resetAt: iso(now + 28 * 3_600_000) },
+        { label: "5-hour", usedPercent: 20, resetAt: iso(now + 2 * 3_600_000) },
+      ],
+      accountAlias: "Work",
+    });
+    dockPref();
+    await renderWindow();
+
+    const strip = dockStrip()!;
+    const flames = strip.querySelectorAll<HTMLElement>(".fq-dock-flame");
+    expect(flames).toHaveLength(1);
+    expect(flames[0].getAttribute("aria-hidden")).toBe("true");
+    expect(flames[0].querySelector(".fq-use-first-flame")).not.toBeNull();
+
+    // Exactly one meter — the winner's — speaks ", use first".
+    const meters = Array.from(
+      strip.querySelectorAll<HTMLElement>(".fq-dock-meter"),
+    );
+    const spoken = meters.map(
+      (meter) => meter.getAttribute("aria-label") ?? "",
+    );
+    const winnerIndex = spoken.findIndex((label) =>
+      label.includes(", use first"),
+    );
+    expect(winnerIndex).toBeGreaterThanOrEqual(0);
+    expect(
+      spoken.filter((label) => label.includes("use first")),
+    ).toHaveLength(1);
+
+    // The flame sits where the pure helper puts it for that meter, and the
+    // meters keep their exact dock geometry.
+    const expected = dockUseFirstFlameRect(meters.length, winnerIndex, false)!;
+    expect(flames[0].style.left).toBe(`${expected.left}px`);
+    expect(flames[0].style.top).toBe(`${expected.top}px`);
+    const rects = dockMeterRects(meters.length, false);
+    meters.forEach((meter, index) => {
+      expect(meter.style.left).toBe(`${rects[index].left}px`);
+    });
+  });
+
+  it("shows no flame on the resting strip when no pool qualifies", async () => {
+    dockPref();
+    await renderWindow();
+    expect(dockStrip()!.querySelector(".fq-dock-flame")).toBeNull();
+  });
 
   it(
     "reveals the production bar on hover and re-rests after the pointer leaves",

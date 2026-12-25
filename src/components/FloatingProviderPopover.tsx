@@ -11,7 +11,9 @@ import { formatCountdown } from "../lib/format";
 import { claudeTimesNote } from "../lib/v03Integration";
 import type { FloatingQuotaItem } from "../lib/floatingQuota";
 import {
+  DETAIL_CARD_WIDTH,
   FLOATING_QUOTA_PERSPECTIVE,
+  detailCardWidth,
   floatingDetailRowLabel,
 } from "../lib/floatingQuota";
 import { isCodexProviderId } from "../lib/providerIds";
@@ -239,11 +241,32 @@ export function FloatingProviderPopover({
     { id: item.providerId, resetCredits: item.resetCredits },
     now.getTime(),
   );
+  // Antigravity's card is wider than the shared 300px so its four family
+  // rows each read on one line; every other card keeps the shared width.
+  // The class drives the CSS width (min(344px, 100%)) and the one-line rows;
+  // the alignment clamp in FloatingQuotaBar uses the same detailCardWidth.
+  const isWide = detailCardWidth(item.providerId) > DETAIL_CARD_WIDTH;
+  // The use-first note's second sentence. The wide card leaves 314px of
+  // content width for the note line, and the full sentence overflows it
+  // next to a family name ("Use first with Gemini models. …"), so family
+  // cards shorten it to keep the note on ONE line. Cards without a family
+  // keep the full text.
+  const useFirstTail = useFirst
+    ? useFirst.usableWeekly < 15
+      ? ` Finish the last ${Math.max(1, Math.round(useFirst.usableWeekly))}%${useFirst.familyName ? "." : " before it resets."}`
+      : useFirst.familyName
+        ? " Resets soonest."
+        : " Resets soonest with plenty left."
+    : null;
 
   return (
     <div
       ref={ref}
-      className={"fq-popover" + (exiting ? " is-exiting" : "")}
+      className={
+        "fq-popover" +
+        (isWide ? " is-wide" : "") +
+        (exiting ? " is-exiting" : "")
+      }
       data-tauri-drag-region="false"
       data-provider={item.providerId}
       role="dialog"
@@ -406,7 +429,9 @@ export function FloatingProviderPopover({
 
         {/* The "use first" note: one line as the last note on the winner's
             card only. Flame inline with ONE text block that wraps normally.
-            Names the pool for Antigravity's two families. */}
+            Names the pool for Antigravity's two families, whose second
+            sentence is shortened (useFirstTail) so the note stays on one
+            line at the wide card. */}
         {useFirst ? (
           <p className="fq-popover-note fq-use-first-note">
             <UseFirstFlame />
@@ -414,11 +439,7 @@ export function FloatingProviderPopover({
               {useFirst.familyName
                 ? `Use first with ${useFirst.familyName} models.`
                 : "Use first."}
-              <span className="fq-use-first-dim">
-                {useFirst.usableWeekly < 15
-                  ? ` Finish the last ${Math.max(1, Math.round(useFirst.usableWeekly))}% before it resets.`
-                  : " Resets soonest with plenty left."}
-              </span>
+              <span className="fq-use-first-dim">{useFirstTail}</span>
             </span>
           </p>
         ) : null}

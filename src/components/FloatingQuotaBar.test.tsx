@@ -8,6 +8,7 @@ import type {
   FloatingQuotaItem,
   FloatingWalletItem,
 } from "../lib/floatingQuota";
+import type { UseFirstResult } from "../lib/useFirst";
 
 const invoke = vi.hoisted(() => vi.fn());
 
@@ -392,6 +393,117 @@ describe("FloatingQuotaBar shared detail card", () => {
     expect(container.querySelector(".fq-popover")!.className).not.toContain(
       "is-exiting",
     );
+  });
+
+  it("widens only Antigravity's card so its family rows read on one line", async () => {
+    const antigravity = item({
+      providerId: "antigravity",
+      name: "Google Antigravity",
+      windows: [
+        { label: "Gemini Weekly", usedPercent: 50, resetAt: RESET_AT },
+        { label: "Gemini", usedPercent: 30, resetAt: RESET_AT },
+        { label: "Claude Weekly", usedPercent: 60, resetAt: RESET_AT },
+        { label: "Claude", usedPercent: 20, resetAt: RESET_AT },
+      ],
+    });
+    const props = await renderBar({
+      items: [HEALTHY, antigravity],
+      detailId: "antigravity",
+    });
+    // The wide card carries the is-wide class that floating.css sizes at
+    // min(344px, 100%) with one-line quota rows.
+    expect(container.querySelector(".fq-popover")!.className).toContain(
+      "is-wide",
+    );
+
+    // Switching to a 300px card drops the class in the same commit, so the
+    // alignment clamp (which uses the real width) never leaves a wide card
+    // hanging off the right edge mid-switch.
+    await renderBar({ ...props, detailId: "zai" });
+    expect(container.querySelector(".fq-popover")!.className).not.toContain(
+      "is-wide",
+    );
+
+    // …and back again.
+    await renderBar({ ...props, detailId: "antigravity" });
+    expect(container.querySelector(".fq-popover")!.className).toContain(
+      "is-wide",
+    );
+  });
+
+  it("shortens the use-first note's second sentence only for family cards", async () => {
+    const antigravity = item({
+      providerId: "antigravity",
+      name: "Google Antigravity",
+      windows: [
+        { label: "Gemini Weekly", usedPercent: 50, resetAt: RESET_AT },
+        { label: "Gemini", usedPercent: 30, resetAt: RESET_AT },
+        { label: "Claude Weekly", usedPercent: 60, resetAt: RESET_AT },
+        { label: "Claude", usedPercent: 20, resetAt: RESET_AT },
+      ],
+    });
+    const winner = (extra: Partial<UseFirstResult>): UseFirstResult => ({
+      accountId: "antigravity",
+      poolKey: "antigravity:gemini",
+      usableWeekly: 48,
+      weeklyResetAt: RESET_AT,
+      ...extra,
+    });
+    const noteText = () =>
+      container.querySelector(".fq-use-first-note")?.textContent ?? null;
+
+    // Family card, plenty left: shortened so the note stays on one line.
+    await renderBar({
+      items: [antigravity],
+      detailId: "antigravity",
+      useFirst: winner({ familyName: "Gemini" }),
+    });
+    expect(noteText()).toBe("Use first with Gemini models. Resets soonest.");
+
+    // Family card, last percent: shortened too.
+    await renderBar({
+      items: [antigravity],
+      detailId: "antigravity",
+      useFirst: winner({ familyName: "Gemini", usableWeekly: 14 }),
+    });
+    expect(noteText()).toBe("Use first with Gemini models. Finish the last 14%.");
+
+    // The Claude family variant.
+    await renderBar({
+      items: [antigravity],
+      detailId: "antigravity",
+      useFirst: winner({
+        poolKey: "antigravity:claude",
+        familyName: "Claude",
+        usableWeekly: 14,
+      }),
+    });
+    expect(noteText()).toBe("Use first with Claude models. Finish the last 14%.");
+
+    // Cards without a family keep today's full text, both sentences.
+    await renderBar({
+      items: [HEALTHY],
+      detailId: "zai",
+      useFirst: {
+        accountId: "zai",
+        poolKey: "openai-codex:secondary",
+        usableWeekly: 48,
+        weeklyResetAt: RESET_AT,
+      },
+    });
+    expect(noteText()).toBe("Use first. Resets soonest with plenty left.");
+
+    await renderBar({
+      items: [HEALTHY],
+      detailId: "zai",
+      useFirst: {
+        accountId: "zai",
+        poolKey: "openai-codex:secondary",
+        usableWeekly: 14,
+        weeklyResetAt: RESET_AT,
+      },
+    });
+    expect(noteText()).toBe("Use first. Finish the last 14% before it resets.");
   });
 });
 
