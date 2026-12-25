@@ -12,9 +12,10 @@
   owns one `ClaudeLiveEngine` (injected clock, source reader, native reader)
   that merges the passive statusLine store with the single `cachedUsageUtilization`
   key of `%USERPROFILE%\.claude.json` and runs adaptive control-only `get_usage`
-  checks through the verified Windows `claude.exe` (nominal 5m active / 15m first idle
-  hour / 30m idle, each scheduled 60s past the interval because the CLI cache
-  lifetime is jittered above 5m — measured live; <=10m at >=80%; 5m floor; 12/hr cap;
+  checks through the verified Windows `claude.exe` (about 6m active / 16m first idle
+  hour / 31m idle — the nominal 5/15/30m plus a 60s margin, because Claude Code
+  keeps its own copy of the readings for 5 minutes or a little longer, measured
+  live; <=11m at >=80%; 5m floor; 12/hr cap;
   10/20/40/60m backoff measured from last attempt; 60m retry when unavailable;
   one-shot reset+60s and resume+60s reads). Review fixes on top of a0df807:
   scheduling state (last attempt, last-hour starts, backoff level, unmoved

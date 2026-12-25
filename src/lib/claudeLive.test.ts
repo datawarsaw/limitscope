@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import type { LimitWindow, ProviderUsage } from "../types";
 import {
   CLAUDE_AGES_MERGE_WITHIN_MS,
+  CLAUDE_LAST_KNOWN_AGE_MS,
   CLAUDE_LIVE_MAX_AGE_MS,
   CLAUDE_RECENT_MAX_AGE_MS,
   CLAUDE_WEEKLY_LEADS_AT_PERCENT,
@@ -217,7 +218,7 @@ describe("claudeShownObservedAt and claudeLiveFreshness", () => {
     expect(claudeShownObservedAt(usage([fiveHour(23.5, { observedAt: iso(-3 * MIN) })]))).toBeUndefined();
   });
 
-  it("labels the shown reading Live, Recent, then Last known by age", () => {
+  it("labels the shown reading Live, Recent, then Last known once a condition holds", () => {
     const at = (ageMs: number) =>
       usage([fiveHour(23.5, { observedAt: iso(-ageMs) })], {
         claudeLive: live({ observedAt: iso(-ageMs) }),
@@ -258,6 +259,96 @@ describe("claudeShownObservedAt and claudeLiveFreshness", () => {
       claudeLive: live({ observedAt: iso(3 * MIN) }),
     });
     expect(claudeLiveFreshness(entry, NOW)).toBe("live");
+  });
+});
+
+describe("claudeLiveFreshness last-known rule", () => {
+  const live = (extra: Partial<NonNullable<ProviderUsage["claudeLive"]>> = {}) => ({
+    state: "ok" as const,
+    source: "server" as const,
+    ...extra,
+  });
+  const at = (
+    ageMs: number,
+    liveExtra: Partial<NonNullable<ProviderUsage["claudeLive"]>> = {},
+  ) =>
+    usage([fiveHour(23.5, { observedAt: iso(-ageMs) })], {
+      claudeLive: live({ observedAt: iso(-ageMs), ...liveExtra }),
+    });
+
+  it("keeps a healthy idle lane Recent between its 15-30 minute checks", () => {
+    // 20 minutes old, next check scheduled in 10: nothing is wrong.
+    expect(
+      claudeLiveFreshness(at(20 * MIN, { nextCheckAt: iso(10 * MIN) }), NOW),
+    ).toBe("recent");
+  });
+
+  it("stays Live at seven minutes under the eight-minute live age", () => {
+    expect(claudeLiveFreshness(at(7 * MIN, { nextCheckAt: iso(5 * MIN) }), NOW)).toBe("live");
+    expect(
+      claudeLiveFreshness(at(CLAUDE_LIVE_MAX_AGE_MS, { nextCheckAt: iso(5 * MIN) }), NOW),
+    ).toBe("live");
+    expect(
+      claudeLiveFreshness(at(CLAUDE_LIVE_MAX_AGE_MS + 1, { nextCheckAt: iso(5 * MIN) }), NOW),
+    ).toBe("recent");
+  });
+
+  it("keeps Recent at the fifteen-minute boundary while the schedule is healthy", () => {
+    expect(
+      claudeLiveFreshness(at(CLAUDE_RECENT_MAX_AGE_MS, { nextCheckAt: iso(10 * MIN) }), NOW),
+    ).toBe("recent");
+    expect(
+      claudeLiveFreshness(at(CLAUDE_RECENT_MAX_AGE_MS + 1, { nextCheckAt: iso(10 * MIN) }), NOW),
+    ).toBe("recent");
+  });
+
+  it("marks Last known when the lane is backing off past fifteen minutes", () => {
+    expect(
+      claudeLiveFreshness(at(22 * MIN, { state: "backoff", nextCheckAt: iso(12 * MIN) }), NOW),
+    ).toBe("last-known");
+  });
+
+  it("marks Last known when the lane is unavailable", () => {
+    expect(claudeLiveFreshness(at(20 * MIN, { state: "unavailable" }), NOW)).toBe("last-known");
+  });
+
+  it("marks Last known only once the next check is more than two minutes overdue", () => {
+    expect(
+      claudeLiveFreshness(at(20 * MIN, { nextCheckAt: iso(-(2 * MIN + 1)) }), NOW),
+    ).toBe("last-known");
+    expect(claudeLiveFreshness(at(20 * MIN, { nextCheckAt: iso(-2 * MIN) }), NOW)).toBe("recent");
+  });
+
+  it("treats a missing or unreadable next check as overdue outside a check", () => {
+    expect(claudeLiveFreshness(at(20 * MIN), NOW)).toBe("last-known");
+    expect(claudeLiveFreshness(at(20 * MIN, { nextCheckAt: "not-a-date" }), NOW)).toBe(
+      "last-known",
+    );
+  });
+
+  it("does not mark Last known while a check is running", () => {
+    expect(claudeLiveFreshness(at(20 * MIN, { state: "checking" }), NOW)).toBe("recent");
+  });
+
+  it("marks Last known past forty minutes whatever the schedule says", () => {
+    expect(
+      claudeLiveFreshness(at(CLAUDE_LAST_KNOWN_AGE_MS + 1, { nextCheckAt: iso(MIN) }), NOW),
+    ).toBe("last-known");
+    expect(
+      claudeLiveFreshness(at(CLAUDE_LAST_KNOWN_AGE_MS, { nextCheckAt: iso(MIN) }), NOW),
+    ).toBe("recent");
+  });
+
+  it("keeps a resting PC waking from sleep at Last known until the first read", () => {
+    // The pre-wake snapshot: the scheduled check passed while asleep.
+    expect(claudeLiveFreshness(at(20 * MIN, { nextCheckAt: iso(-5 * MIN) }), NOW)).toBe(
+      "last-known",
+    );
+    // The post-resume publish: the one-shot read is a minute away, but the
+    // reading has aged past the very-old threshold.
+    expect(claudeLiveFreshness(at(50 * MIN, { nextCheckAt: iso(MIN) }), NOW)).toBe("last-known");
+    // The first read lands: a fresh observation reads Live again.
+    expect(claudeLiveFreshness(at(0, { nextCheckAt: iso(6 * MIN) }), NOW)).toBe("live");
   });
 });
 

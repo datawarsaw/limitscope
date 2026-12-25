@@ -200,10 +200,27 @@ export function claudeHasReading(usage: ProviderUsage): boolean {
   );
 }
 
-/** "Live" for at most this long after the shown window was observed. */
-export const CLAUDE_LIVE_MAX_AGE_MS = 6 * MINUTE_MS;
-/** "Recent" for at most this long after the shown window was observed. */
+/**
+ * "Live" for at most this long after the shown window was observed. The
+ * live lane's true cadence is about six minutes (the nominal five plus the
+ * fetch-anchor margin), so the label must not flip to "Recent" at the end
+ * of every healthy cycle.
+ */
+export const CLAUDE_LIVE_MAX_AGE_MS = 8 * MINUTE_MS;
+/**
+ * "Last known" needs at least this age: below it the label stays "Recent"
+ * even when a condition below holds.
+ */
 export const CLAUDE_RECENT_MAX_AGE_MS = 15 * MINUTE_MS;
+/**
+ * Past this age the reading is "Last known" whatever the schedule says — a
+ * reading this old is not made current by an imminent check.
+ */
+export const CLAUDE_LAST_KNOWN_AGE_MS = 40 * MINUTE_MS;
+/**
+ * A next check this far past its scheduled time counts as overdue.
+ */
+export const CLAUDE_NEXT_CHECK_OVERDUE_MS = 2 * MINUTE_MS;
 /**
  * Clock skew tolerated before a future stamp stops counting as evidence of
  * freshness: a few minutes ahead is a slightly fast clock, hours ahead is
@@ -232,12 +249,23 @@ export function claudeShownObservedAt(
  * observed. Null when there is no live block, or when nothing dates the
  * reading: the caller then keeps its statusLine-only rule. A stamp from the
  * far future proves nothing and is treated as undated.
+ *
+ * "Live" up to CLAUDE_LIVE_MAX_AGE_MS, then "Recent". Past
+ * CLAUDE_RECENT_MAX_AGE_MS the label is "Last known" only when something is
+ * actually wrong or the reading is very old — the lane checks every 15-30
+ * minutes while idle by design, and a healthy lane between its checks must
+ * not turn amber: the state is backoff/unavailable, the next check is
+ * missing or overdue (never while a check is running), or the reading is
+ * older than CLAUDE_LAST_KNOWN_AGE_MS. A resting PC waking from sleep keeps
+ * "Last known" until its first read: the pre-wake schedule is overdue, or
+ * the reading has aged past the very-old threshold.
  */
 export function claudeLiveFreshness(
   usage: ProviderUsage,
   now: Date,
 ): ClaudeLiveFreshness | null {
-  if (!claudeLiveFor(usage)) return null;
+  const live = claudeLiveFor(usage);
+  if (!live) return null;
   const observedAt = claudeShownObservedAt(usage);
   const nowMs = now.getTime();
   if (!observedAt || !Number.isFinite(nowMs)) return null;
@@ -246,7 +274,17 @@ export function claudeLiveFreshness(
   const age = Math.max(0, ageMs);
   if (age <= CLAUDE_LIVE_MAX_AGE_MS) return "live";
   if (age <= CLAUDE_RECENT_MAX_AGE_MS) return "recent";
-  return "last-known";
+  const backoffOrUnavailable =
+    live.state === "backoff" || live.state === "unavailable";
+  const nextCheckAt = validTime(live.nextCheckAt);
+  const nextCheckOverdue =
+    live.state !== "checking" &&
+    (nextCheckAt === undefined ||
+      nowMs > Date.parse(nextCheckAt) + CLAUDE_NEXT_CHECK_OVERDUE_MS);
+  const veryOld = age > CLAUDE_LAST_KNOWN_AGE_MS;
+  return backoffOrUnavailable || nextCheckOverdue || veryOld
+    ? "last-known"
+    : "recent";
 }
 
 /**

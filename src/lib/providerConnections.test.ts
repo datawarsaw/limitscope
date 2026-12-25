@@ -212,3 +212,59 @@ describe("provider-specific guidance", () => {
     expect(connectionGuidance("constructor", "setup")).toBeNull();
   });
 });
+
+describe("connectionState — Claude live freshness rule", () => {
+  const MIN = 60_000;
+  const iso = (ms: number) => new Date(NOW.getTime() + ms).toISOString();
+
+  const claudeLiveEntry = (
+    ageMinutes: number,
+    live: Partial<NonNullable<ProviderUsage["claudeLive"]>> = {},
+  ): ProviderUsage =>
+    usage({
+      id: "claude-code",
+      name: "Claude Code",
+      status: "stale",
+      health: "stale",
+      dataFreshness: "stale",
+      limits: [
+        {
+          label: "5-hour",
+          usedPercent: 20,
+          resetAt: hoursAhead(3),
+          observedAt: iso(-ageMinutes * MIN),
+        },
+      ],
+      claudeLive: {
+        state: "ok",
+        source: "server",
+        observedAt: iso(-ageMinutes * MIN),
+        ...live,
+      },
+    });
+
+  it("connects a healthy idle lane with a live block instead of calling it stale", () => {
+    expect(
+      connectionState(claudeLiveEntry(20, { nextCheckAt: iso(10 * MIN) }), NOW),
+    ).toBe("connected");
+  });
+
+  it("keeps a degraded or overdue live-block lane stale", () => {
+    expect(
+      connectionState(
+        claudeLiveEntry(22, { state: "backoff", nextCheckAt: iso(12 * MIN) }),
+        NOW,
+      ),
+    ).toBe("stale");
+    expect(
+      connectionState(claudeLiveEntry(20, { nextCheckAt: iso(-5 * MIN) }), NOW),
+    ).toBe("stale");
+  });
+
+  it("keeps the runtime verdict for a Claude entry without a live block", () => {
+    const { claudeLive: _omit, ...noLive } = claudeLiveEntry(20, {
+      nextCheckAt: iso(10 * MIN),
+    });
+    expect(connectionState(noLive, NOW)).toBe("stale");
+  });
+});

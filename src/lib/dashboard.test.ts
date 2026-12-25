@@ -366,3 +366,73 @@ describe("displayWindowLabel", () => {
     expect(displayWindowLabel(usage({ id: "zai" }), " Weekly credits ")).toBe("Weekly credits");
   });
 });
+
+describe("attentionItems — Claude live freshness rule", () => {
+  const NOW = new Date("2026-12-25T12:00:00.000Z");
+  const MIN = 60_000;
+  const iso = (ms: number) => new Date(NOW.getTime() + ms).toISOString();
+
+  const claudeLiveEntry = (
+    ageMinutes: number,
+    live: Partial<NonNullable<ProviderUsage["claudeLive"]>> = {},
+    extra: Partial<ProviderUsage> = {},
+  ): ProviderUsage =>
+    usage({
+      id: "claude-code",
+      name: "Claude Code",
+      status: "stale",
+      health: "stale",
+      dataFreshness: "stale",
+      limits: [
+        {
+          label: "5-hour",
+          usedPercent: 23.5,
+          resetAt: iso(161 * MIN),
+          observedAt: iso(-ageMinutes * MIN),
+        },
+      ],
+      claudeLive: {
+        state: "ok",
+        source: "server",
+        observedAt: iso(-ageMinutes * MIN),
+        ...live,
+      },
+      ...extra,
+    });
+
+  it("does not flag a healthy idle lane with a live block as stale", () => {
+    const items = attentionItems(
+      [claudeLiveEntry(20, { nextCheckAt: iso(10 * MIN) })],
+      noPredictions,
+      "used",
+      NOW,
+    );
+    expect(items).toEqual([]);
+  });
+
+  it("still flags a degraded or overdue Claude lane with a live block", () => {
+    const backoff = attentionItems(
+      [claudeLiveEntry(22, { state: "backoff", nextCheckAt: iso(12 * MIN) })],
+      noPredictions,
+      "used",
+      NOW,
+    );
+    expect(backoff.map((item) => item.kind)).toEqual(["stale"]);
+    const overdue = attentionItems(
+      [claudeLiveEntry(20, { nextCheckAt: iso(-5 * MIN) })],
+      noPredictions,
+      "used",
+      NOW,
+    );
+    expect(overdue.map((item) => item.kind)).toEqual(["stale"]);
+  });
+
+  it("keeps flagging a Claude entry without a live block from runtime health", () => {
+    const { claudeLive: _omit, ...noLive } = claudeLiveEntry(20, {
+      nextCheckAt: iso(10 * MIN),
+    });
+    const items = attentionItems([noLive], noPredictions, "used", NOW);
+    expect(items.map((item) => item.kind)).toEqual(["stale"]);
+    expect(items[0]?.line).toBe("Source data stale");
+  });
+});

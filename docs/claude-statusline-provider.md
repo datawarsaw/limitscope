@@ -13,9 +13,11 @@ OAuth usage endpoint; this provider does not use it.
   statusLine store, its receipt and the ONE approved key
   (`cachedUsageUtilization`) of the user's `.claude.json`. On change the
   merged entry is recomputed and published immediately. When the newest
-  server reading is older than the current interval (5 min active / 15 min
-  first idle hour / 30 min after; never slower than 10 min at >=80% used;
-  5 min floor; cap 12 starts per rolling hour), the lane starts the installed
+  server reading is older than the current interval (nominal 5 min active /
+  15 min first idle hour / 30 min after, each scheduled 60 s later because
+  Claude Code keeps its own copy of the readings for 5 minutes or a little
+  longer — about 6/16/31 min true cadence; never slower than a nominal 10 min
+  at >=80% used; 5 min floor; cap 12 starts per rolling hour), the lane starts the installed
   Claude Code for one control-only `get_usage` read — no prompt, no model
   turn — on a blocking thread, sharing the attempt lock with the manual
   button. Backoff 10/20/40/60 min on failure or suspected throttling.

@@ -31,9 +31,14 @@ const CLAUDE_WINDOW_FRESH_MS = 15 * 60 * 1000;
 
 /**
  * How a live-checked Claude Code reading is labelled by the age of the
- * window that is shown: "Live" while it was observed within the last six
- * minutes, "Recent" up to fifteen, and "Last known" after that. Both fresh
- * states keep the healthy class, exactly like the statusLine rule below.
+ * window that is shown: "Live" while it was observed within the last eight
+ * minutes (the lane's true cadence is about six), "Recent" after that, and
+ * "Last known" only once the reading is past fifteen minutes AND something
+ * is wrong — the lane is backing off or unavailable, the next check is
+ * missing or overdue (never mid-check), or the reading is over forty
+ * minutes old. A healthy idle lane between its 15-30 minute checks stays
+ * "Recent". Both fresh states keep the healthy class, exactly like the
+ * statusLine rule below.
  */
 const CLAUDE_LIVE_FRESHNESS_LABELS: Record<
   ClaudeLiveFreshness,
@@ -167,9 +172,11 @@ export function visiblePrediction(
  * the top status badge and provider icon reflect the 5-hour window's own
  * confirmation recency (15-minute cutoff), independent of 7-day window age.
  * While the runtime reports a live block, that rule gives way to the age of
- * the window the floating bar shows (claudeLiveFreshness): "Live" up to six
- * minutes, "Recent" up to fifteen, "Last known" after that. Without a dated
- * reading the statusLine rule stands.
+ * the window the floating bar shows (claudeLiveFreshness): "Live" up to eight
+ * minutes, "Recent" after that, and "Last known" only past fifteen minutes
+ * when the lane is degraded, the next check is missing or overdue, or the
+ * reading is over forty minutes old. Without a dated reading the statusLine
+ * rule stands.
  */
 export function providerStatusPresentation(
   usage: ProviderUsage,

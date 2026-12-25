@@ -1330,6 +1330,44 @@ function claudeLiveFixtures(
         true,
       ),
     ),
+    // Idle lane between its 30-minute checks: the reading is 20 minutes old
+    // and the next check is scheduled in 10, and nothing is wrong. The
+    // backend health for a reading this old is "stale" (15-minute cutoff),
+    // which is what used to turn the segment amber; the shared helper keeps
+    // it "Recent" with normal styling and the exact age text.
+    "claude-idle-20min": entry({
+      ...claudeLiveUsage(
+        now,
+        {
+          fiveHour: { usedPercent: 23.5, observedAgoMs: 20 * MIN },
+          weekly: { usedPercent: 41.2, observedAgoMs: 20 * MIN },
+        },
+        live("ok", {
+          observedAt: iso(now - 20 * MIN),
+          nextCheckAt: iso(now + 10 * MIN),
+        }),
+      ),
+      health: "stale",
+      status: "stale",
+      dataFreshness: "stale",
+    }),
+    // A healthy active cycle whose previous check replayed the still-valid
+    // cache: the reading is 7 minutes old and the next check is scheduled in
+    // 5. Under the old six-minute live age this already read "Recent"; with
+    // the eight-minute live age it stays "Live" through the whole cycle.
+    "claude-7min": entry(
+      claudeLiveUsage(
+        now,
+        {
+          fiveHour: { usedPercent: 23.5, observedAgoMs: 7 * MIN },
+          weekly: { usedPercent: 41.2, observedAgoMs: 7 * MIN },
+        },
+        live("ok", {
+          observedAt: iso(now - 7 * MIN),
+          nextCheckAt: iso(now + 5 * MIN),
+        }),
+      ),
+    ),
     // The healthy segment on a crowded bar: seven segments (compact
     // density) and nine (the squeezed, stacked layout).
     "claude-live-seven": crowded(healthy, 2),

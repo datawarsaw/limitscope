@@ -1648,3 +1648,94 @@ describe("primaryResetTarget Claude Code countdown", () => {
     });
   });
 });
+
+describe("floatingQuotaItems — Claude live freshness rule", () => {
+  const NOW = new Date("2026-12-25T12:00:00.000Z");
+  const MIN = 60_000;
+  const iso = (ms: number) => new Date(NOW.getTime() + ms).toISOString();
+
+  const claudeLiveEntry = (
+    ageMinutes: number,
+    live: Partial<NonNullable<ProviderUsage["claudeLive"]>> = {},
+    extra: Partial<ProviderUsage> = {},
+  ): ProviderUsage =>
+    usage(
+      "claude-code",
+      [
+        {
+          label: "5-hour",
+          usedPercent: 23.5,
+          resetAt: iso(161 * MIN),
+          observedAt: iso(-ageMinutes * MIN),
+        },
+        {
+          label: "7-day",
+          usedPercent: 41.2,
+          resetAt: iso(76 * 60 * MIN),
+          observedAt: iso(-ageMinutes * MIN),
+        },
+      ],
+      {
+        name: "Claude Code",
+        // The backend health for a reading past fifteen minutes is "stale";
+        // the segment must follow the shared helper, not the raw health.
+        health: ageMinutes > 15 ? "stale" : "live",
+        status: ageMinutes > 15 ? "stale" : "ok",
+        dataFreshness: ageMinutes > 15 ? "stale" : "fresh",
+        claudeLive: {
+          state: "ok",
+          source: "server",
+          observedAt: iso(-ageMinutes * MIN),
+          ...live,
+        },
+        ...extra,
+      },
+    );
+
+  it("keeps a healthy idle lane healthy and Recent between its checks", () => {
+    const [item] = floatingQuotaItems(
+      [claudeLiveEntry(20, { nextCheckAt: iso(10 * MIN) })],
+      NOW,
+    );
+    expect(item.statusLabel).toBe("Recent");
+    expect(item.statusClass).toBe("ok");
+    expect(item.state).toBe("healthy");
+    expect(item.stale).toBe(false);
+  });
+
+  it("keeps the segment Live at seven minutes under the eight-minute live age", () => {
+    const [item] = floatingQuotaItems(
+      [claudeLiveEntry(7, { nextCheckAt: iso(5 * MIN) })],
+      NOW,
+    );
+    expect(item.statusLabel).toBe("Live");
+    expect(item.state).toBe("healthy");
+    expect(item.stale).toBe(false);
+  });
+
+  it("marks a backing-off lane stale with the Last known label", () => {
+    const [item] = floatingQuotaItems(
+      [claudeLiveEntry(22, { state: "backoff", nextCheckAt: iso(12 * MIN) })],
+      NOW,
+    );
+    expect(item.statusLabel).toBe("Last known");
+    expect(item.statusClass).toBe("stale");
+    expect(item.state).toBe("stale");
+    expect(item.stale).toBe(true);
+  });
+
+  it("marks an overdue schedule stale outside a check, but not mid-check", () => {
+    const [overdue] = floatingQuotaItems(
+      [claudeLiveEntry(20, { nextCheckAt: iso(-5 * MIN) })],
+      NOW,
+    );
+    expect(overdue.statusLabel).toBe("Last known");
+    expect(overdue.state).toBe("stale");
+    const [checking] = floatingQuotaItems(
+      [claudeLiveEntry(20, { state: "checking" })],
+      NOW,
+    );
+    expect(checking.statusLabel).toBe("Recent");
+    expect(checking.state).toBe("healthy");
+  });
+});
