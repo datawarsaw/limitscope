@@ -8,6 +8,7 @@ import type {
 } from "../types";
 import {
   claudeLiveFor,
+  claudeWindowDisplayLabel,
   claudeWindowPair,
   isClaudeWindowNotStarted,
 } from "./claudeLive";
@@ -24,7 +25,6 @@ import {
 } from "./v03Integration";
 import {
   quotaPresentation,
-  resetCountdownLabel,
   type QuotaPerspective,
 } from "./quotaPresentation";
 
@@ -795,8 +795,9 @@ export function floatingQuotaItems(
  * Presentation-only label for one floating detail row.
  *
  * Claude Code's subscription allowance is a weekly pool that its statusLine
- * reports under the raw "7-day" label; the detail row reads "Weekly", the
- * same wording the countdown line above it already uses. Every other
+ * reports under the raw "7-day" label; the detail row reads "Weekly" — the
+ * shared wording every surface uses (see claudeWindowDisplayLabel), so the
+ * bar, its card and the dashboard name one window the same way. Every other
  * provider keeps its own label (OpenDesign still reads "7-day"), and the
  * raw label stays in the stored window metadata: primary-window selection,
  * history, metrics and the server reset timestamps are untouched.
@@ -806,7 +807,7 @@ export function floatingDetailRowLabel(
   rawLabel: string,
 ): string {
   if (baseProviderId(providerId) !== CLAUDE_CODE_PROVIDER_ID) return rawLabel;
-  return resetCountdownLabel(rawLabel);
+  return claudeWindowDisplayLabel(rawLabel);
 }
 
 // ---------- API wallets ----------

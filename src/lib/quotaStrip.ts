@@ -1,5 +1,9 @@
 import type { LimitWindow, ProviderUsage } from "../types";
-import { isClaudeWindowNotStarted } from "./claudeLive";
+import {
+  claudeWindowDisplayLabel,
+  claudeWindowPair,
+  isClaudeProviderId,
+} from "./claudeLive";
 import { isUsableQuotaWindow } from "./quotaWindow";
 import {
   providerStatusPresentation,
@@ -36,18 +40,21 @@ export { isUsableQuotaWindow } from "./quotaWindow";
  * Windows are never averaged or summed into a number the provider never
  * reported.
  *
- * A Claude Code 5-hour window that has not started is not a reading (see
- * isClaudeWindowNotStarted), so it never stands in as the primary: at 0% it
- * could only win an all-zero tie, and "100% remaining" is the wrong thing
- * to say about a session that has not begun.
+ * Claude Code is the one exception: it answers with its own pair rule (see
+ * claudeWindowPair) so every single-number surface — the rail, the headline
+ * panel, the strip, the attention texts — shows the same window the floating
+ * bar shows, under the same 80% takeover rule and the same not-started
+ * handling. A 5-hour window that has not started is never a reading.
  */
 export function primaryQuotaWindow(
   usage: ProviderUsage,
 ): LimitWindow | undefined {
+  if (isClaudeProviderId(usage.id)) {
+    return claudeWindowPair(usage).primary;
+  }
   let primary: LimitWindow | undefined;
   for (const limit of usage.limits) {
     if (!isUsableQuotaWindow(limit)) continue;
-    if (isClaudeWindowNotStarted(limit)) continue;
     if (primary === undefined || limit.usedPercent > primary.usedPercent) {
       primary = limit;
     }
@@ -82,7 +89,11 @@ export function quotaStripItems(
       providerId: usage.id,
       name: usage.name,
       percent: Math.round(primary.usedPercent),
-      windowLabel: primary.label.trim(),
+      // Spoken context names the window the way the floating surface words
+      // it, so a strip row and the bar never name one window differently.
+      windowLabel: isClaudeProviderId(usage.id)
+        ? claudeWindowDisplayLabel(primary.label)
+        : primary.label.trim(),
       status: providerStatusPresentation(usage),
     });
   }

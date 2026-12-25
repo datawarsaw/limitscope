@@ -179,7 +179,11 @@ describe("Claude Code provider presentation", () => {
     await render(<PrimaryQuotaPanel usage={stale} now={now} predictionFor={() => undefined} perspective="used" />);
     expect(container.textContent).toContain("Last known");
     expect(container.textContent).toContain("7d usage changed: 4h ago");
-    expect(container.textContent).toContain("41% used");
+    // The headline leads with the same window the floating bar shows: the
+    // 80% rule keeps the 5-hour window ahead while the weekly pool (41%) is
+    // under the takeover threshold, and the panel words it as the bar does.
+    expect(container.querySelector(".primary-window")?.textContent).toBe("5-hour");
+    expect(container.querySelector(".primary-percent")?.textContent).toBe("24% used");
     await render(<FloatingProviderPopover item={floatingQuotaItems([stale], now)[0]} pinned={false} now={now} note={null} align={0} exiting={false} onMouseEnter={() => {}} onMouseLeave={() => {}} onFocus={() => {}} onBlur={() => {}} />);
     expect(container.textContent).toContain("Last known");
     expect(container.textContent).toContain("7d usage changed: 4h ago");
