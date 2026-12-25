@@ -33,6 +33,22 @@ export function claudeRefreshMessage(status: ClaudeRefreshStatus): string {
 }
 
 /**
+ * What the ping is, in one paragraph. "Nothing runs in the background" is
+ * true only while the runtime has no live checks for Claude Code: once it
+ * reports a live block, checks do run on their own, and the paragraph
+ * leaves that sentence out rather than contradict the schedule the panel
+ * shows beside it.
+ */
+export function claudePingNote(live: boolean): string {
+  const shared =
+    "Ping Claude starts your installed Claude Code in a new window and sends one tiny request, so Claude Code runs its status line hook and reports the 5-hour and 7-day usage.";
+  if (live) {
+    return `On demand. ${shared} While that session is open, another ping is refused. If Claude Code asks whether it may trust the scratch folder, accept it once to let the request through.`;
+  }
+  return `On demand only. ${shared} Nothing runs in the background: the button is the only thing that sends a request. While that session is open, another ping is refused. If Claude Code asks whether it may trust the scratch folder, accept it once to let the request through.`;
+}
+
+/**
  * The one explicit on-demand action for the passive Claude Code provider.
  *
  * The provider is passive: it only learns anything when Claude Code runs
@@ -41,7 +57,7 @@ export function claudeRefreshMessage(status: ClaudeRefreshStatus): string {
  * the subscription windows. The click is the only thing that sends a
  * request; nothing here polls, schedules or retries.
  */
-export function ClaudeRefreshControl() {
+export function ClaudeRefreshControl({ live = false }: { live?: boolean }) {
   const pending = useRef(false);
   const [busy, setBusy] = useState(false);
   const [status, setStatus] = useState<ClaudeRefreshStatus | null>(null);
@@ -66,15 +82,7 @@ export function ClaudeRefreshControl() {
 
   return (
     <div className="claude-setup claude-refresh">
-      <p>
-        On demand only. Ping Claude starts your installed Claude Code in a new
-        window and sends one tiny request, so Claude Code runs its status
-        line hook and reports the 5-hour and 7-day usage. Nothing runs in the
-        background: the button is the only thing that sends a request. While
-        that session is open, another ping is refused. If Claude Code asks
-        whether it may trust the scratch folder, accept it once to let the
-        request through.
-      </p>
+      <p>{claudePingNote(live)}</p>
       <button
         type="button"
         className="claude-refresh-button"

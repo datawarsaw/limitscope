@@ -585,6 +585,12 @@ body {
   color: var(--text-faint);
 }
 
+/* A live check that cannot run: the note says the reading shown is the last
+ * one, and wears the amber a retained reading wears on the status dot. */
+.source-note.is-degraded {
+  color: var(--amber);
+}
+
 .provider-error {
   margin: 10px 0 0;
   color: var(--red);
@@ -640,6 +646,13 @@ body {
   font-size: 12.5px;
   font-weight: 600;
   font-variant-numeric: tabular-nums;
+}
+
+/* A window that has not started states that instead of a percentage: muted,
+ * because there is no quota level to colour it by. */
+.limit-not-started {
+  font-size: 12.5px;
+  color: var(--text-dim);
 }
 
 .tone-calm {

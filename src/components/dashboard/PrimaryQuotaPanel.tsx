@@ -3,6 +3,12 @@ import {
   primaryQuotaWindow,
 } from "../../lib/quotaStrip";
 import { formatResetLine } from "../../lib/format";
+import {
+  claudeLiveFor,
+  claudeLiveNote,
+  claudeWindowPair,
+  formatReadingAge,
+} from "../../lib/claudeLive";
 import { formatResetCredits } from "../../lib/resetCredits";
 import {
   providerSourceNote,
@@ -60,7 +66,23 @@ export function PrimaryQuotaPanel({
   const primary = primaryQuotaWindow(usage);
   const presentation = mainQuotaPresentation(primary?.usedPercent, usage.id === "opendesign" ? "remaining" : perspective);
   const tone = primary === undefined ? "calm" : toneFor(primary.usedPercent);
-  const resetLine = primary?.resetText ? `At observation: ${primary.resetText}` : primary?.resetAt ? formatResetLine(primary.resetAt, now) : null;
+  // Claude Code's live block: while the runtime reports one, the panel's
+  // reading states its own age and its source note is the short live-check
+  // note. A 5-hour window that has not started is not a reading, so it is
+  // never the headline; when it is the only window, the panel says so.
+  const live = claudeLiveFor(usage);
+  const claudeNotStarted =
+    primary === undefined ? claudeWindowPair(usage).notStarted : undefined;
+  const primaryAge =
+    live && primary?.observedAt ? formatReadingAge(primary.observedAt, now) : null;
+  const primaryReset = primary?.resetText
+    ? `At observation: ${primary.resetText}`
+    : primary?.resetAt
+      ? formatResetLine(primary.resetAt, now)
+      : null;
+  const resetLine = [primaryReset, primaryAge].filter(Boolean).join(" · ");
+  const liveNote = live ? claudeLiveNote(usage, now) : null;
+  const sourceNote = providerSourceNote(usage, now);
   const resetCredits = formatResetCredits(usage, now.getTime());
   const prediction =
     primary === undefined
@@ -82,14 +104,19 @@ export function PrimaryQuotaPanel({
       </header>
       {usage.id === "opendesign" && usage.planType ? <p className="opendesign-plan">{`OpenDesign ${usage.planType}`}</p> : null}
       {usage.id === "opendesign" ? <OpenDesignRefreshControl /> : null}
-      {usage.id === "claude-code" ? <ClaudeRefreshControl /> : null}
+      {usage.id === "claude-code" ? <ClaudeRefreshControl live={live !== null} /> : null}
       {usage.id === "claude-code" ? <ClaudeStatuslineSetup /> : null}
-      {usage.id === "claude-code" ? <ClaudeNativeQuota now={now} /> : null}
+      {usage.id === "claude-code" ? <ClaudeNativeQuota now={now} live={live !== null} /> : null}
 
       {primary === undefined || presentation.displayPercent === null ? (
         // An errored provider's own source note already says "No saved
         // provider data"; only a quiet provider needs the empty line here.
-        usage.error ? null : <p className="primary-empty">No quota windows</p>
+        usage.error ? null : claudeNotStarted ? (
+          <>
+            <p className="primary-window">{claudeNotStarted.label.trim()}</p>
+            <p className="primary-empty">Not started</p>
+          </>
+        ) : <p className="primary-empty">No quota windows</p>
       ) : (
         <>
           <p className="primary-window">{primary.label.trim()}</p>
@@ -141,9 +168,20 @@ export function PrimaryQuotaPanel({
           <span>{resetCredits.applicabilityLine}</span>
         </div>
       ) : null}
-      <p className="source-note primary-source">
-        {providerSourceNote(usage, now)}
-      </p>
+      {/* The source note is the live-check note while a live block is
+          reported (it can be empty: a healthy check with no stated schedule
+          has nothing to say), and the provider's usual note otherwise. Plain
+          text on purpose — the countdown in it changes with the clock and
+          must not be announced each time it does. */}
+      {sourceNote ? (
+        <p
+          className={
+            "source-note primary-source" + (liveNote?.degraded ? " is-degraded" : "")
+          }
+        >
+          {sourceNote}
+        </p>
+      ) : null}
       {usage.account?.note ? (
         <p className="account-note">{usage.account.note}</p>
       ) : null}

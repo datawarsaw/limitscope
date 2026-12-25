@@ -47,7 +47,21 @@ function describeWindow(sample: NativeWindow | null, now: Date): string {
   return reset ? `${sample.usedPercent}% used · ${reset}` : `${sample.usedPercent}% used`;
 }
 
-function NativeQuotaRead({ now }: { now: Date }) {
+/**
+ * What the manual read is, in one sentence. Without a live block the bar
+ * shows statusLine values the read cannot be matched to (neither the server
+ * measurement time nor the account is known to agree), so the copy says so.
+ * While the runtime reports live checks, the read and the bar measure the
+ * same subscription windows, and the copy says that instead: the read is a
+ * snapshot of the windows the bar shows, taken at the moment of the click.
+ */
+export function claudeNativeReadNote(live: boolean): string {
+  return live
+    ? "Uses the installed Claude Code session for one quota read of the 5-hour and 7-day windows, like the floating bar shows. Values are from the moment you click."
+    : "Uses the installed Claude Code session for one subscription quota read. Results apply to that read only. Server measurement time and account match with statusLine are unknown.";
+}
+
+function NativeQuotaRead({ now, live }: { now: Date; live: boolean }) {
   const pending = useRef(false);
   const mounted = useRef(true);
   const [busy, setBusy] = useState(false);
@@ -85,11 +99,7 @@ function NativeQuotaRead({ now }: { now: Date }) {
 
   return (
     <>
-      <p>
-        Uses the installed Claude Code session for one subscription quota read.
-        Results apply to that read only. Server measurement time and account
-        match with statusLine are unknown.
-      </p>
+      <p>{claudeNativeReadNote(live)}</p>
       <button
         type="button"
         className="claude-refresh-button"
@@ -115,7 +125,19 @@ function NativeQuotaRead({ now }: { now: Date }) {
   );
 }
 
-export function ClaudeNativeQuota({ now }: { now: Date }) {
+/**
+ * The manual native read. `live` says whether the runtime reports live
+ * checks for Claude Code, which decides how the read describes itself (see
+ * claudeNativeReadNote). The read itself never changes: it runs only when
+ * the user asks for it and never feeds the bar.
+ */
+export function ClaudeNativeQuota({
+  now,
+  live = false,
+}: {
+  now: Date;
+  live?: boolean;
+}) {
   const [open, setOpen] = useState(false);
   return (
     <details
@@ -123,7 +145,7 @@ export function ClaudeNativeQuota({ now }: { now: Date }) {
       onToggle={(event) => setOpen(event.currentTarget.open)}
     >
       <summary>Native Claude quota (manual)</summary>
-      {open && <NativeQuotaRead now={now} />}
+      {open && <NativeQuotaRead now={now} live={live} />}
     </details>
   );
 }
