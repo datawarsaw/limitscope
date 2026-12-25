@@ -485,7 +485,73 @@ describe("S8 Claude registration boundary", () => {
     const source = (file) => readFileSync(new URL(`../${file}`, import.meta.url), "utf8");
     expect(extractProviderStatus(main).claudeRegistered).toBe(false);
     expect(auditClaudeCli(main, source)).toEqual([]);
-    expect(auditClaudeCli(main, () => null)).toHaveLength(5);
+    // 3 (claude_cli graph) + 2 (statusline graph) + 4 (live lane graph) = 9
+    // fingerprinted files, all reported missing when the reader returns null.
+    expect(auditClaudeCli(main, () => null)).toHaveLength(9);
+  });
+
+  it("permits the reviewed live-lane module declarations", () => {
+    for (const mod of [
+      "mod claude_usage_cache;",
+      "mod claude_live;",
+      "mod claude_live_lane;",
+      "mod claude_live_runtime;",
+    ]) {
+      expect(extractProviderStatus(canonical + "\n" + mod).claudeRegistered, mod).toBe(false);
+    }
+  });
+
+  it("rejects a native Claude call site outside the reviewed runtime entry point", () => {
+    const main = readFileSync(new URL("../src-tauri/src/main.rs", import.meta.url), "utf8");
+    const source = (file) => readFileSync(new URL(`../${file}`, import.meta.url), "utf8");
+    // A synthetic src list where some OTHER file calls into the native reader.
+    const listSrcFiles = () => [
+      "src-tauri/src/runtime.rs",
+      "src-tauri/src/evil.rs",
+      "src-tauri/src/claude_cli.rs",
+    ];
+    const evilSource = (file) =>
+      file === "src-tauri/src/evil.rs"
+        ? "fn f() { let _ = crate::claude_cli::refresh_native_blocking(); }"
+        : source(file);
+    const issues = auditClaudeCli(main, evilSource, listSrcFiles);
+    expect(issues).toContain(
+      "unreviewed native Claude call site in src-tauri/src/evil.rs: only src-tauri/src/runtime.rs may call into claude_cli::refresh_native_blocking",
+    );
+    // The real tree: only runtime.rs calls in, so no call-site issue.
+    const realList = () => [
+      "src-tauri/src/runtime.rs",
+      "src-tauri/src/main.rs",
+      "src-tauri/src/claude_cli.rs",
+      "src-tauri/src/claude_native.rs",
+    ];
+    expect(auditClaudeCli(main, source, realList).filter((i) => i.includes("call site"))).toEqual([]);
+  });
+
+  it("rejects direct Anthropic HTTP usage calls in Claude sources", () => {
+    const main = readFileSync(new URL("../src-tauri/src/main.rs", import.meta.url), "utf8");
+    const source = (file) => {
+      if (file === "src-tauri/src/claude_usage_cache.rs") {
+        return "fn f() { let _ = reqwest::Client::new().get(\"https://api.anthropic.com/api/oauth/usage\"); }";
+      }
+      return readFileSync(new URL(`../${file}`, import.meta.url), "utf8");
+    };
+    expect(auditClaudeCli(main, source)).toContain(
+      "unreviewed Claude source src-tauri/src/claude_usage_cache.rs",
+    );
+  });
+
+  it("rejects credential file reads in Claude sources", () => {
+    const main = readFileSync(new URL("../src-tauri/src/main.rs", import.meta.url), "utf8");
+    const source = (file) => {
+      if (file === "src-tauri/src/claude_live_runtime.rs") {
+        return 'fn f() { let _ = std::fs::read(".credentials.json"); }';
+      }
+      return readFileSync(new URL(`../${file}`, import.meta.url), "utf8");
+    };
+    expect(auditClaudeCli(main, source)).toContain(
+      "unreviewed Claude source src-tauri/src/claude_live_runtime.rs",
+    );
   });
 
   it.each([
