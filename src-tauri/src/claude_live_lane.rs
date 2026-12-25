@@ -53,6 +53,8 @@ pub(crate) const BACKOFF_STEPS_S: [i64; 4] = [10 * 60, 20 * 60, 40 * 60, 60 * 60
 /// Two reads in a row that left `fetchedAtMs` unmoved while it was already
 /// this old mean the server is likely throttling us.
 pub(crate) const THROTTLE_AGE_S: i64 = 10 * 60;
+/// S5: UnsupportedCli/UnsupportedRoute retry every 60 minutes.
+pub(crate) const UNAVAILABLE_RETRY_S: i64 = 60 * 60;
 
 // ---------- wire state ----------
 
@@ -103,21 +105,27 @@ pub(crate) struct ClaudeLiveLane {
     pub start_times: Vec<i64>,
     /// Reads in a row that left `fetchedAtMs` unmoved.
     pub consecutive_unmoved: u32,
-    /// Last seen `fetchedAtMs` (0 when never seen).
-    pub last_fetched_at_ms: i64,
-    /// Activity tracking for the interval policy.
+    /// Activity tracking: the last time an EXTERNAL change moved a
+    /// percentage, the statusLine receipt, or fetchedAtMs. Our own reads
+    /// never set this (S2). Idleness is derived from this and the clock
+    /// (S3); there is no separate idle-since field.
     pub last_activity_s: Option<i64>,
-    pub idle_since_s: Option<i64>,
     /// Wire state.
     pub wire_state: ClaudeLiveState,
     pub next_check_at_s: Option<i64>,
     /// True while a native read is in flight (shared lock with manual).
     pub read_in_flight: bool,
     /// Set when a resume-from-sleep was detected; consumes one post-event
-    /// read.
+    /// read 60 s later (S4).
     pub resume_pending: bool,
-    /// Reset stamps that already fired their post-reset read.
+    /// The instant the resume was detected; the post-resume read fires at
+    /// resume_detected_s + POST_EVENT_DELAY_S.
+    pub resume_detected_s: Option<i64>,
+    /// Reset stamps that already fired their post-reset read (S4).
     pub fired_resets: Vec<i64>,
+    /// True when the lane is in the "unavailable" retry mode (S5):
+    /// UnsupportedCli/UnsupportedRoute retry every 60 min, not backoff.
+    pub unavailable_retry: bool,
 }
 
 impl ClaudeLiveLane {
@@ -138,11 +146,11 @@ impl std::fmt::Debug for ClaudeLiveLane {
             .field("start_times", &self.start_times)
             .field("consecutive_unmoved", &self.consecutive_unmoved)
             .field("last_activity_s", &self.last_activity_s)
-            .field("idle_since_s", &self.idle_since_s)
             .field("wire_state", &self.wire_state)
             .field("next_check_at_s", &self.next_check_at_s)
             .field("read_in_flight", &self.read_in_flight)
             .field("resume_pending", &self.resume_pending)
+            .field("unavailable_retry", &self.unavailable_retry)
             .field("has_cache_reading", &self.last_cache_reading.is_some())
             .field("has_merged_five_hour", &self.merged_five_hour.is_some())
             .field("has_merged_seven_day", &self.merged_seven_day.is_some())
@@ -152,29 +160,35 @@ impl std::fmt::Debug for ClaudeLiveLane {
 
 // ---------- pure scheduling policy ----------
 
-/// The base interval for the current activity level. Pure.
+/// The base interval for the current activity level. Pure. Idleness is
+/// derived from `last_activity_s` and the clock (S3): there is no separate
+/// idle-since field that could go stale.
 pub(crate) fn base_interval_s(lane: &ClaudeLiveLane, now_s: i64) -> i64 {
-    let active = lane
-        .last_activity_s
-        .is_some_and(|activity| now_s - activity < ACTIVE_WINDOW_S);
-    if active {
+    let Some(activity) = lane.last_activity_s else {
+        // No external activity recorded yet: treat as the first idle hour.
+        return INTERVAL_IDLE_FIRST_HOUR_S;
+    };
+    let since_activity = now_s - activity;
+    if since_activity < ACTIVE_WINDOW_S {
         return INTERVAL_ACTIVE_S;
     }
-    match lane.idle_since_s {
-        Some(idle) if now_s - idle < FIRST_IDLE_HOUR_S => INTERVAL_IDLE_FIRST_HOUR_S,
-        Some(_) => INTERVAL_IDLE_LATER_S,
-        // No activity recorded yet: treat as the first idle hour.
-        None => INTERVAL_IDLE_FIRST_HOUR_S,
+    if since_activity < ACTIVE_WINDOW_S + FIRST_IDLE_HOUR_S {
+        return INTERVAL_IDLE_FIRST_HOUR_S;
     }
+    INTERVAL_IDLE_LATER_S
 }
 
-/// The effective interval after the high-usage cap, the floor and the
-/// backoff. Pure.
+/// The effective interval after the high-usage cap, the floor, the
+/// unavailable-retry mode and the backoff. Pure.
 pub(crate) fn effective_interval_s(
     lane: &ClaudeLiveLane,
     now_s: i64,
     max_used_percent: f64,
 ) -> i64 {
+    // S5: UnsupportedCli/UnsupportedRoute retry every 60 min, not backoff.
+    if lane.unavailable_retry {
+        return UNAVAILABLE_RETRY_S;
+    }
     let mut interval = base_interval_s(lane, now_s);
     if max_used_percent >= HIGH_USAGE_PERCENT {
         interval = interval.min(INTERVAL_HIGH_USAGE_S);
@@ -224,8 +238,8 @@ pub(crate) enum NativeReadDecision {
 ///   displayed window when no server reading exists.
 /// * `max_used_percent` — the highest used percentage across displayed
 ///   windows (drives the >=80% cap).
-/// * `reset_due_s` — a displayed window reset that passed within the last
-///   `POST_EVENT_DELAY_S` seconds and has not fired yet.
+/// * `reset_due_s` — a displayed window reset that passed and has not
+///   fired its post-reset read yet (S4).
 pub(crate) fn native_read_decision(
     lane: &ClaudeLiveLane,
     now_s: i64,
@@ -236,19 +250,51 @@ pub(crate) fn native_read_decision(
     if lane.read_in_flight {
         return NativeReadDecision::Disabled;
     }
-    // Post-event reads: 60 s after a displayed window resets, 60 s after
-    // resume from sleep. These jump the queue but still respect the cap
-    // and the one-read-at-a-time lock.
+
+    // S4: post-event reads fire ONCE per reset and ONCE per resume, 60 s
+    // after the event. They never bypass the floor, the backoff or the cap;
+    // if the floor blocks, the read runs at the floor.
     let post_event_due = lane.resume_pending
+        && lane
+            .resume_detected_s
+            .is_some_and(|detected| now_s >= detected + POST_EVENT_DELAY_S)
         || reset_due_s.is_some_and(|reset| {
             now_s >= reset + POST_EVENT_DELAY_S && !lane.fired_resets.contains(&reset)
         });
+
+    // The floor since the last attempt always holds, for post-event reads
+    // too (S4).
+    let floor_remaining = lane
+        .last_native_attempt_s
+        .map(|last| (INTERVAL_FLOOR_S - (now_s - last)).max(0))
+        .unwrap_or(0);
+
     if post_event_due {
         if !start_cap_allows(lane, now_s) {
-            return NativeReadDecision::Wait(60);
+            let oldest = lane
+                .start_times
+                .iter()
+                .filter(|t| now_s - **t < 3600)
+                .min()
+                .copied()
+                .unwrap_or(now_s);
+            return NativeReadDecision::Wait((oldest + 3600 - now_s).max(TICK_S));
+        }
+        if floor_remaining > 0 {
+            // The floor blocks the post-event read: run at the floor.
+            return NativeReadDecision::Wait(floor_remaining);
+        }
+        // Backoff still applies to post-event reads (S4).
+        if lane.backoff_level > 0 && !lane.unavailable_retry {
+            let interval = effective_interval_s(lane, now_s, max_used_percent);
+            let age = now_s - newest_server_observation_s;
+            if age < interval {
+                return NativeReadDecision::Wait(interval - age);
+            }
         }
         return NativeReadDecision::Start;
     }
+
     // Regular scheduling: start only when the newest server reading is
     // older than the effective interval.
     let interval = effective_interval_s(lane, now_s, max_used_percent);
@@ -256,14 +302,10 @@ pub(crate) fn native_read_decision(
     if age < interval {
         return NativeReadDecision::Wait(interval - age);
     }
-    // The 5-minute floor since the last attempt always holds.
-    if let Some(last) = lane.last_native_attempt_s {
-        if now_s - last < INTERVAL_FLOOR_S {
-            return NativeReadDecision::Wait(INTERVAL_FLOOR_S - (now_s - last));
-        }
+    if floor_remaining > 0 {
+        return NativeReadDecision::Wait(floor_remaining);
     }
     if !start_cap_allows(lane, now_s) {
-        // Cap reached: wait until the oldest start in the window expires.
         let oldest = lane
             .start_times
             .iter()
@@ -285,73 +327,110 @@ pub(crate) fn record_start(lane: &mut ClaudeLiveLane, now_s: i64) {
     lane.wire_state = ClaudeLiveState::Checking;
 }
 
-/// Records the outcome of a native read. Mutates the lane.
+/// The classification of a native read failure (S5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ReadFailureKind {
+    /// Cooldown or Busy (the manual button holds the lock): NOT a failure.
+    /// No backoff, no state change.
+    NotAFailure,
+    /// UnsupportedCli or UnsupportedRoute: state "unavailable", retry every
+    /// 60 min.
+    Unavailable,
+    /// Any other failure: backoff steps.
+    Failure,
+}
+
+/// Records the outcome of a completed native read (the read ran and the
+/// cache was re-read). Mutates the lane.
 ///
+/// * `read_succeeded` — whether the control-only read itself succeeded.
 /// * `fetched_at_moved` — whether the cache key's `fetchedAtMs` moved
 ///   after the read (true fetch) or stayed (replay).
-/// * `previous_fetched_at_ms` — the `fetchedAtMs` before the read.
-/// * `success` — whether the read itself succeeded.
+/// * `cache_age_before_read_s` — the age of the cache reading BEFORE the
+///   read (S6: throttle detection uses this, not a stale last-fetched
+///   field).
+///
+/// S2: our own reads never set `last_activity_s`. Activity is only external
+/// changes detected by the tick.
 pub(crate) fn record_read_outcome(
     lane: &mut ClaudeLiveLane,
     now_s: i64,
-    success: bool,
+    read_succeeded: bool,
     fetched_at_moved: bool,
-    previous_fetched_at_ms: i64,
+    cache_age_before_read_s: i64,
 ) {
+    let _ = now_s;
     lane.read_in_flight = false;
     lane.resume_pending = false;
-    if success && fetched_at_moved {
-        // Success with a true fetch resets the backoff and the throttle
-        // counter.
+    lane.resume_detected_s = None;
+
+    if read_succeeded && fetched_at_moved {
+        // True fetch: reset backoff and throttle counter. S2: does NOT set
+        // last_activity_s — our own read is not external activity.
         lane.backoff_level = 0;
         lane.consecutive_unmoved = 0;
+        lane.unavailable_retry = false;
         lane.wire_state = ClaudeLiveState::Ok;
-        lane.last_activity_s = Some(now_s);
-        lane.idle_since_s = None;
         return;
     }
-    if success && !fetched_at_moved {
-        // The read succeeded but the cache key did not move: a replay.
+    if read_succeeded && !fetched_at_moved {
+        // Replay: the cache key did not move.
         lane.consecutive_unmoved += 1;
-        let cache_age_s = if previous_fetched_at_ms > 0 {
-            now_s - previous_fetched_at_ms / 1000
-        } else {
-            0
-        };
-        if lane.consecutive_unmoved >= 2 && cache_age_s > THROTTLE_AGE_S {
-            // Two unmoved reads in a row while the cache was already stale:
-            // likely throttled. Back off.
-            lane.backoff_level = (lane.backoff_level + 1).min(BACKOFF_STEPS_S.len() as u32);
+        // S6: throttle detection uses the cache age BEFORE the read.
+        if lane.consecutive_unmoved >= 2 && cache_age_before_read_s > THROTTLE_AGE_S {
+            lane.backoff_level =
+                (lane.backoff_level + 1).min(BACKOFF_STEPS_S.len() as u32);
             lane.wire_state = ClaudeLiveState::Backoff;
         } else {
             lane.wire_state = ClaudeLiveState::Ok;
         }
         return;
     }
-    // Failure: back off. The provider never turns into an error while a
-    // valid reading exists — the backoff only slows the next attempt.
+    // Hard failure: back off.
     lane.backoff_level = (lane.backoff_level + 1).min(BACKOFF_STEPS_S.len() as u32);
     lane.wire_state = ClaudeLiveState::Backoff;
 }
 
-/// Notes activity (a percentage, receipt or fetchedAt moved). Mutates the
-/// lane.
-pub(crate) fn note_activity(lane: &mut ClaudeLiveLane, now_s: i64) {
-    lane.last_activity_s = Some(now_s);
-    lane.idle_since_s = None;
-}
-
-/// Notes the start of an idle period (called when activity stops). Mutates
-/// the lane.
-pub(crate) fn note_idle(lane: &mut ClaudeLiveLane, now_s: i64) {
-    if lane.last_activity_s.is_some_and(|a| now_s - a >= ACTIVE_WINDOW_S)
-        && lane.idle_since_s.is_none()
-    {
-        lane.idle_since_s = Some(now_s - ACTIVE_WINDOW_S);
+/// Records a hard read failure classified by kind (S5). Use this when the
+/// read could not run at all (cooldown, busy, unsupported CLI/route).
+pub(crate) fn record_read_failure(lane: &mut ClaudeLiveLane, kind: ReadFailureKind) {
+    lane.read_in_flight = false;
+    lane.resume_pending = false;
+    lane.resume_detected_s = None;
+    match kind {
+        ReadFailureKind::NotAFailure => {
+            // Cooldown/Busy: the manual button holds the lock. Not a
+            // failure: no backoff, no state change.
+            lane.wire_state = ClaudeLiveState::Ok;
+        }
+        ReadFailureKind::Unavailable => {
+            // S5: UnsupportedCli/UnsupportedRoute: state "unavailable",
+            // retry every 60 min.
+            lane.unavailable_retry = true;
+            lane.wire_state = ClaudeLiveState::Unavailable;
+            lane.backoff_level = 0;
+            lane.consecutive_unmoved = 0;
+        }
+        ReadFailureKind::Failure => {
+            lane.backoff_level = (lane.backoff_level + 1).min(BACKOFF_STEPS_S.len() as u32);
+            lane.wire_state = ClaudeLiveState::Backoff;
+        }
     }
 }
 
-/// Marks a reset as having fired its post-reset read. Mutates the lane.
+/// Notes external activity (a percentage, receipt or fetchedAt moved by a
+/// process other than our own read). Mutates the lane. S2.
+pub(crate) fn note_activity(lane: &mut ClaudeLiveLane, now_s: i64) {
+    lane.last_activity_s = Some(now_s);
+}
+
+/// Notes a resume from sleep: the post-resume read fires 60 s later (S4).
+pub(crate) fn note_resume(lane: &mut ClaudeLiveLane, now_s: i64) {
+    lane.resume_pending = true;
+    lane.resume_detected_s = Some(now_s);
+}
+
+/// Marks a reset as having fired its post-reset read (S4). Mutates the lane.
 pub(crate) fn mark_reset_fired(lane: &mut ClaudeLiveLane, reset_s: i64) {
     if !lane.fired_resets.contains(&reset_s) {
         lane.fired_resets.push(reset_s);
