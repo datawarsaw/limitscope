@@ -11,6 +11,8 @@ import { PrimaryQuotaPanel } from "./components/dashboard/PrimaryQuotaPanel";
 import { ProviderRail } from "./components/dashboard/ProviderRail";
 import { QuotaWindowList } from "./components/dashboard/QuotaWindowList";
 import { StatusHistoryChart } from "./components/status/StatusHistoryChart";
+import { ClaudeMoreOptions } from "./components/ClaudeMoreOptions";
+import { claudeLiveFor } from "./lib/claudeLive";
 import { SettingsView } from "./components/settings/SettingsView";
 import { UsageView } from "./components/usage/UsageView";
 import { useNow } from "./hooks/useNow";
@@ -199,6 +201,12 @@ export default function App() {
       : fallbackId;
   const selectedUsage = visibleUsages.find((usage) => usage.id === selectedId);
   const selectProvider = (providerId: string) => setSelectedByUser(providerId);
+  // A Claude Code live panel leads with its data: the headline, then both
+  // windows with the check note at the list's bottom, then the collapsed
+  // "More Claude options" — so the app orders the panel's children for it.
+  const selectedLive = selectedUsage ? claudeLiveFor(selectedUsage) : null;
+  const isClaudeLivePanel =
+    selectedUsage?.id === "claude-code" && selectedLive !== null;
 
   // Primary product navigation: Status | Insights | Settings. Insights keeps
   // its own provider scope (all providers by default; the rail narrows it);
@@ -259,6 +267,40 @@ export default function App() {
         ? `Last updated ${staleMinutes} min ago`
         : "Last updated —"
       : `Updated ${lastUpdatedAt ? formatTime(lastUpdatedAt.toISOString()) : "—"}`;
+
+  // The Status panel's children, factored so a Claude Code live panel can
+  // order them data-first: headline, both windows with the check note, the
+  // collapsed options, then the history chart. Every other provider keeps
+  // the chart-led order.
+  const primaryPanel = selectedUsage ? (
+    <PrimaryQuotaPanel
+      usage={selectedUsage}
+      now={now}
+      predictionFor={predictionFor}
+      perspective="remaining"
+      codexAccounts={codexAccounts}
+      codexRelogin={codexRelogin}
+      refreshingQuota={loading}
+      onOpenSettings={() => setView("settings")}
+    />
+  ) : null;
+  const historyChart = selectedUsage ? (
+    <StatusHistoryChart
+      usage={selectedUsage}
+      historyRevision={historyRevision}
+      perspective="remaining"
+      loader={devFixture?.loader}
+      codexIdentityStates={codexIdentityStates}
+    />
+  ) : null;
+  const windowList = selectedUsage ? (
+    <QuotaWindowList
+      usage={selectedUsage}
+      now={now}
+      predictionFor={predictionFor}
+      perspective="remaining"
+    />
+  ) : null;
 
   return (
     <div className="app" data-layout={layout} data-view={view}>
@@ -446,31 +488,23 @@ export default function App() {
                   }
                 >
                   {selectedUsage ? (
-                    <>
-                      <PrimaryQuotaPanel
-                        usage={selectedUsage}
-                        now={now}
-                        predictionFor={predictionFor}
-                        perspective="remaining"
-                        codexAccounts={codexAccounts}
-                        codexRelogin={codexRelogin}
-                        refreshingQuota={loading}
-                        onOpenSettings={() => setView("settings")}
-                      />
-                      <StatusHistoryChart
-                        usage={selectedUsage}
-                        historyRevision={historyRevision}
-                        perspective="remaining"
-                        loader={devFixture?.loader}
-                        codexIdentityStates={codexIdentityStates}
-                      />
-                      <QuotaWindowList
-                        usage={selectedUsage}
-                        now={now}
-                        predictionFor={predictionFor}
-                        perspective="remaining"
-                      />
-                    </>
+                    isClaudeLivePanel && selectedLive ? (
+                      <>
+                        {primaryPanel}
+                        {windowList}
+                        <ClaudeMoreOptions
+                          usage={selectedUsage}
+                          now={now}
+                        />
+                        {historyChart}
+                      </>
+                    ) : (
+                      <>
+                        {primaryPanel}
+                        {historyChart}
+                        {windowList}
+                      </>
+                    )
                   ) : (
                     <div className="empty">Loading provider data…</div>
                   )}
