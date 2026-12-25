@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { useNow } from "../hooks/useNow";
 import { useProviderUsage } from "../hooks/useProviderUsage";
 import { useSettings } from "../hooks/useSettings";
+import { useUseFirst } from "../hooks/useUseFirst";
 import {
   DOCK_HEIGHT,
   floatingBarWidth,
@@ -130,6 +131,7 @@ export function FloatingQuotaWindow() {
     settings.providerPreferences,
   );
   const items = floatingQuotaItems(visibleUsages, now);
+  const useFirst = useUseFirst(visibleUsages);
   const [detail, setDetail] = useState<ProviderDetail | null>(
     devOverlay === "hover"
       ? { id: "openai-codex", pinned: false }
@@ -470,6 +472,7 @@ export function FloatingQuotaWindow() {
       loading={loading}
       allToolsOff={allUsages.length > 0 && usages.length === 0}
       now={now}
+      useFirst={useFirst}
       detailId={cardDetail?.id ?? null}
       pinned={cardDetail?.pinned ?? false}
       exiting={exiting}

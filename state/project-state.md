@@ -8,6 +8,27 @@
 
 ## Current status
 
+- 0.8.53 candidate — Use-first flame: at most one account on the floating
+  bar carries a small violet flame (#A78BFA) next to its percentage, marking
+  the subscription to burn down first because quota is left and its weekly
+  reset is near. Pure module `src/lib/useFirst.ts` (injected `now`) considers
+  only openai-codex (main, 5pt reserve in both windows), openai-codex:secondary,
+  claude-code, and antigravity (two independent pools: Gemini Weekly + Gemini,
+  Claude Weekly + Claude). A pool qualifies when its weekly reset is within
+  72h and usable weekly >= 15; once qualified it stays eligible for that same
+  weekly window (5min reset tolerance) until usable < 1, remembered as pool
+  key + reset time in localStorage with safe parsing and in-memory fallback.
+  An exhausted 5-hour window only pauses a pool. Fresh readings only (error,
+  unavailable, paused, stale excluded; Claude uses the shared claudeLive
+  freshness helper). Winner: earliest weekly reset; ties within 10min break
+  on larger usable, then fixed account order. Hook recomputes on snapshot
+  changes and at most once a minute, with no idle re-renders. UI: 12px flame
+  in `.fq-readout` (aria-hidden, `--use-first` token), ", use first" in the
+  accessible name, one detail-card note line on the winner only. Dev fixtures:
+  use-first, use-first-5h-out, use-first-reserve, use-first-none,
+  use-first-antigravity, use-first-nine. See
+  [release notes](../docs/release-notes-v0.8.53.md).
+
 - 0.8.52 candidate — Claude Code back to one Weekly number on the floating
   bar: the v0.8.51 presentation change (5-hour lead, "5h"/"7d" window tag,
   second meter, rolling number, checking pulse) is reverted, so the bar leads

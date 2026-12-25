@@ -25,6 +25,8 @@
   --amber: #fbbf24;
   --red: #f87171;
   --green: #34d399;
+  /* The "use first" flame: one violet accent, shared by every theme. */
+  --use-first: #A78BFA;
   /* Selection accent tints derived from --teal; shared by every theme. */
   --accent-soft: rgba(45, 212, 191, 0.09);
   --accent-border: rgba(45, 212, 191, 0.5);

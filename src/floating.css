@@ -278,6 +278,45 @@ html[data-window="floating"] body {
   font-variant-numeric: tabular-nums;
 }
 
+/* The "use first" flame: a 12px violet marker after the percentage. It sits
+   inside .fq-readout's flex row, so it never shifts the centred number or
+   the meter. In the narrow stacked layout (<= 62px slot) it may shrink but
+   must not collide. No animation, no glow. */
+.fq-use-first-flame {
+  width: 12px;
+  height: 12px;
+  flex: none;
+  display: block;
+  color: var(--use-first);
+}
+
+/* The detail-card note line: flame + text, as the last note on the card. */
+.fq-use-first-note {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.fq-use-first-note .fq-use-first-flame {
+  width: 12px;
+  height: 12px;
+}
+
+.fq-use-first-text {
+  color: var(--text);
+}
+
+.fq-use-first-dim {
+  color: var(--text-dim);
+}
+
+/* Narrow stacked layout: the flame may shrink but never collides with the
+   centred number. */
+.fq-shell[data-density="compact"] .fq-use-first-flame {
+  width: 10px;
+  height: 10px;
+}
+
 .fq-item.is-stale {
   opacity: 0.72;
 }
@@ -452,6 +491,7 @@ html[data-window="floating"] body {
   .fq-percent { font-size: 11px; }
   .fq-meter { bottom: 4px; width: 70%; }
   .fq-warn { width: 11px; height: 11px; font-size: 9px; }
+  .fq-use-first-flame { width: 9px; height: 9px; }
 }
 
 .fq-meter-fill {

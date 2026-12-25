@@ -7,6 +7,27 @@ import {
 } from "../lib/quotaPresentation";
 
 /**
+ * The "use first" flame: a small violet marker beside the percentage of the
+ * one account the owner should burn down before its weekly reset. Purely
+ * decorative (aria-hidden); the accessible name carries the meaning.
+ */
+export function UseFirstFlame() {
+  return (
+    <svg
+      className="fq-use-first-flame"
+      viewBox="0 0 24 24"
+      aria-hidden="true"
+      focusable="false"
+    >
+      <path
+        fill="currentColor"
+        d="M12 2c1 4 6 6.5 6 12a6 6 0 0 1-12 0c0-2.4 1.1-4.2 2.4-5.6.3 1.6 1 2.6 2 3.1C10.2 8.5 10.5 5 12 2z"
+      />
+    </svg>
+  );
+}
+
+/**
  * Real provider marks, simplified to single-color silhouettes that read at
  * 16px on the dark pill. OpenAI, Z.ai, and OpenCode trace their published
  * marks; the Antigravity arch and the Grok slash tile are reduced to the
@@ -192,6 +213,7 @@ export function ProviderMark({ id }: { id: string }) {
 export function FloatingProviderItem({
   item,
   expanded,
+  useFirst = false,
   onHover,
   onHoverEnd,
   onOpen,
@@ -199,6 +221,8 @@ export function FloatingProviderItem({
 }: {
   item: FloatingQuotaItem;
   expanded: boolean;
+  /** True when this account is the current "use first" winner. */
+  useFirst?: boolean;
   onHover: (id: string) => void;
   onHoverEnd: () => void;
   onOpen: (id: string) => void;
@@ -209,6 +233,7 @@ export function FloatingProviderItem({
     FLOATING_QUOTA_PERSPECTIVE,
   );
   const percent = presentation.displayPercentText;
+  const label = floatingItemLabel(item) + (useFirst ? ", use first" : "");
   return (
     <button
       type="button"
@@ -217,7 +242,7 @@ export function FloatingProviderItem({
       data-provider-id={item.providerId}
       data-state={item.state}
       data-quota={quotaColorLevel(presentation)}
-      aria-label={floatingItemLabel(item)}
+      aria-label={label}
       aria-haspopup="dialog"
       aria-expanded={expanded}
       onMouseEnter={() => onHover(item.providerId)}
@@ -236,6 +261,7 @@ export function FloatingProviderItem({
       </span>
       <span className="fq-readout">
         <span className="fq-percent">{percent}</span>
+        {useFirst ? <UseFirstFlame /> : null}
         {/* The "!" badge marks a degraded READING, so it belongs over a
             value. A provider with no reading at all — still loading, or
             whose local source is unavailable — shows a bare em dash, and
