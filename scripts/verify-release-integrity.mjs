@@ -404,8 +404,8 @@ export function extractProviderStatus(mainRs) {
 // The verifier never attempts to parse or expand arbitrary Rust.
 const CLAUDE_S8_GRAPH = {
   claude_cli: [
-    ["claude_cli", "fa7ec1448a543193de972afb4f6cfd7e28ebe86e6867e643faea482820a99427"],
-    ["claude_native", "1b563b930e3c5ff103fa31484205a469dd292bc7b803f147dc0fbe9aa49e9556"],
+    ["claude_cli", "e9c251d88141019971dba45d3542ec1565bd792083250d8f1f19adf537a97444"],
+    ["claude_native", "f78dcd0fa117803072467f93ef446af2c1f30f8f12289347447fad72f8203810"],
     ["claude_native_windows", "fd2f3bf3418bd6faec7621241c31d72bd53900a7af17e2f7d7fd9080b5a1b6f5"],
   ],
   claude_statusline: [
@@ -413,17 +413,20 @@ const CLAUDE_S8_GRAPH = {
     ["durable_file", "cc0e0a26d9f9e1de43ea7c5789419d34cd9b69d90d835bbc068c3744847ec5c1"],
   ],
   claude_live: [
-    ["claude_usage_cache", "762ead0e1f30122474069a1df99e6d2427411f40cc1a79b60f2b7a7270e03e61"],
-    ["claude_live", "ca1f564e699815bd933bee252cfad7392befb69fcf5f8e30efbb8365b6dc9e2b"],
-    ["claude_live_lane", "dddefc991d96bb6872871c0bb7bba62e0c4f93f44feeb66966e363b36b24a950"],
-    ["claude_live_runtime", "68f189f1148a365e5625f30b760f13905134d1f4a7a00a65547737a722b3e47e"],
+    ["claude_usage_cache", "7f1f92cb9f32fd6ad9ddf095b297e1ca3165268321f82a21f3e0f92e03822afe"],
+    ["claude_live", "9977d8d064779814b55dbdd078afd8fe8c3eeb93f8de52484ca416ce0738a00e"],
+    ["claude_live_lane", "e3ca9171a6b92495e8e53c871f56aa0414250a29502bad17a12bbfe8f1d33f2f"],
+    ["claude_live_runtime", "0537f769599a129ccca81101f61ba85021a5a075d0fd6b63476a5bc7e92e8116"],
   ],
 };
 
 /// The one reviewed runtime entry point that may call into the native
 /// Claude reader. Every other src-tauri/src file must not reference it.
 const CLAUDE_NATIVE_ENTRY_POINT = "runtime.rs";
-const CLAUDE_NATIVE_CALL_PATTERN = /claude_cli::\s*(?:refresh_native_blocking|native\b)/;
+/// PR18: flag ANY mention of refresh_native_blocking — direct path, `use`
+/// import, or alias — outside claude_cli.rs and the one entry point.
+const CLAUDE_NATIVE_CALL_PATTERN = /refresh_native_blocking/;
+const CLAUDE_NATIVE_USE_PATTERN = /use\s+(?:crate::)?claude_cli::[^;]*refresh_native_blocking|use\s+(?:crate::)?claude_cli::\{[^}]*refresh_native_blocking/;
 
 /** Audit the pinned source graph and reject unreviewed module indirection. */
 export function auditClaudeCli(mainRs, readAtTree, listSrcFiles = null) {
@@ -456,20 +459,34 @@ export function auditClaudeCli(mainRs, readAtTree, listSrcFiles = null) {
       issues.push(`unreviewed Claude source ${file}`);
     }
   }
-  // Call-site audit: only the reviewed runtime entry point may call into
-  // the native Claude reader. Every other src-tauri/src file must not
-  // reference it. The list of source files is supplied by the caller (the
-  // verifier reads the tree; unit tests pass a synthetic list).
+  // PR18: call-site audit. Flag ANY mention of refresh_native_blocking —
+  // direct path, `use` import, or alias — outside claude_cli.rs and the one
+  // entry point. Search recursively. Assert exactly one call site in the
+  // entry point. Test files (*_tests.rs, #[cfg(test)] modules) are excluded:
+  // they are not part of the production binary.
   if (typeof listSrcFiles === "function") {
+    const entryFile = `src-tauri/src/${CLAUDE_NATIVE_ENTRY_POINT}`;
+    let entryCallSites = 0;
     for (const file of listSrcFiles()) {
-      if (file === `src-tauri/src/${CLAUDE_NATIVE_ENTRY_POINT}`) continue;
-      if (file.endsWith("claude_cli.rs") || file.endsWith("claude_native.rs") || file.endsWith("claude_native_windows.rs")) continue;
+      // Skip test-only files: they are #[cfg(test)] and not shipped.
+      if (file.endsWith("_tests.rs") || file.includes("/tests/")) continue;
       const source = readAtTree(file);
       if (source === null) continue;
       const stripped = source.replace(/\/\*[\s\S]*?\*\//g, " ").replace(/\/\/[^\n]*/g, " ");
-      if (CLAUDE_NATIVE_CALL_PATTERN.test(stripped)) {
-        issues.push(`unreviewed native Claude call site in ${file}: only src-tauri/src/${CLAUDE_NATIVE_ENTRY_POINT} may call into claude_cli::refresh_native_blocking`);
+      const mentions = (stripped.match(CLAUDE_NATIVE_CALL_PATTERN) || []).length;
+      if (mentions === 0) continue;
+      if (file === entryFile) {
+        entryCallSites += mentions;
+        continue;
       }
+      // claude_cli.rs defines the re-export; the native modules are the
+      // implementation. Any other file mentioning the symbol is unreviewed.
+      if (file.endsWith("claude_cli.rs") || file.endsWith("claude_native.rs") || file.endsWith("claude_native_windows.rs")) continue;
+      issues.push(`unreviewed native Claude call site in ${file}: only src-tauri/src/${CLAUDE_NATIVE_ENTRY_POINT} may reference refresh_native_blocking`);
+    }
+    // PR18: assert exactly one call site in the entry point.
+    if (entryCallSites !== 1) {
+      issues.push(`expected exactly 1 refresh_native_blocking call site in src-tauri/src/${CLAUDE_NATIVE_ENTRY_POINT}, found ${entryCallSites}`);
     }
   }
   return issues;
@@ -926,18 +943,25 @@ async function main() {
         "Register exactly the five canonical providers (docs/release-runbook-v0.8.0.md registry order).");
     }
     // Enumerate every src-tauri/src/*.rs file for the native call-site audit.
+    // PR18: enumerate every src-tauri/src/**/*.rs file RECURSIVELY for the
+    // native call-site audit.
     const listSrcFiles = () => {
       if (mode === "candidate") {
         const dir = path.join(repoRoot, "src-tauri", "src");
-        try {
-          return readdirSync(dir)
-            .filter((name) => name.endsWith(".rs"))
-            .map((name) => `src-tauri/src/${name}`);
-        } catch {
-          return [];
-        }
+        const walk = (d, prefix) => {
+          try {
+            return readdirSync(d, { withFileTypes: true }).flatMap((entry) => {
+              const rel = prefix ? `${prefix}/${entry.name}` : entry.name;
+              if (entry.isDirectory()) return walk(path.join(d, entry.name), rel);
+              return entry.name.endsWith(".rs") ? [`src-tauri/src/${rel}`] : [];
+            });
+          } catch {
+            return [];
+          }
+        };
+        return walk(dir, "");
       }
-      const listed = git(["ls-tree", "--name-only", `${tree}:src-tauri/src`]);
+      const listed = git(["ls-tree", "--name-only", "-r", `${tree}:src-tauri/src`]);
       if (listed.code !== 0) return [];
       return listed.stdout
         .split("\n")

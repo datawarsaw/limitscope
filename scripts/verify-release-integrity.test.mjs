@@ -5,7 +5,7 @@
 // minisign fixture material — no real key, no network, no git).
 
 import { describe, expect, it } from "vitest";
-import { readFileSync } from "node:fs";
+import { readFileSync, readdirSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
@@ -504,7 +504,7 @@ describe("S8 Claude registration boundary", () => {
   it("rejects a native Claude call site outside the reviewed runtime entry point", () => {
     const main = readFileSync(new URL("../src-tauri/src/main.rs", import.meta.url), "utf8");
     const source = (file) => readFileSync(new URL(`../${file}`, import.meta.url), "utf8");
-    // A synthetic src list where some OTHER file calls into the native reader.
+    // A synthetic src list where some OTHER file references the symbol.
     const listSrcFiles = () => [
       "src-tauri/src/runtime.rs",
       "src-tauri/src/evil.rs",
@@ -516,16 +516,28 @@ describe("S8 Claude registration boundary", () => {
         : source(file);
     const issues = auditClaudeCli(main, evilSource, listSrcFiles);
     expect(issues).toContain(
-      "unreviewed native Claude call site in src-tauri/src/evil.rs: only src-tauri/src/runtime.rs may call into claude_cli::refresh_native_blocking",
+      "unreviewed native Claude call site in src-tauri/src/evil.rs: only src-tauri/src/runtime.rs may reference refresh_native_blocking",
     );
-    // The real tree: only runtime.rs calls in, so no call-site issue.
-    const realList = () => [
-      "src-tauri/src/runtime.rs",
-      "src-tauri/src/main.rs",
-      "src-tauri/src/claude_cli.rs",
-      "src-tauri/src/claude_native.rs",
-    ];
-    expect(auditClaudeCli(main, source, realList).filter((i) => i.includes("call site"))).toEqual([]);
+    // PR18: a `use` import also bypasses nothing — it is flagged too.
+    const useSource = (file) =>
+      file === "src-tauri/src/evil.rs"
+        ? "use crate::claude_cli::{refresh_native_blocking};\nfn f() { let _ = refresh_native_blocking(); }"
+        : source(file);
+    const useIssues = auditClaudeCli(main, useSource, listSrcFiles);
+    expect(useIssues.some((i) => i.includes("evil.rs"))).toBe(true);
+    // The real tree: runtime.rs has exactly one call site, no other file
+    // references the symbol.
+    const realList = () => {
+      const dir = fileURLToPath(new URL("../src-tauri/src", import.meta.url));
+      const walk = (d, prefix) => readdirSync(d, { withFileTypes: true }).flatMap((e) => {
+        const rel = prefix ? `${prefix}/${e.name}` : e.name;
+        if (e.isDirectory()) return walk(path.join(d, e.name), rel);
+        return e.name.endsWith(".rs") ? [`src-tauri/src/${rel}`] : [];
+      });
+      return walk(dir, "");
+    };
+    const realIssues = auditClaudeCli(main, source, realList);
+    expect(realIssues.filter((i) => i.includes("call site") || i.includes("refresh_native_blocking"))).toEqual([]);
   });
 
   it("rejects direct Anthropic HTTP usage calls in Claude sources", () => {
