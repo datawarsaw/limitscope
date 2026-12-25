@@ -114,6 +114,21 @@ export function isClaudeWindowNotStarted(limit: LimitWindow): boolean {
   );
 }
 
+/**
+ * The wording every surface uses for one of Claude Code's windows, so the
+ * bar, its card and the dashboard never name the same window differently:
+ * the weekly allowance reads "Weekly" (the bar's detail rows already did),
+ * the 5-hour window keeps its raw label. Non-matching labels pass through
+ * trimmed, exactly like the floating card's row label did.
+ */
+export function claudeWindowDisplayLabel(rawLabel: string): string {
+  const trimmed = rawLabel.trim();
+  if (/^7(?:\s*-\s*|\s+)days?$/i.test(trimmed) || /^7d$/i.test(trimmed)) {
+    return "Weekly";
+  }
+  return trimmed;
+}
+
 /** Claude Code's two windows, paired the way the floating bar shows them. */
 export type ClaudeWindowPair = {
   /** The window the bar leads with; undefined when neither is a reading. */
@@ -277,6 +292,72 @@ export function formatNextCheckIn(
   return rest > 0 ? `about ${hours} hr ${rest} min` : `about ${hours} hr`;
 }
 
+/**
+ * Two window readings observed within this many milliseconds of each other
+ * read as one fresh pair: per-row ages are dropped and a single bottom line
+ * states when the pair was updated (see claudeAgePresentation).
+ */
+export const CLAUDE_AGES_MERGE_WITHIN_MS = 60_000;
+
+export type ClaudeAgeMode = "none" | "rows" | "single";
+
+export type ClaudeAgePresentation = {
+  /** "none" without a live block (legacy surfaces state no age), "rows"
+   * when each dated window states its own age, "single" when the windows
+   * were observed within CLAUDE_AGES_MERGE_WITHIN_MS of each other. */
+  mode: ClaudeAgeMode;
+  /** The one bottom line in "single" mode, e.g. "Updated 2 min ago · next
+   * check in about 4 min"; null otherwise. */
+  line: string | null;
+};
+
+/**
+ * How the two Claude Code windows' observation ages are presented, shared by
+ * the detail card and the dashboard so both surfaces follow one rule:
+ *
+ * - no live block: no ages anywhere ("none") — an older runtime's windows
+ *   are undated and the statusLine note stays;
+ * - both windows dated within a minute of each other: one bottom line
+ *   ("single") instead of per-row ages that wrap onto a second line;
+ * - otherwise each dated window states its own age ("rows").
+ *
+ * `windows` are the surface's window rows (label + optional observedAt) and
+ * `shownLabel` the raw label of the window the surface leads with; the
+ * single line ages the shown window's own observation (falling back to the
+ * live block's), the same stamp the status label reads.
+ */
+export function claudeAgePresentation(
+  live: ClaudeLiveUsage | null,
+  windows: readonly { label: string; observedAt?: string }[],
+  shownLabel: string | null | undefined,
+  now: Date,
+): ClaudeAgePresentation {
+  if (!live) return { mode: "none", line: null };
+  const dated = windows
+    .map((window) => validTime(window.observedAt))
+    .filter((stamp): stamp is string => stamp !== undefined)
+    .map((stamp) => Date.parse(stamp));
+  if (dated.length >= 2) {
+    const spread = Math.max(...dated) - Math.min(...dated);
+    if (spread <= CLAUDE_AGES_MERGE_WITHIN_MS) {
+      const shown =
+        validTime(
+          windows.find((window) => window.label.trim() === shownLabel?.trim())
+            ?.observedAt,
+        ) ?? validTime(live.observedAt);
+      const age = formatReadingAge(shown, now);
+      if (age) {
+        const next = formatNextCheckIn(live.nextCheckAt, now);
+        return {
+          mode: "single",
+          line: `Updated ${age}${next ? ` · next check in ${next}` : ""}`,
+        };
+      }
+    }
+  }
+  return { mode: "rows", line: null };
+}
+
 /** What the runtime's live check is doing, in the words the UI shows. */
 export type ClaudeLiveNote = {
   /** The state sentence; empty while checks are healthy. */
@@ -314,7 +395,9 @@ export function claudeLiveNoteLines(
       state = "Checking now…";
       break;
     case "backoff":
-      state = "Claude is limiting checks." + retained;
+      // The state also covers failed checks, so it never claims Claude is
+      // limiting anyone: checks are merely slowed down for now.
+      state = "Checks are slowed down for now." + retained;
       degraded = true;
       break;
     case "unavailable":

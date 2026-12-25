@@ -1,9 +1,11 @@
 import { describe, expect, it } from "vitest";
 import type { LimitWindow, ProviderUsage } from "../types";
 import {
+  CLAUDE_AGES_MERGE_WITHIN_MS,
   CLAUDE_LIVE_MAX_AGE_MS,
   CLAUDE_RECENT_MAX_AGE_MS,
   CLAUDE_WEEKLY_LEADS_AT_PERCENT,
+  claudeAgePresentation,
   claudeHasReading,
   claudeLiveFor,
   claudeLiveFreshness,
@@ -11,6 +13,7 @@ import {
   claudeLiveNoteLines,
   claudeLiveNoteText,
   claudeShownObservedAt,
+  claudeWindowDisplayLabel,
   claudeWindowKind,
   claudeWindowPair,
   claudeWindowTag,
@@ -329,14 +332,14 @@ describe("claudeLiveNoteLines", () => {
       true,
       NOW,
     );
-    expect(note.state).toBe("Claude is limiting checks. Showing the last reading.");
+    expect(note.state).toBe("Checks are slowed down for now. Showing the last reading.");
     expect(note.nextCheck).toBe("Next check in about 12 min");
     expect(note.degraded).toBe(true);
   });
 
   it("omits the retained-reading sentence when there is no reading to show", () => {
     const note = claudeLiveNoteLines(live("backoff"), false, NOW);
-    expect(note.state).toBe("Claude is limiting checks.");
+    expect(note.state).toBe("Checks are slowed down for now.");
   });
 
   it("states when live checks are unavailable", () => {
@@ -356,5 +359,122 @@ describe("claudeLiveNote", () => {
       claudeLive: { state: "ok", source: "server", nextCheckAt: iso(4 * MIN) },
     });
     expect(claudeLiveNoteText(claudeLiveNote(entry, NOW)!)).toBe("Next check in about 4 min");
+  });
+});
+
+describe("claudeWindowDisplayLabel", () => {
+  it("words the weekly window Weekly and keeps the 5-hour window's raw label", () => {
+    expect(claudeWindowDisplayLabel("7-day")).toBe("Weekly");
+    expect(claudeWindowDisplayLabel("7-day ")).toBe("Weekly");
+    expect(claudeWindowDisplayLabel("7d")).toBe("Weekly");
+    expect(claudeWindowDisplayLabel("7 days")).toBe("Weekly");
+    expect(claudeWindowDisplayLabel("5-hour")).toBe("5-hour");
+    expect(claudeWindowDisplayLabel(" 5-hour ")).toBe("5-hour");
+  });
+
+  it("passes any other label through trimmed", () => {
+    expect(claudeWindowDisplayLabel("Tokens")).toBe("Tokens");
+  });
+});
+
+describe("claudeAgePresentation", () => {
+  const live = (extra: object = {}) => ({
+    state: "ok" as const,
+    source: "server" as const,
+    ...extra,
+  });
+  const windows = (
+    fiveHourAgoMs: number | null,
+    weeklyAgoMs: number | null,
+  ) => [
+    {
+      label: "5-hour",
+      ...(fiveHourAgoMs !== null ? { observedAt: iso(-fiveHourAgoMs) } : {}),
+    },
+    {
+      label: "7-day",
+      ...(weeklyAgoMs !== null ? { observedAt: iso(-weeklyAgoMs) } : {}),
+    },
+  ];
+
+  it("is none without a live block", () => {
+    expect(claudeAgePresentation(null, windows(2 * MIN, 2 * MIN), "5-hour", NOW)).toEqual({
+      mode: "none",
+      line: null,
+    });
+  });
+
+  it("merges both windows into one bottom line when observed within a minute", () => {
+    expect(CLAUDE_AGES_MERGE_WITHIN_MS).toBe(60_000);
+    const pres = claudeAgePresentation(
+      live({ observedAt: iso(-2 * MIN), nextCheckAt: iso(4 * MIN) }),
+      windows(2 * MIN, 2 * MIN),
+      "5-hour",
+      NOW,
+    );
+    expect(pres.mode).toBe("single");
+    expect(pres.line).toBe("Updated 2 min ago · next check in about 4 min");
+  });
+
+  it("merges at exactly one minute apart and keeps rows beyond it", () => {
+    const atBoundary = claudeAgePresentation(
+      live({ observedAt: iso(-2 * MIN) }),
+      windows(2 * MIN, 3 * MIN),
+      "5-hour",
+      NOW,
+    );
+    expect(atBoundary.mode).toBe("single");
+    const beyond = claudeAgePresentation(
+      live({ observedAt: iso(-2 * MIN) }),
+      windows(2 * MIN, 3 * MIN + 1),
+      "5-hour",
+      NOW,
+    );
+    expect(beyond).toEqual({ mode: "rows", line: null });
+  });
+
+  it("ages the shown window, falling back to the live block's stamp", () => {
+    const pres = claudeAgePresentation(
+      live({ observedAt: iso(-5 * MIN), nextCheckAt: iso(4 * MIN) }),
+      windows(2 * MIN, 2 * MIN + 30_000),
+      "7-day",
+      NOW,
+    );
+    // The shown window is the weekly one, observed 2.5 min ago -> "2 min ago".
+    expect(pres.line).toBe("Updated 2 min ago · next check in about 4 min");
+    const undatedShown = claudeAgePresentation(
+      live({ observedAt: iso(-5 * MIN) }),
+      [
+        { label: "5-hour" },
+        { label: "7-day", observedAt: iso(-5 * MIN) },
+        { label: "5-hour", observedAt: iso(-5 * MIN) },
+      ],
+      "5-hour",
+      NOW,
+    );
+    expect(undatedShown.mode).toBe("single");
+    expect(undatedShown.line).toBe("Updated 5 min ago");
+  });
+
+  it("omits the next-check part when no schedule is stated", () => {
+    const pres = claudeAgePresentation(
+      live({ observedAt: iso(-2 * MIN) }),
+      windows(2 * MIN, 2 * MIN),
+      "5-hour",
+      NOW,
+    );
+    expect(pres.line).toBe("Updated 2 min ago");
+  });
+
+  it("keeps per-row ages when the windows were observed further apart or only one is dated", () => {
+    expect(
+      claudeAgePresentation(live(), windows(2 * MIN, 9 * MIN), "5-hour", NOW).mode,
+    ).toBe("rows");
+    expect(
+      claudeAgePresentation(live(), windows(2 * MIN, null), "5-hour", NOW).mode,
+    ).toBe("rows");
+    expect(claudeAgePresentation(live(), windows(null, null), "5-hour", NOW).mode).toBe(
+      "rows",
+    );
   });
 });
