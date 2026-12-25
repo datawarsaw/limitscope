@@ -9,6 +9,21 @@ v0.8.44 is released with the exact 2.1.330 pin. The v0.8.47 candidate replaces
 that pin and is not published. The sections before "v0.8.47 candidate" record
 the v0.8.44 work.
 
+## LIVE LANE UPDATE (2026-12-25, owner-approved)
+The native control-only read is no longer manual-only. The Claude live lane
+(runtime.rs + claude_live_runtime.rs) starts the same reviewed control-only
+`get_usage` read on a schedule when the Claude Code tool switch is ON and no
+route override is present: 5 min when active, 15 min for the first idle hour,
+30 min after; never slower than 10 min at >=80% used; 5 min floor; cap 12
+starts per rolling hour; one read at a time sharing the attempt lock with the
+manual button; never on the async runtime's worker threads. After each read
+the lane re-reads the ONE approved `.claude.json` key (`cachedUsageUtilization`);
+`fetchedAtMs` moved means a true fetch (its time becomes the observation
+time), unmoved means a replay. Backoff 10/20/40/60 min on failure or two
+unmoved reads on a stale cache. The S8 rule is now "manual commands plus the
+one reviewed scheduler entry"; the verifier audits that only runtime.rs calls
+into `claude_cli::refresh_native_blocking`.
+
 ## RESULT / VERDICT
 ROLE: worker. TASK: recover the stalled native Claude read and prepare the manual-only v0.8.44 candidate.
 The operator authorized native-source observations independently of statusLine account binding.
@@ -41,8 +56,11 @@ Both reads used the installed signed executable, native firstParty Claude Pro au
   every upgrade and is replaced by the
   [executable trust contract](claude-native-cli-trust.md).
 - The parser rejects mismatched responses and non-subscription replies. The
-  panel discards the prior result on a new read or close. The native values
-  and timestamps do not feed the provider runtime.
+  panel discards the prior result on a new read or close. Since the live-lane
+  update (2026-12-25), the native read feeds the provider runtime through the
+  `.claude.json` cache key: the lane re-reads `cachedUsageUtilization` after
+  each read and merges it with the statusLine store per window. The raw
+  native response itself is still not retained.
 - Frontend suite: 1,734 passed. Frontend production build and secret scan passed.
 - Full Rust suite after the correction: 1,276 passed, 21 ignored.
 - The first native Neon review of `adf02dcc674b4b236cf29890d63a82c1ad9256a0`
@@ -86,7 +104,12 @@ The S8 follow-up for PR #58 fingerprints the reviewed reachable Rust
 sources and requires direct root bindings. A changed import, nested module
 or path replacement fails until reviewed. Regression fixtures cover new
 nested dependencies, path indirection and delegation through shared Rust
-code. The diagnostic policy improvement remains separate backlog.
+code. Since the live-lane update the rule is "manual commands plus the one
+reviewed scheduler entry": the verifier also audits that only
+`src-tauri/src/runtime.rs` calls into `claude_cli::refresh_native_blocking`
+from any src-tauri/src file, and still fails for direct Anthropic HTTP usage
+calls, credential file reads and unknown Claude modules. The diagnostic
+policy improvement remains separate backlog.
 
 ## v0.8.47 candidate
 
