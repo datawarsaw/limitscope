@@ -536,7 +536,9 @@ describe("S8 Claude registration boundary", () => {
     const doubleRuntime = (file) =>
       file === "src-tauri/src/runtime.rs"
         ? `${source(file)}\nfn extra() { let _ = crate::claude_cli::refresh_native_blocking(); }`
-        : source(file);
+        : file === "src-tauri/src/evil.rs"
+          ? ""
+          : source(file);
     const doubleIssues = auditClaudeCli(main, doubleRuntime, listSrcFiles);
     expect(doubleIssues.some((i) => i.includes("expected exactly 1") && i.includes("found 2"))).toBe(true);
     // The real tree: runtime.rs has exactly one call site, no other file

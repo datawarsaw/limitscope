@@ -414,9 +414,9 @@ const CLAUDE_S8_GRAPH = {
   ],
   claude_live: [
     ["claude_usage_cache", "7f1f92cb9f32fd6ad9ddf095b297e1ca3165268321f82a21f3e0f92e03822afe"],
-    ["claude_live", "9977d8d064779814b55dbdd078afd8fe8c3eeb93f8de52484ca416ce0738a00e"],
-    ["claude_live_lane", "e3ca9171a6b92495e8e53c871f56aa0414250a29502bad17a12bbfe8f1d33f2f"],
-    ["claude_live_runtime", "0537f769599a129ccca81101f61ba85021a5a075d0fd6b63476a5bc7e92e8116"],
+    ["claude_live", "bfb4efbb16eed203829fd7f246441130a589003afbe1686e6b6fd003c397306f"],
+    ["claude_live_lane", "d293445a9b101ac0437e8030466e6537e23e6656f2e9c4f9a68c81e60d856c80"],
+    ["claude_live_runtime", "43ef238defcf66f2dc64bf4304963e7e2f9369c4286e308946b4e5351bb7a628"],
   ],
 };
 

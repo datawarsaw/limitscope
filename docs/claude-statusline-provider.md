@@ -22,7 +22,7 @@ OAuth usage endpoint; this provider does not use it.
 * Opt-in: the dashboard card only DISPLAYS the command
   (`LimitScope.exe --claude-statusline-ingest`) and a chained variant for an
   existing `statusLine`. LimitScope never writes `~/.claude` settings.
-* No credential, network request, model call or private endpoint. The
+* No credential read, direct Anthropic HTTP request, model call or private endpoint. The
   cache-key read touches only `cachedUsageUtilization`; every other key is
   skipped by serde and never stored, logged or printed. `.credentials.json`
   is never opened. The historical private OAuth adapter stays forbidden

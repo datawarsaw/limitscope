@@ -767,13 +767,16 @@ impl ClaudeLiveEngine {
     /// startup, periodic 5-minute cycles and manual refreshes. Uses the ONE
     /// entry builder and never starts a native read.
     pub(crate) fn refresh_for_cycle_blocking(&self, switch_on: bool) -> (u64, ProviderUsageDto) {
+        let read_gen = self.generation();
         let now = self.now();
         let lane_active = switch_on && self.server_lane_enabled();
-        let stamps = self.sources.read_stamps();
         let sources = self.sources.read_sources(now);
         let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-        let read_gen = self.generation();
-        let dto = Self::apply_sources_locked(&mut state, sources, Some(stamps), lane_active, now, false);
+        // Do not advance `last_*_stamp` here: the cycle has not committed yet
+        // (it may still wait on sibling providers), so an uncommitted cycle
+        // read must never suppress the 5-second lane from publishing an update
+        // immediately.
+        let dto = Self::apply_sources_locked(&mut state, sources, None, lane_active, now, false);
         (read_gen, dto)
     }
 

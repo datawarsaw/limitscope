@@ -8,7 +8,24 @@
 
 ## Current status
 
-- 0.8.50 candidate — Rust owns tool switches. Qwen Token Plan, MiniMax Token
+- 0.8.51 candidate (2026-12-25) — Live Claude Code limits: Rust `RuntimeCore`
+  owns one `ClaudeLiveEngine` (injected clock, source reader, native reader)
+  that merges the passive statusLine store with the single `cachedUsageUtilization`
+  key of `%USERPROFILE%\.claude.json` and runs adaptive control-only `get_usage`
+  checks through the verified Windows `claude.exe` (5m active / 15m first idle
+  hour / 30m idle; <=10m at >=80%; 5m floor; 12/hr cap; 10/20/40/60m backoff
+  measured from last attempt; 60m retry when unavailable; one-shot reset+60s
+  and resume+60s reads). UI leads floating/summary surfaces with the 5-hour
+  window (weekly takeover at >=80% and higher than 5h), displays per-window
+  observation ages and honest live/backoff notes, and collapses secondary
+  Claude controls under More Claude options. S8 enforces exactly one reviewed
+  `refresh_native_blocking` call site in `runtime.rs` with recursive audit and
+  updated fingerprints. Local live check exercised the real engine against the
+  local `.claude.json` and 1 real control-only `get_usage` read; full
+  multi-provider live diagnostic and installer verification were not run.
+  See [release notes](../docs/release-notes-v0.8.51.md).
+
+- 0.8.50 (released on `main`, `679a3c8`) — Rust owns tool switches. Qwen Token Plan, MiniMax Token
   Plan and Z.ai default off. Tools consolidates setup and Codex re-login.
   Includes rolling reset and alert fixes, idle render suppression and MIC-310.
   Fixture QA only for the UI. Live accounts and installation remain unverified.

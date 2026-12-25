@@ -29,7 +29,7 @@ AI coding tools keep usage limits in different apps and local credential stores.
 | OpenCode Go | Existing OpenCode or OpenCodex local credentials and OpenCode Go usage endpoint | Live | Reads the existing key; does not create or change it. |
 | Google Antigravity | Google quota endpoint using the existing local login; local plugin cache as fallback | Live-first, cached fallback | Cache age is surfaced; stale cache is not represented as live data. |
 | Grok (xAI) | Existing local Grok CLI or supported OpenCode credentials and xAI usage endpoint | Live | Refresh is cadence-limited and may serve a recent in-memory result. |
-| Claude Code | Local statusLine snapshot | Passive, with optional manual native quota read | Native reads require a trusted Claude Code executable on Windows. |
+| Claude Code | Local statusLine snapshot and `cachedUsageUtilization` key in `.claude.json`, refreshed on schedule via control-only CLI `get_usage` | Live (adaptive schedule) with passive statusLine merge | Reads only `cachedUsageUtilization` (never `.credentials.json`, tokens, or transcripts); no direct Anthropic HTTP and no prompt spend on automatic checks. Requires a verified Claude Code executable on Windows; route overrides fall back to passive statusLine only. |
 | Mistral | Mistral billing API with the local Vibe credential | Live | Shows Vibe and API budgets separately. |
 | Qwen Token Plan | Bailian CLI with an existing console login | CLI | Monthly quota for the international plan. |
 | MiniMax Token Plan | MiniMax subscription quota endpoint | Live | Uses the existing Coding Plan session or subscription key. |
