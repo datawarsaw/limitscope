@@ -124,7 +124,9 @@ fn server_zero_without_reset_is_not_started() {
 }
 
 #[test]
-fn not_started_yields_to_an_open_statusline_window() {
+fn not_started_from_newer_server_fetch_wins_over_statusline() {
+    // M15: the server fetch (NOW-30) is NEWER than the statusLine reading
+    // (NOW-60), so the not-started state wins.
     let outcome = merge_window(
         Some(sl_window(25.0, NOW + 3600, NOW - 60)),
         Some(sv_window(0.0, None)),
@@ -134,7 +136,24 @@ fn not_started_yields_to_an_open_statusline_window() {
     );
     assert_eq!(
         outcome,
-        MergeOutcome::Reading(merged(25.0, Some(NOW + 3600), NOW - 60, MergeSource::Statusline))
+        MergeOutcome::Reading(merged(0.0, None, NOW - 30, MergeSource::Server))
+    );
+}
+
+#[test]
+fn not_started_from_older_server_fetch_yields_to_newer_statusline() {
+    // M15: the statusLine reading (NOW-10) is NEWER than the server fetch
+    // (NOW-60), so the statusLine window wins.
+    let outcome = merge_window(
+        Some(sl_window(25.0, NOW + 3600, NOW - 10)),
+        Some(sv_window(0.0, None)),
+        NOW - 60,
+        None,
+        NOW,
+    );
+    assert_eq!(
+        outcome,
+        MergeOutcome::Reading(merged(25.0, Some(NOW + 3600), NOW - 10, MergeSource::Statusline))
     );
 }
 
@@ -422,5 +441,103 @@ fn unchanged_value_confirmed_by_newer_fetch_advances_both_windows() {
     assert_eq!(
         pair.seven_day,
         MergeOutcome::Reading(merged(30.0, Some(NOW + 86_400), NOW - 5, MergeSource::Server))
+    );
+}
+
+// ---------- M14: statusLine lower value never wins ----------
+
+#[test]
+fn statusline_lower_value_never_wins_same_window() {
+    // M14: the statusLine reading is newer (NOW-10 > NOW-60) but its value
+    // (40) is LOWER than the shown one (50). A lagging session replays old
+    // values; only the server may lower the shown value.
+    let outcome = merge_window(
+        Some(sl_window(40.0, NOW + 3600, NOW - 10)),
+        Some(sv_window(50.0, Some(NOW + 3600))),
+        NOW - 60,
+        Some(merged(50.0, Some(NOW + 3600), NOW - 120, MergeSource::Server)),
+        NOW,
+    );
+    // The shown value (50) is kept with its observation time.
+    let MergeOutcome::Reading(reading) = outcome else {
+        panic!("expected a reading");
+    };
+    assert_eq!(reading.used_percent, 50.0, "statusLine lower value must not win");
+}
+
+#[test]
+fn statusline_higher_value_wins_same_window() {
+    // M14 does not block genuine increases: a higher statusLine value with
+    // a later time wins normally.
+    let outcome = merge_window(
+        Some(sl_window(60.0, NOW + 3600, NOW - 10)),
+        Some(sv_window(50.0, Some(NOW + 3600))),
+        NOW - 60,
+        Some(merged(50.0, Some(NOW + 3600), NOW - 120, MergeSource::Server)),
+        NOW,
+    );
+    assert_eq!(
+        outcome,
+        MergeOutcome::Reading(merged(60.0, Some(NOW + 3600), NOW - 10, MergeSource::Statusline))
+    );
+}
+
+#[test]
+fn statusline_lower_without_previous_wins() {
+    // M14 applies only when there IS a shown value to protect. With no
+    // previous reading, the newer statusLine value wins normally.
+    let outcome = merge_window(
+        Some(sl_window(40.0, NOW + 3600, NOW - 10)),
+        Some(sv_window(50.0, Some(NOW + 3600))),
+        NOW - 60,
+        None,
+        NOW,
+    );
+    assert_eq!(
+        outcome,
+        MergeOutcome::Reading(merged(40.0, Some(NOW + 3600), NOW - 10, MergeSource::Statusline))
+    );
+}
+
+// ---------- M16: rounding baseline only for the same window ----------
+
+#[test]
+fn rounding_baseline_ignores_previous_from_different_window() {
+    // M16: the previous reading is from a DIFFERENT window (reset 5000s
+    // apart, beyond the 300s tolerance). Its value must not anchor the
+    // rounding comparison. The server's 49.5 vs statusLine's 50 is a genuine
+    // 0.5-point move from the statusLine value, not a rounding hold against
+    // the old window's 80%.
+    let outcome = merge_window(
+        Some(sl_window(50.0, NOW + 3600, NOW - 60)),
+        Some(sv_window(49.5, Some(NOW + 3600))),
+        NOW - 10,
+        // Previous is from a different window (reset 5000s away).
+        Some(merged(80.0, Some(NOW + 3600 + 5000), NOW - 120, MergeSource::Server)),
+        NOW,
+    );
+    // No rounding baseline from the different window: the server value wins.
+    assert_eq!(
+        outcome,
+        MergeOutcome::Reading(merged(49.5, Some(NOW + 3600), NOW - 10, MergeSource::Server))
+    );
+}
+
+#[test]
+fn rounding_baseline_applies_for_same_window_previous() {
+    // M16: the previous reading IS the same window (reset within 300s), so
+    // its value anchors the rounding comparison. A 0.5-point drop from the
+    // shown 50% is rounding.
+    let outcome = merge_window(
+        Some(sl_window(50.0, NOW + 3600, NOW - 60)),
+        Some(sv_window(49.5, Some(NOW + 3600 + 100))),
+        NOW - 10,
+        Some(merged(50.0, Some(NOW + 3600), NOW - 120, MergeSource::Server)),
+        NOW,
+    );
+    // Rounding hold: keep 50%, advance the time.
+    assert_eq!(
+        outcome,
+        MergeOutcome::Reading(merged(50.0, Some(NOW + 3600), NOW - 10, MergeSource::Server))
     );
 }

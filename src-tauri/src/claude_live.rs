@@ -20,19 +20,25 @@
 //! The rules, in priority order per window:
 //!
 //! 1. **Not started** (server only): the server reports 0% with no reset
-//!    stamp for the 5-hour window. This is a real state — the window has
-//!    not opened yet. It is shown as 0% without a reset, never fires
-//!    alerts and never counts as a reset.
+//!    stamp. This is a real state — the window has not opened yet. It is
+//!    shown as 0% without a reset, never fires alerts and never counts as
+//!    a reset. When the server fetch carrying it is NEWER than the
+//!    statusLine reading, it wins over that reading; an older not-started
+//!    yields to a newer statusLine window.
 //! 2. **Expired loses**: a window whose reset is past carries no current
 //!    information and is dropped.
 //! 3. **Same reset** (within `SAME_WINDOW_TOLERANCE_S`): the reading with
-//!    the later true observation time wins — including a genuinely lower
-//!    server value. A server value less than one point below the shown one
-//!    does not move it down (rounding). The reset identity stays stable so
-//!    threshold alerts do not re-arm from jitter. A statusLine replay (same
-//!    value, same reset) keeps its no-advance rule: its observation time
-//!    does not move. An unchanged value confirmed by a newer server fetch
-//!    IS a fresh observation and advances its time.
+//!    the later true observation time wins. Only the SERVER may lower the
+//!    shown value — a statusLine value lower than the shown one never wins,
+//!    even with a later time, because a lagging session replays old values.
+//!    A server value less than one point below the shown one does not move
+//!    it down (rounding), and the rounding baseline applies only when the
+//!    previous reading is the SAME window (reset within tolerance). The
+//!    reset identity stays stable so threshold alerts do not re-arm from
+//!    jitter. A statusLine replay (same value, same reset) keeps its
+//!    no-advance rule: its observation time does not move. An unchanged
+//!    value confirmed by a newer server fetch IS a fresh observation and
+//!    advances its time.
 //! 4. **Different resets, both open**: the server reading wins when its
 //!    true observation time is newer; the statusLine value is not blended
 //!    in. When the statusLine reading is newer it wins instead.
@@ -102,20 +108,24 @@ pub(crate) fn merge_window(
     // Rule 1: server not-started state (0% with no reset stamp). Only the
     // server can report this; the statusLine store never stores a
     // reset-less window. It is shown as 0% without a reset and never counts
-    // as a reset or an alert.
+    // as a reset or an alert. A not-started from a server fetch NEWER than
+    // the statusLine reading wins over it; an older not-started yields to
+    // a newer statusLine window.
     if let Some(server_window) = server {
         if server_window.resets_at.is_none() && server_window.used_percent == 0.0 {
-            // The not-started state yields to an open statusLine window for
-            // the same period: if the hook has delivered a real window with
-            // a reset, that is more specific information.
             if let Some(sl) = statusline {
-                return MergeOutcome::Reading(MergedWindow {
-                    used_percent: sl.used_percent,
-                    resets_at: Some(sl.resets_at),
-                    observed_at: sl.observed_at,
-                    source: MergeSource::Statusline,
-                });
+                if sl.observed_at >= server_observed_at {
+                    // The statusLine reading is at least as new: it wins.
+                    return MergeOutcome::Reading(MergedWindow {
+                        used_percent: sl.used_percent,
+                        resets_at: Some(sl.resets_at),
+                        observed_at: sl.observed_at,
+                        source: MergeSource::Statusline,
+                    });
+                }
             }
+            // The server fetch is newer (or there is no statusLine reading):
+            // the not-started state wins.
             return MergeOutcome::Reading(MergedWindow {
                 used_percent: 0.0,
                 resets_at: None,
@@ -154,7 +164,7 @@ pub(crate) fn merge_window(
 
 /// Both sources describe the same window (resets within tolerance). The
 /// reading with the later true observation time wins; the reset identity
-/// stays stable.
+/// stays stable. Only the server may lower the shown value.
 fn merge_same_window(
     sl: WindowReading,
     sv: CacheWindow,
@@ -170,13 +180,22 @@ fn merge_same_window(
         .and_then(|p| p.resets_at)
         .filter(|r| (r - server_resets).abs() <= SAME_WINDOW_TOLERANCE_S)
         .unwrap_or(server_resets);
+    // The rounding baseline applies ONLY when the previous reading is the
+    // same window (reset within tolerance). A previous reading from a
+    // different window must not anchor the rounding comparison.
+    let rounding_baseline = previous
+        .filter(|p| {
+            p.resets_at
+                .is_some_and(|r| (r - server_resets).abs() <= SAME_WINDOW_TOLERANCE_S)
+        })
+        .map(|p| p.used_percent);
 
     if server_observed_at > sl.observed_at {
         // The server fetched more recently than the hook delivered. Its
         // value wins — including a genuinely lower one, since usage can be
         // corrected down — unless the drop from the shown value is within
         // rounding tolerance.
-        if let Some(shown) = previous.map(|p| p.used_percent) {
+        if let Some(shown) = rounding_baseline {
             if sv.used_percent < shown
                 && (shown - sv.used_percent) < ROUNDING_TOLERANCE_POINTS
             {
@@ -201,7 +220,21 @@ fn merge_same_window(
     } else {
         // The statusLine reading is at least as new. Its own no-advance
         // rule is already encoded in `sl.observed_at`: a replay keeps the
-        // old time.
+        // old time. But a statusLine value LOWER than the shown one never
+        // wins — a lagging session replays old values. Only the server may
+        // lower the shown value.
+        if let Some(shown) = rounding_baseline {
+            if sl.used_percent < shown {
+                // Keep the shown value and its observation time; the lower
+                // statusLine replay is not new information.
+                return MergeOutcome::Reading(MergedWindow {
+                    used_percent: shown,
+                    resets_at: Some(canonical_resets),
+                    observed_at: previous.map(|p| p.observed_at).unwrap_or(sl.observed_at),
+                    source: previous.map(|p| p.source).unwrap_or(MergeSource::Statusline),
+                });
+            }
+        }
         MergeOutcome::Reading(MergedWindow {
             used_percent: sl.used_percent,
             resets_at: Some(canonical_resets),
