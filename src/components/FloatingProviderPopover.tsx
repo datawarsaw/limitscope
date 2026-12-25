@@ -11,7 +11,9 @@ import { formatCountdown } from "../lib/format";
 import { claudeTimesNote } from "../lib/v03Integration";
 import type { FloatingQuotaItem } from "../lib/floatingQuota";
 import {
+  DETAIL_CARD_WIDTH,
   FLOATING_QUOTA_PERSPECTIVE,
+  detailCardWidth,
   floatingDetailRowLabel,
 } from "../lib/floatingQuota";
 import { isCodexProviderId } from "../lib/providerIds";
@@ -239,11 +241,20 @@ export function FloatingProviderPopover({
     { id: item.providerId, resetCredits: item.resetCredits },
     now.getTime(),
   );
+  // Antigravity's card is wider than the shared 300px so its four family
+  // rows each read on one line; every other card keeps the shared width.
+  // The class drives the CSS width (min(344px, 100%)) and the one-line rows;
+  // the alignment clamp in FloatingQuotaBar uses the same detailCardWidth.
+  const isWide = detailCardWidth(item.providerId) > DETAIL_CARD_WIDTH;
 
   return (
     <div
       ref={ref}
-      className={"fq-popover" + (exiting ? " is-exiting" : "")}
+      className={
+        "fq-popover" +
+        (isWide ? " is-wide" : "") +
+        (exiting ? " is-exiting" : "")
+      }
       data-tauri-drag-region="false"
       data-provider={item.providerId}
       role="dialog"

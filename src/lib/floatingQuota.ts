@@ -246,6 +246,12 @@ export function floatingBarWidth(
 export const DOCK_HEIGHT = 16;
 /** The resting meters keep the revealed bar's 3px meter height. */
 export const DOCK_METER_HEIGHT = 3;
+/** The resting meters' top offset in the 16px strip (floating.css pins it). */
+export const DOCK_METER_TOP = 6;
+/** The resting dock's use-first flame edge, in logical px. */
+export const DOCK_FLAME_SIZE = 10;
+/** Gap between the flame's right edge and its meter's left edge. */
+export const DOCK_FLAME_METER_GAP = 4;
 
 /** One meter's horizontal extent, in logical px from the window's left edge. */
 export type MeterRect = { left: number; width: number };
@@ -385,6 +391,46 @@ export function dockWalletDotRect(
   };
 }
 
+/** The resting dock's use-first flame rect, in logical px from the strip's
+ * top-left corner. */
+export type DockFlameRect = {
+  left: number;
+  top: number;
+  width: number;
+  height: number;
+};
+
+/**
+ * The resting dock's use-first flame position for the meter at
+ * `winnerIndex`: the same violet flame the revealed bar shows next to the
+ * winner's percentage, placed in the empty space LEFT of the winner's
+ * meter — its right edge 4px left of the meter's left edge, vertically
+ * centred on the 3px meter (the meter's centre is y=7.5 in the 16px strip,
+ * so the 10px flame's top is 2.5). Pure geometry over the same constants
+ * as dockMeterRects; null when the index names no meter.
+ *
+ * The space left of every meter is at least the meter inset (40px, or 28px
+ * from seven providers on) minus the previous meter's right pad, so the
+ * flame never collides with a separator, a neighbouring meter, or the
+ * wallet dot at any production provider count — pinned by the geometry
+ * tests in floatingQuota.test.ts.
+ */
+export function dockUseFirstFlameRect(
+  providerCount: number,
+  winnerIndex: number,
+  hasWallet = false,
+): DockFlameRect | null {
+  const meter = dockMeterRects(providerCount, hasWallet)[winnerIndex];
+  if (!meter) return null;
+  const meterCentreY = DOCK_METER_TOP + DOCK_METER_HEIGHT / 2;
+  return {
+    left: meter.left - DOCK_FLAME_METER_GAP - DOCK_FLAME_SIZE,
+    top: meterCentreY - DOCK_FLAME_SIZE / 2,
+    width: DOCK_FLAME_SIZE,
+    height: DOCK_FLAME_SIZE,
+  };
+}
+
 /** Extra logical height while the shared detail card or menu is open. For
  * the detail card the caller passes the rendered card height when known: the
  * window reserves exactly the card plus its frame (8px flex gap above the
@@ -427,6 +473,36 @@ export function clampPopoverAlign(
 ): number {
   const maxLeft = Math.max(0, shellWidth - cardWidth);
   return Math.min(Math.max(0, segmentOffsetLeft), maxLeft);
+}
+
+/**
+ * The shared detail card width, in logical px. Every card stays at this
+ * width except Antigravity's (below). Mirrors .fq-popover's
+ * min(300px, 100%) in floating.css.
+ */
+export const DETAIL_CARD_WIDTH = 300;
+
+/**
+ * Antigravity's detail card width, in logical px. Its four family rows
+ * (Gemini Weekly, Gemini, Claude Weekly, Claude) must each read on ONE
+ * line — "100% remaining · resets in 23h 59m" next to the label — which
+ * needs about 344px in Segoe UI Variable and in the fallback font; the
+ * shared 300px card leaves the value line only ~174px and it wraps.
+ * Mirrors .fq-popover.is-wide's min(344px, 100%) in floating.css.
+ */
+export const ANTIGRAVITY_DETAIL_CARD_WIDTH = 344;
+
+/**
+ * The detail card's real width for a provider. The alignment clamp
+ * (clampPopoverAlign) and the card's own CSS width must agree, so the card
+ * never leaves the window at the right edge; when the window is narrower
+ * than the card, the CSS min(…, 100%) shrinks it and the rows wrap
+ * normally as the fallback.
+ */
+export function detailCardWidth(providerId: string): number {
+  return baseProviderId(providerId) === "antigravity"
+    ? ANTIGRAVITY_DETAIL_CARD_WIDTH
+    : DETAIL_CARD_WIDTH;
 }
 
 /** Click pins the shared detail card open. It never navigates by itself. */

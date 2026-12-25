@@ -393,6 +393,42 @@ describe("FloatingQuotaBar shared detail card", () => {
       "is-exiting",
     );
   });
+
+  it("widens only Antigravity's card so its family rows read on one line", async () => {
+    const antigravity = item({
+      providerId: "antigravity",
+      name: "Google Antigravity",
+      windows: [
+        { label: "Gemini Weekly", usedPercent: 50, resetAt: RESET_AT },
+        { label: "Gemini", usedPercent: 30, resetAt: RESET_AT },
+        { label: "Claude Weekly", usedPercent: 60, resetAt: RESET_AT },
+        { label: "Claude", usedPercent: 20, resetAt: RESET_AT },
+      ],
+    });
+    const props = await renderBar({
+      items: [HEALTHY, antigravity],
+      detailId: "antigravity",
+    });
+    // The wide card carries the is-wide class that floating.css sizes at
+    // min(344px, 100%) with one-line quota rows.
+    expect(container.querySelector(".fq-popover")!.className).toContain(
+      "is-wide",
+    );
+
+    // Switching to a 300px card drops the class in the same commit, so the
+    // alignment clamp (which uses the real width) never leaves a wide card
+    // hanging off the right edge mid-switch.
+    await renderBar({ ...props, detailId: "zai" });
+    expect(container.querySelector(".fq-popover")!.className).not.toContain(
+      "is-wide",
+    );
+
+    // …and back again.
+    await renderBar({ ...props, detailId: "antigravity" });
+    expect(container.querySelector(".fq-popover")!.className).toContain(
+      "is-wide",
+    );
+  });
 });
 
 describe("FloatingQuotaBar provider switch color", () => {

@@ -2,6 +2,7 @@ import type { CSSProperties } from "react";
 import {
   dockMeterRects,
   dockSeparatorLefts,
+  dockUseFirstFlameRect,
   dockWalletDotRect,
   FLOATING_QUOTA_PERSPECTIVE,
   floatingWalletSlotLabel,
@@ -9,10 +10,12 @@ import {
   type FloatingWalletItem,
   type FloatingQuotaItem,
 } from "../lib/floatingQuota";
+import type { UseFirstResult } from "../lib/useFirst";
 import {
   floatingQuotaPresentation,
   quotaColorLevel,
 } from "../lib/quotaPresentation";
+import { UseFirstFlame } from "./FloatingProviderItem";
 
 /**
  * The resting dock's meter strip: the production meters, and nothing else.
@@ -39,21 +42,38 @@ import {
  * A wallet adds one status DOT in the revealed bar's own wallet slot. A
  * wallet is an absolute money balance, not a quota window, so it never gets
  * a meter, a fill, or a percentage here — only presence and health.
+ *
+ * The "use first" winner carries the same violet flame the revealed bar
+ * shows next to its percentage, in the empty space left of its meter. The
+ * winner comes from the one useUseFirst result the window computed, passed
+ * down — never recomputed here. The flame is decorative (aria-hidden); the
+ * winner's meter speaks ", use first" in its progressbar label.
  */
 export function FloatingDockStrip({
   items,
   wallets = [],
+  useFirst = null,
   exiting,
 }: {
   items: FloatingQuotaItem[];
   /** The revealed bar carries a wallet slot after the providers. */
   wallets?: FloatingWalletItem[];
+  /** The current "use first" winner, or null when no pool qualifies. */
+  useFirst?: UseFirstResult | null;
   exiting: boolean;
 }) {
   const hasWallet = wallets.length > 0;
   const rects = dockMeterRects(items.length, hasWallet);
   const separators = dockSeparatorLefts(items.length, hasWallet);
   const walletDot = dockWalletDotRect(items.length, hasWallet);
+  // One winner source: the useUseFirst result the window already computed.
+  const winnerIndex = useFirst
+    ? items.findIndex((item) => item.providerId === useFirst.accountId)
+    : -1;
+  const flame =
+    winnerIndex >= 0
+      ? dockUseFirstFlameRect(items.length, winnerIndex, hasWallet)
+      : null;
   // The bar carries ONE shared wallet slot, whatever the number of wallets
   // the runtime reports. The resting dot is that same slot, so it states the
   // most consequential state among the wallets it covers and speaks the same
@@ -80,13 +100,14 @@ export function FloatingDockStrip({
           FLOATING_QUOTA_PERSPECTIVE,
         );
         const rect = rects[index];
+        const isWinner = index === winnerIndex;
         return (
           <span
             key={item.providerId}
             className="fq-meter fq-dock-meter"
             data-quota={quotaColorLevel(presentation)}
             role="progressbar"
-            aria-label={`${item.name} quota · ${presentation.ariaLabel}`}
+            aria-label={`${item.name} quota · ${presentation.ariaLabel}${isWinner ? ", use first" : ""}`}
             aria-valuemin={0}
             aria-valuemax={100}
             aria-valuenow={presentation.meterAriaValueNow ?? undefined}
@@ -100,6 +121,15 @@ export function FloatingDockStrip({
           </span>
         );
       })}
+      {flame ? (
+        <span
+          className="fq-dock-flame"
+          aria-hidden="true"
+          style={{ left: flame.left, top: flame.top } as CSSProperties}
+        >
+          <UseFirstFlame />
+        </span>
+      ) : null}
       {walletDot && walletState ? (
         <span
           className="fq-dock-wallet-dot"

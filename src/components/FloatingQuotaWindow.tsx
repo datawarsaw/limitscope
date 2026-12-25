@@ -517,6 +517,7 @@ export function FloatingQuotaWindow() {
           <FloatingDockStrip
             items={items}
             wallets={walletItems}
+            useFirst={useFirst}
             exiting={stripExiting}
           />
         ) : null

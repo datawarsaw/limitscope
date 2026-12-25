@@ -561,6 +561,33 @@ html[data-window="floating"] body {
   pointer-events: none;
 }
 
+/* Antigravity's detail card is wider than the shared 300px: its four family
+   rows (Gemini Weekly, Gemini, Claude Weekly, Claude) must each read on ONE
+   line — "100% remaining · resets in 23h 59m" next to the label — which
+   needs about 344px in Segoe UI Variable and in the fallback font. The
+   width mirrors ANTIGRAVITY_DETAIL_CARD_WIDTH in floatingQuota.ts, which
+   the alignment clamp uses, so the card never leaves the window at the
+   right edge. Every other card keeps min(300px, 100%). */
+.fq-popover.is-wide {
+  width: min(344px, 100%);
+  container-type: inline-size;
+}
+
+/* The wide card's quota rows stay on one line… */
+.fq-popover.is-wide .fq-window-line {
+  white-space: nowrap;
+}
+
+/* …unless the window is narrower than the card: min(…, 100%) has shrunk
+   the card, and wrapping is the fallback — never an overflow. Container
+   size queries measure the CONTENT box, so the threshold is the full
+   card's content width: 344px − 2×1px border − 2×14px padding = 314px. */
+@container (max-width: 313.98px) {
+  .fq-popover.is-wide .fq-window-line {
+    white-space: normal;
+  }
+}
+
 /* Card content re-keys per provider: a switch crossfades the readouts while
    the card itself glides to the next segment — continuity without springs.
    The re-keyed card is also the semantic color's owner: a new provider
@@ -1233,6 +1260,24 @@ html[data-window="floating"] body {
 
 .fq-dock-wallet-dot[data-state="unavailable"] {
   background: var(--text-faint);
+}
+
+/* The resting dock's use-first flame: the same violet flame the revealed
+   bar shows next to the winner's percentage, in the empty space left of
+   the winner's meter (position computed by dockUseFirstFlameRect in
+   floatingQuota.ts). Decorative only — aria-hidden, pointer-events none,
+   no animation of its own: it fades with the strip on reveal. */
+.fq-dock-flame {
+  position: absolute;
+  width: 10px;
+  height: 10px;
+  pointer-events: none;
+  color: var(--use-first);
+}
+
+.fq-dock-flame .fq-use-first-flame {
+  width: 10px;
+  height: 10px;
 }
 
 /* Resting: the pill stays mounted for state continuity but must not paint,

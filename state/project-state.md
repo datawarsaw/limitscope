@@ -8,6 +8,36 @@
 
 ## Current status
 
+- 0.8.54 candidate — Use-first flame on the resting bar, one-line
+  Antigravity card. (1) Resting dock flame: when the bar is docked to the
+  top edge and resting, the use-first winner carries the same violet flame
+  (#A78BFA, `UseFirstFlame`) at 10px in the empty space left of its meter —
+  right edge 4px left of the meter's left edge, vertically centred on the
+  3px meter (top 2.5px in the 16px strip). Position is the pure helper
+  `dockUseFirstFlameRect` next to `dockMeterRects` in
+  `src/lib/floatingQuota.ts`; the winner comes from the one `useUseFirst`
+  result `FloatingQuotaWindow` already computes, passed down to
+  `FloatingDockStrip` (never recomputed). Meters, separators, wallet dot,
+  16px height and drag region are pixel-identical; the flame is aria-hidden,
+  pointer-events none, fades with the strip on reveal, no animation of its
+  own; the winner's progressbar aria-label gains ", use first". Geometry
+  tests pin no collision with separators, meters or the wallet dot at
+  1, 6, 7 and 9 providers, with and without a wallet (28px inset from 7
+  providers on). (2) Antigravity detail card widened to 344px
+  (`ANTIGRAVITY_DETAIL_CARD_WIDTH`, `detailCardWidth` in floatingQuota.ts;
+  every other card stays at `DETAIL_CARD_WIDTH` 300px) so its four family
+  rows (Gemini Weekly, Gemini, Claude Weekly, Claude) each read on ONE line
+  ("100% remaining · resets in 23h 59m") with `white-space: nowrap` on
+  `.fq-popover.is-wide .fq-window-line`; when the window is narrower than
+  the card, `min(344px, 100%)` shrinks it and an `@container` fallback
+  restores normal wrapping. The alignment clamp in `FloatingQuotaBar` now
+  uses `detailCardWidth(activeId)` instead of a fixed 300px, so the wide
+  card never leaves the window at the right edge; the ResizeObserver card
+  height measurement follows the width change. Version surfaces bumped to
+  0.8.54 (package.json, package-lock.json, tauri.conf.json, Cargo.toml,
+  Cargo.lock — Rust version only). See
+  [release notes](../docs/release-notes-v0.8.54.md).
+
 - 0.8.53 candidate — Use-first flame: at most one account on the floating
   bar carries a small violet flame (#A78BFA) next to its percentage, marking
   the subscription to burn down first because quota is left and its weekly

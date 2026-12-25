@@ -3,14 +3,22 @@ import { describe, expect, it } from "vitest";
 import type { ApiWallet, LimitWindow, ProviderUsage } from "../types";
 import { grokBotFor } from "./grokBot";
 import {
+  ANTIGRAVITY_DETAIL_CARD_WIDTH,
+  API_WALLETS_DETAIL_ID,
+  DETAIL_CARD_WIDTH,
+  DOCK_FLAME_METER_GAP,
+  DOCK_FLAME_SIZE,
   DOCK_HEIGHT,
   DOCK_METER_HEIGHT,
+  DOCK_METER_TOP,
   DOCK_WALLET_DOT_RADIUS,
   FLOATING_WINDOW_HEIGHT,
   WALLET_SLOT_WIDTH,
   clampPopoverAlign,
+  detailCardWidth,
   dockMeterRects,
   dockSeparatorLefts,
+  dockUseFirstFlameRect,
   dockWalletDotRect,
   floatingBarWidth,
   floatingClickAction,
@@ -994,6 +1002,38 @@ describe("floating bar geometry", () => {
     expect(clampPopoverAlign(400, 0, 300)).toBe(0);
   });
 
+  it("clamps the wide Antigravity card with its real width, not the shared 300px", () => {
+    // The clamp must use the card's real width, so the wide card never
+    // leaves the window at the right edge.
+    expect(clampPopoverAlign(400, 520, ANTIGRAVITY_DETAIL_CARD_WIDTH)).toBe(
+      520 - ANTIGRAVITY_DETAIL_CARD_WIDTH,
+    );
+    expect(clampPopoverAlign(140, 520, ANTIGRAVITY_DETAIL_CARD_WIDTH)).toBe(140);
+    // A window narrower than the card keeps the card at 0 (the CSS
+    // min(…, 100%) shrinks it and the rows wrap as the fallback).
+    expect(clampPopoverAlign(400, 300, ANTIGRAVITY_DETAIL_CARD_WIDTH)).toBe(0);
+    expect(clampPopoverAlign(0, 0, ANTIGRAVITY_DETAIL_CARD_WIDTH)).toBe(0);
+  });
+
+  it("gives Antigravity the wide card and every other surface the shared 300px", () => {
+    expect(DETAIL_CARD_WIDTH).toBe(300);
+    expect(ANTIGRAVITY_DETAIL_CARD_WIDTH).toBe(344);
+    expect(detailCardWidth("antigravity")).toBe(ANTIGRAVITY_DETAIL_CARD_WIDTH);
+    // Account-scoped ids resolve to their base provider.
+    expect(detailCardWidth("antigravity:second")).toBe(ANTIGRAVITY_DETAIL_CARD_WIDTH);
+    for (const id of [
+      "openai-codex",
+      "openai-codex:secondary",
+      "claude-code",
+      "grok",
+      "zai",
+      "mistral",
+      API_WALLETS_DETAIL_ID,
+    ]) {
+      expect(detailCardWidth(id)).toBe(DETAIL_CARD_WIDTH);
+    }
+  });
+
   it("seeds the native floating window with the collapsed geometry", () => {
     const config = JSON.parse(
       readFileSync(
@@ -1086,6 +1126,76 @@ describe("resting dock geometry", () => {
     // bar draws its own divider at (63 − 40 → 23 first item, etc.).
     expect(dockSeparatorLefts(5)).toEqual([137, 251, 365, 479]);
     expect(dockSeparatorLefts(1)).toEqual([]);
+  });
+});
+
+describe("resting dock use-first flame geometry", () => {
+  it("sits 4px left of the winner's meter, centred on the 3px meter", () => {
+    // Five providers at 600px: the first meter starts at x=63 (pinned above).
+    const flame = dockUseFirstFlameRect(5, 0)!;
+    expect(flame).not.toBeNull();
+    expect(flame.width).toBe(DOCK_FLAME_SIZE);
+    expect(flame.height).toBe(DOCK_FLAME_SIZE);
+    expect(DOCK_FLAME_SIZE).toBe(10);
+    expect(DOCK_FLAME_METER_GAP).toBe(4);
+    // Right edge exactly 4px left of the meter's left edge.
+    expect(flame.left + flame.width).toBe(63 - DOCK_FLAME_METER_GAP);
+    // Vertically centred on the 3px meter: meter centre y = 6 + 1.5 = 7.5.
+    expect(DOCK_METER_TOP + DOCK_METER_HEIGHT / 2).toBe(7.5);
+    expect(flame.top).toBe(7.5 - DOCK_FLAME_SIZE / 2);
+    expect(flame.top).toBe(2.5);
+  });
+
+  it("returns null when the winner index names no meter", () => {
+    expect(dockUseFirstFlameRect(3, 3)).toBeNull();
+    expect(dockUseFirstFlameRect(3, -1)).toBeNull();
+    // providerCount 0 clamps to one degenerate meter exactly like
+    // dockMeterRects(0) does; the strip never renders a flame then anyway
+    // (no item can be the winner).
+    expect(dockUseFirstFlameRect(0, 1)).toBeNull();
+  });
+
+  it("never collides with a separator, meter, or wallet dot at any production count", () => {
+    // The counts that squeeze the layout: 1 (widest segments), 6 (last
+    // full-inset count), 7 and 9 (the smaller 28px inset, 9 also stacks the
+    // revealed bar) — each with and without a wallet.
+    for (const count of [1, 6, 7, 9]) {
+      for (const hasWallet of [false, true]) {
+        const width = floatingBarWidth(count, hasWallet);
+        const meters = dockMeterRects(count, hasWallet);
+        const separators = dockSeparatorLefts(count, hasWallet);
+        const dot = dockWalletDotRect(count, hasWallet);
+        for (let winner = 0; winner < count; winner += 1) {
+          const flame = dockUseFirstFlameRect(count, winner, hasWallet)!;
+          expect(flame).not.toBeNull();
+          const right = flame.left + flame.width;
+          // Inside the strip, horizontally and vertically.
+          expect(flame.left).toBeGreaterThanOrEqual(0);
+          expect(right).toBeLessThanOrEqual(width);
+          expect(flame.top).toBeGreaterThanOrEqual(0);
+          expect(flame.top + flame.height).toBeLessThanOrEqual(DOCK_HEIGHT);
+          // Right edge exactly 4px left of its own meter.
+          expect(right).toBe(meters[winner].left - DOCK_FLAME_METER_GAP);
+          // No overlap with any separator (1px wide, y 5–10 vs flame 2.5–12.5).
+          for (const sep of separators) {
+            expect(right <= sep || flame.left >= sep + 1).toBe(true);
+          }
+          // No overlap with any other meter (y 6–9 vs flame 2.5–12.5).
+          meters.forEach((meter, index) => {
+            if (index === winner) return;
+            expect(
+              right <= meter.left || flame.left >= meter.left + meter.width,
+            ).toBe(true);
+          });
+          // No overlap with the wallet dot (y 6–10 vs flame 2.5–12.5).
+          if (dot) {
+            expect(
+              right <= dot.left || flame.left >= dot.left + dot.width,
+            ).toBe(true);
+          }
+        }
+      }
+    }
   });
 });
 

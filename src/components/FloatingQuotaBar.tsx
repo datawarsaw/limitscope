@@ -6,15 +6,13 @@ import type { SmartDockGesture } from "../lib/smartDocking";
 import {
   API_WALLETS_DETAIL_ID,
   clampPopoverAlign,
+  detailCardWidth,
   floatingClickAction,
 } from "../lib/floatingQuota";
 import { FloatingProviderItem } from "./FloatingProviderItem";
 import { FloatingProviderPopover } from "./FloatingProviderPopover";
 import { FloatingWalletsPopover } from "./FloatingWalletsPopover";
 import { FloatingWalletSlot } from "./FloatingWalletSlot";
-
-/** One card width for hover previews and pinned clicks alike. */
-const POPOVER_WIDTH = 300;
 
 /** Where the active-provider selector sits inside the pill. */
 type SelectorSpot = { left: number; width: number; shown: boolean };
@@ -153,8 +151,11 @@ export function FloatingQuotaBar({
     const itemRect = item.getBoundingClientRect();
     const left = itemRect.left - shellRect.left - shell.clientLeft;
     const width = itemRect.width;
+    // The clamp uses the REAL width of the card being opened (Antigravity's
+    // card is wider than the shared 300px), so the card never leaves the
+    // window at the right edge.
     setAlign(
-      clampPopoverAlign(item.offsetLeft, shell.clientWidth, POPOVER_WIDTH),
+      clampPopoverAlign(item.offsetLeft, shell.clientWidth, detailCardWidth(activeId)),
     );
     const current = selectorRef.current;
     if (!current.shown) {
