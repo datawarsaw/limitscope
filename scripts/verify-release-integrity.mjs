@@ -80,7 +80,11 @@
  *                            protocol and does not reference the dev origin.
  *   S7 providers-registered  The five canonical providers (codex, zai,
  *                            opencode-go, antigravity, grok) are registered.
- *   S8 claude-absent         No experimental Claude registration is present.
+ *   S8 claude-absent         No unreviewed Claude registration is present:
+ *                           only the passive statusLine module, the two
+ *                           manual CLI commands, the reviewed live-lane
+ *                           modules, and the ONE reviewed scheduler entry
+ *                           into the native reader are permitted.
  *   R1 release-exists        Companion release v<version> exists, is not draft
  *                            or prerelease, and is the live latest release.
  *                            With --rc: the release must instead BE a
@@ -120,7 +124,7 @@
  */
 
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
@@ -366,38 +370,66 @@ export function extractProviderStatus(mainRs) {
     if (!text.includes(`${provider}::get_${provider}_usage`)) missingHandlers.push(provider);
   }
   // The provider boundary still forbids private Claude adapters. The CLI
-  // module is allowed only at its two reviewed, explicitly manual commands.
+  // module is allowed at its two reviewed, explicitly manual commands; the
+  // live-lane modules are allowed as plain declarations (their only native
+  // call site is audited separately in auditClaudeCli).
   const cliCommands = new Set(["refresh_claude_usage", "refresh_claude_native_quota"]);
+  const allowedModules = new Set([
+    "claude_statusline",
+    "claude_cli",
+    "claude_usage_cache",
+    "claude_live",
+    "claude_live_lane",
+    "claude_live_runtime",
+  ]);
   const modules = [...text.matchAll(/\bmod\s+(claude\w*)\b(\s*;)?/g)];
   const paths = [...text.matchAll(/\b(claude\w*)\s*::\s*(\w*)/g)];
   const claudeRegistered =
     modules.some(([, name, declaration]) =>
-      name !== "claude_statusline" && (name !== "claude_cli" || !declaration)) ||
+      !allowedModules.has(name) || (name === "claude_cli" && !declaration)) ||
     paths.some(([, name, command]) =>
-      name !== "claude_statusline" && (name !== "claude_cli" || !cliCommands.has(command))) ||
+      !allowedModules.has(name) || (name === "claude_cli" && !cliCommands.has(command))) ||
     /\buse\s+(?:crate::)?claude_cli\b|#\[path[^\]]*\]\s*mod\s+claude_cli\b/.test(text);
   return { missingMods, missingHandlers, claudeRegistered };
 }
 
 // Closed first-party source graph for S8. claude_cli -> native -> windows
 // loops back to claude_cli and calls claude_statusline::data_dir. The passive
-// module also uses durable_file. Fingerprint complete files so new Rust
-// module declarations, imports, macros, and delegation need a reviewed graph
-// update. The verifier never attempts to parse or expand arbitrary Rust.
+// module also uses durable_file. The live lane adds claude_usage_cache (the
+// one approved .claude.json key), claude_live (pure merge), claude_live_lane
+// (scheduling policy) and claude_live_runtime (runtime glue); the runtime
+// entry point calls into claude_cli::refresh_native_blocking from exactly one
+// reviewed call site. Fingerprint complete files so new Rust module
+// declarations, imports, macros, and delegation need a reviewed graph update.
+// The verifier never attempts to parse or expand arbitrary Rust.
 const CLAUDE_S8_GRAPH = {
   claude_cli: [
-    ["claude_cli", "aaf447aef216a5960dd611af67d5709da0791a74e76f75d833631946d882e5e4"],
-    ["claude_native", "121f041a1395f0c62492abf5e450ae0d884988f425bc64543d3dcea989d7581f"],
+    ["claude_cli", "e9c251d88141019971dba45d3542ec1565bd792083250d8f1f19adf537a97444"],
+    ["claude_native", "f78dcd0fa117803072467f93ef446af2c1f30f8f12289347447fad72f8203810"],
     ["claude_native_windows", "fd2f3bf3418bd6faec7621241c31d72bd53900a7af17e2f7d7fd9080b5a1b6f5"],
   ],
   claude_statusline: [
     ["claude_statusline", "97e473bb0da47c5486c86f44f193d3328df34243c59befcbd821ee128cbca8c9"],
     ["durable_file", "cc0e0a26d9f9e1de43ea7c5789419d34cd9b69d90d835bbc068c3744847ec5c1"],
   ],
+  claude_live: [
+    ["claude_usage_cache", "7f1f92cb9f32fd6ad9ddf095b297e1ca3165268321f82a21f3e0f92e03822afe"],
+    ["claude_live", "9977d8d064779814b55dbdd078afd8fe8c3eeb93f8de52484ca416ce0738a00e"],
+    ["claude_live_lane", "e3ca9171a6b92495e8e53c871f56aa0414250a29502bad17a12bbfe8f1d33f2f"],
+    ["claude_live_runtime", "0537f769599a129ccca81101f61ba85021a5a075d0fd6b63476a5bc7e92e8116"],
+  ],
 };
 
+/// The one reviewed runtime entry point that may call into the native
+/// Claude reader. Every other src-tauri/src file must not reference it.
+const CLAUDE_NATIVE_ENTRY_POINT = "runtime.rs";
+/// PR18: flag ANY mention of refresh_native_blocking — direct path, `use`
+/// import, or alias — outside claude_cli.rs and the one entry point.
+const CLAUDE_NATIVE_CALL_PATTERN = /refresh_native_blocking/;
+const CLAUDE_NATIVE_USE_PATTERN = /use\s+(?:crate::)?claude_cli::[^;]*refresh_native_blocking|use\s+(?:crate::)?claude_cli::\{[^}]*refresh_native_blocking/;
+
 /** Audit the pinned source graph and reject unreviewed module indirection. */
-export function auditClaudeCli(mainRs, readAtTree) {
+export function auditClaudeCli(mainRs, readAtTree, listSrcFiles = null) {
   const main = mainRs.replace(/\/\*[\s\S]*?\*\//g, " ").replace(/\/\/[^\n]*/g, " ");
   const modulePrelude = main.match(/^\s*(?:#!\[[^\n]*\]\s*|(?:#\[[^\n]*\]\s*)*mod\s+\w+\s*;\s*)*/)[0];
   const declarations = (name) => [...main.matchAll(new RegExp(`\\bmod\\s+(?:r#)?${name}\\b\\s*(;)?`, "g"))];
@@ -409,12 +441,15 @@ export function auditClaudeCli(mainRs, readAtTree) {
   };
   const cli = /\bclaude_cli\b/.test(main);
   const passive = /\bclaude_statusline\b/.test(main);
+  const live = /\bclaude_live\b|\bclaude_usage_cache\b|\bclaude_live_lane\b|\bclaude_live_runtime\b/.test(main);
   const bindings = [...(cli ? ["claude_cli"] : []),
-    ...(cli || passive ? ["claude_statusline", "durable_file"] : [])];
+    ...(cli || passive ? ["claude_statusline", "durable_file"] : []),
+    ...(live ? ["claude_usage_cache", "claude_live", "claude_live_lane", "claude_live_runtime"] : [])];
   const issues = bindings.filter((name) => !hasDirectBinding(name))
     .map((name) => `unreviewed Claude module binding in main.rs: ${name}`);
   const files = [...(cli ? CLAUDE_S8_GRAPH.claude_cli : []),
-    ...(cli || passive ? CLAUDE_S8_GRAPH.claude_statusline : [])];
+    ...(cli || passive ? CLAUDE_S8_GRAPH.claude_statusline : []),
+    ...(live ? CLAUDE_S8_GRAPH.claude_live : [])];
   for (const [module, expected] of files) {
     const file = `src-tauri/src/${module}.rs`;
     const source = readAtTree(file);
@@ -422,6 +457,36 @@ export function auditClaudeCli(mainRs, readAtTree) {
       issues.push(`missing Claude source ${file}`);
     } else if (createHash("sha256").update(source.replace(/\r\n/g, "\n")).digest("hex") !== expected) {
       issues.push(`unreviewed Claude source ${file}`);
+    }
+  }
+  // PR18: call-site audit. Flag ANY mention of refresh_native_blocking —
+  // direct path, `use` import, or alias — outside claude_cli.rs and the one
+  // entry point. Search recursively. Assert exactly one call site in the
+  // entry point. Test files (*_tests.rs, #[cfg(test)] modules) are excluded:
+  // they are not part of the production binary.
+  if (typeof listSrcFiles === "function") {
+    const entryFile = `src-tauri/src/${CLAUDE_NATIVE_ENTRY_POINT}`;
+    let entryCallSites = 0;
+    for (const file of listSrcFiles()) {
+      // Skip test-only files: they are #[cfg(test)] and not shipped.
+      if (file.endsWith("_tests.rs") || file.includes("/tests/")) continue;
+      const source = readAtTree(file);
+      if (source === null) continue;
+      const stripped = source.replace(/\/\*[\s\S]*?\*\//g, " ").replace(/\/\/[^\n]*/g, " ");
+      const mentions = (stripped.match(CLAUDE_NATIVE_CALL_PATTERN) || []).length;
+      if (mentions === 0) continue;
+      if (file === entryFile) {
+        entryCallSites += mentions;
+        continue;
+      }
+      // claude_cli.rs defines the re-export; the native modules are the
+      // implementation. Any other file mentioning the symbol is unreviewed.
+      if (file.endsWith("claude_cli.rs") || file.endsWith("claude_native.rs") || file.endsWith("claude_native_windows.rs")) continue;
+      issues.push(`unreviewed native Claude call site in ${file}: only src-tauri/src/${CLAUDE_NATIVE_ENTRY_POINT} may reference refresh_native_blocking`);
+    }
+    // PR18: assert exactly one call site in the entry point.
+    if (entryCallSites !== 1) {
+      issues.push(`expected exactly 1 refresh_native_blocking call site in src-tauri/src/${CLAUDE_NATIVE_ENTRY_POINT}, found ${entryCallSites}`);
     }
   }
   return issues;
@@ -877,11 +942,38 @@ async function main() {
              ...providers.missingHandlers.length ? `missing registrations: ${providers.missingHandlers.join(", ")}` : []].join("; "),
         "Register exactly the five canonical providers (docs/release-runbook-v0.8.0.md registry order).");
     }
-    const claudeIssues = auditClaudeCli(mainRs, readAtTree);
+    // Enumerate every src-tauri/src/*.rs file for the native call-site audit.
+    // PR18: enumerate every src-tauri/src/**/*.rs file RECURSIVELY for the
+    // native call-site audit.
+    const listSrcFiles = () => {
+      if (mode === "candidate") {
+        const dir = path.join(repoRoot, "src-tauri", "src");
+        const walk = (d, prefix) => {
+          try {
+            return readdirSync(d, { withFileTypes: true }).flatMap((entry) => {
+              const rel = prefix ? `${prefix}/${entry.name}` : entry.name;
+              if (entry.isDirectory()) return walk(path.join(d, entry.name), rel);
+              return entry.name.endsWith(".rs") ? [`src-tauri/src/${rel}`] : [];
+            });
+          } catch {
+            return [];
+          }
+        };
+        return walk(dir, "");
+      }
+      const listed = git(["ls-tree", "--name-only", "-r", `${tree}:src-tauri/src`]);
+      if (listed.code !== 0) return [];
+      return listed.stdout
+        .split("\n")
+        .map((name) => name.trim())
+        .filter((name) => name.endsWith(".rs"))
+        .map((name) => `src-tauri/src/${name}`);
+    };
+    const claudeIssues = auditClaudeCli(mainRs, readAtTree, listSrcFiles);
     if ((providers.claudeRegistered || claudeIssues.length > 0) && !options.allowClaude) {
       fail(checks, "S8", "experimental Claude registration absent",
         ["forbidden Claude module or command wiring", ...claudeIssues].join("; "),
-        "Keep only the reviewed passive statusLine and manual CLI commands.");
+        "Keep only the reviewed passive statusLine, manual CLI commands and the one reviewed scheduler entry.");
     } else if (options.allowClaude) {
       checks.add("S8", "experimental Claude registration absent", "SKIP", "allowed by --allow-experimental-claude");
     } else {
