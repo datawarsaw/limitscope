@@ -278,6 +278,73 @@ html[data-window="floating"] body {
   font-variant-numeric: tabular-nums;
 }
 
+/* ---------- Claude Code's two-window segment ---------- */
+
+/* The segment names the window its number belongs to ("5h" / "7d") in a
+   short tag, so the eye never has to guess which limit it is reading. The
+   tag is muted and small on purpose: the quota-coloured number stays the
+   one figure the segment leads with. It pulls 3px closer to the number than
+   the readout's own gap so the two read as one statement, "77% in the 5-hour
+   window". */
+.fq-window-tag {
+  flex: none;
+  margin-left: -3px;
+  color: var(--text-dim);
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 1;
+  letter-spacing: 0.02em;
+}
+
+/* A real new reading rolls the old one out and itself in. Only those two
+   readings are ever on screen — nothing is counted or tweened between them
+   — and nothing moves until a value actually changes. The roll is clipped to
+   the number's own line so the motion never crosses into the segment around
+   it; an inline box cannot be transformed, so both copies are inline
+   blocks. The outgoing copy's resting state is already invisible, which is
+   what keeps it hidden when reduced motion switches the keyframes off. */
+.fq-roll {
+  --fq-roll-shift: 0.6em;
+  position: relative;
+  display: inline-block;
+  overflow: hidden;
+}
+
+.fq-roll[data-roll="down"] {
+  --fq-roll-shift: -0.6em;
+}
+
+.fq-roll .fq-percent {
+  display: inline-block;
+}
+
+.fq-percent-in {
+  animation: fq-roll-in 600ms cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+
+.fq-percent-out {
+  position: absolute;
+  top: 0;
+  left: 0;
+  translate: 0 calc(-1 * var(--fq-roll-shift));
+  opacity: 0;
+  animation: fq-roll-out 600ms cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+
+@keyframes fq-roll-in {
+  from {
+    opacity: 0;
+    translate: 0 var(--fq-roll-shift);
+  }
+}
+
+@keyframes fq-roll-out {
+  from {
+    opacity: 1;
+    translate: 0 0;
+  }
+}
+
 .fq-item.is-stale {
   opacity: 0.72;
 }
@@ -467,6 +534,77 @@ html[data-window="floating"] body {
     var(--fq-quota, var(--green))
   );
   transition: width 240ms ease;
+}
+
+/* A Claude Code value settles over about 600ms: the number rolls, and the
+   meter and the quota colour ease to the new reading in the same time, so
+   the whole segment arrives together. Every other segment keeps its quicker
+   240ms ease. Declared after the shared meter rules so the guards that pin
+   those base blocks by first match keep reading them; the higher specificity
+   here wins the cascade regardless of order. */
+.fq-item[data-segment="claude"] {
+  transition: --fq-quota 600ms ease;
+}
+
+.fq-item[data-segment="claude"] .fq-meter {
+  transition: --fq-quota 600ms ease;
+}
+
+.fq-item[data-segment="claude"] .fq-meter-fill {
+  transition: width 600ms cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+
+/* Claude Code's other window: a thin line under the segment's own meter, in
+   that window's own quota level. It sits in the meter's grid column, so it
+   keeps the meter's exact left and right edges in every density without a
+   second copy of the layout constants; an implicit third row holds it, and
+   its negative top margin lifts it to 3px under the meter row. The rows
+   above are start-aligned and never move: the readout and the primary meter
+   stay on the same lines as every neighbouring segment. */
+.fq-meter-secondary {
+  grid-column: 2;
+  grid-row: 3;
+  height: 2px;
+  margin-top: -2px;
+  border-radius: 1px;
+}
+
+/* The squeezed (stacked) segment keeps its tag beside the number and tucks
+   the second window's line directly under the meter: too narrow for a gap,
+   but still its own line, inside the segment's own width. It follows the
+   rules above so it wins over them at the same specificity. */
+@container quota-slot (max-width: 62px) {
+  /* Stacked, the readout's gap is only 2px: the tag's usual -3px pull would
+     glue it to the number ("77%5h"), so it keeps the gap instead. */
+  .fq-window-tag { font-size: 9px; margin-left: 0; }
+  /* Out of the grid like the meter beside it: an absolutely placed grid
+     child keeps its column's area as its containing block, so the column
+     is released too before the line is centred on the whole segment. */
+  .fq-meter-secondary {
+    grid-column: auto;
+    grid-row: auto;
+    bottom: 1px;
+    margin-top: 0;
+  }
+}
+
+/* While a live check runs, the Claude mark breathes quietly between its
+   muted tone and the text tone — the one place the bar shows that a check
+   is in flight. Nothing else moves: the number and the meters stay still
+   until a real new value replaces the old one. Declared before the
+   reduced-motion block so that block can switch it off. */
+.fq-item[data-live-state="checking"] .fq-mark {
+  animation: fq-live-pulse 1.8s ease-in-out infinite;
+}
+
+@keyframes fq-live-pulse {
+  0%,
+  100% {
+    color: var(--text-dim);
+  }
+  50% {
+    color: var(--text);
+  }
 }
 
 .fq-empty {
@@ -860,18 +998,35 @@ html[data-window="floating"] body {
 }
 
 /* The countdown chunk moves to its own line as a unit when the row is too
-   narrow, instead of splitting "2h 59m" across lines. */
+   narrow, instead of splitting "2h 59m" across lines. It is an inline
+   block, separated from what precedes it by a real space, so the row can
+   break there: a nowrap run that began with its own space had no break
+   opportunity in front of it and pushed the line past the card edge. */
 .fq-window-count {
+  display: inline-block;
   white-space: nowrap;
 }
 
 /* A source-relative reset may be a sentence, rather than a short clock. */
 .fq-observed-reset { white-space: normal; overflow-wrap: anywhere; }
 
+/* A window's own age moves to its own line as a unit, never splitting
+ * "2 min" from "ago". Same inline-block rule as the countdown above. */
+.fq-window-age {
+  display: inline-block;
+  white-space: nowrap;
+}
+
 .fq-popover-note {
   margin: 7px 0 0;
   color: var(--text-dim);
   font-size: 11px;
+}
+
+/* A live check that cannot run: the note says the reading shown is the last
+ * one, and wears the same amber a retained reading wears elsewhere here. */
+.fq-popover-note.is-degraded {
+  color: var(--amber);
 }
 
 .fq-popover-error {
@@ -1341,6 +1496,27 @@ html[data-window="floating"] body {
   .fq-root[data-locate-pulse="true"] .fq-shell,
   .fq-root[data-locate-pulse="true"] .fq-dock-strip {
     animation: none;
+  }
+
+  /* A Claude Code value changes at once: the new reading replaces the old
+     one with no roll (the outgoing copy's resting state is already
+     invisible), and the meters do not ease. Motion off does not mean state
+     off: while a check runs, the mark holds the brighter tone the pulse
+     would have reached, so the segment still says a check is in flight. */
+  .fq-percent-in,
+  .fq-percent-out,
+  .fq-item[data-live-state="checking"] .fq-mark {
+    animation: none;
+  }
+
+  .fq-item[data-segment="claude"],
+  .fq-item[data-segment="claude"] .fq-meter,
+  .fq-item[data-segment="claude"] .fq-meter-fill {
+    transition: none;
+  }
+
+  .fq-item[data-live-state="checking"] .fq-mark {
+    color: var(--text);
   }
 
   /* Motion off does not mean locate off: the crest the pulse would have
