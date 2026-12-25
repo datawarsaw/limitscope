@@ -1,19 +1,23 @@
 //! On-demand Claude CLI ping for the passive statusLine provider.
 //!
-//! The Claude Code provider is passive by design: it learns the
-//! subscription's 5-hour and 7-day windows only when Claude Code runs its
-//! documented statusLine hook (see claude_statusline.rs). This module adds
-//! ONE explicit user action that makes that hook run on demand: it starts
-//! the already installed Claude CLI in a visible console window with a
-//! single fixed prompt.
+//! The Claude Code provider learns the subscription's 5-hour and 7-day
+//! windows from the documented statusLine hook (see claude_statusline.rs)
+//! and, since the owner-approved live-lane update (2026-12-25), from the
+//! ONE approved `.claude.json` key refreshed by the runtime's scheduler
+//! entry (see claude_live_runtime.rs). This module adds ONE explicit user
+//! action that makes the hook run on demand: it starts the already
+//! installed Claude CLI in a visible console window with a single fixed
+//! prompt.
 //!
 //! What the action does and does not do:
 //!
 //! * It sends exactly ONE fixed prompt ("Reply exactly OK."), which costs
 //!   one subscription request. The dashboard says so before the click.
-//! * It never polls, schedules or retries, and it never measures or
-//!   asserts a quota value. The provider runtime owns the derived documents
-//!   and refreshes them on its own schedule; this module only starts Claude.
+//! * This module never polls, schedules or retries on its own, and it never
+//!   measures or asserts a quota value. The separate reviewed scheduler
+//!   entry in the runtime (claude_live_runtime.rs) starts the control-only
+//!   native read (refresh_native_blocking) on its own policy; that is the
+//!   ONE other entry point into Claude, audited by the release verifier.
 //! * It reads no credential, session file, transcript or private API, and
 //!   it reads no Claude Code setting file either. It writes no file of its
 //!   own beyond the empty scratch directory it creates for the launch.
@@ -42,6 +46,13 @@ use serde::Serialize;
 
 #[path = "claude_native.rs"]
 mod native;
+
+/// The control-only native read, re-exported for the runtime's live lane.
+/// The lane starts it on a blocking thread (never on the async runtime's
+/// worker threads) and shares the attempt lock with the manual button.
+/// This is the ONE reviewed runtime entry point into the native reader.
+pub(crate) use native::refresh as refresh_native_blocking;
+pub(crate) use native::Failure as NativeFailure;
 
 #[tauri::command]
 pub async fn refresh_claude_native_quota() -> Result<native::Observation, native::Failure> {

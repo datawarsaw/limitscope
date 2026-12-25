@@ -1,5 +1,6 @@
 import type { ProviderUsage } from "../types";
 import { formatAge, formatTime } from "./format";
+import { claudeLiveFor, isClaudeProviderId } from "./claudeLive";
 import {
   baseProviderId,
   CLAUDE_CODE_PROVIDER_ID,
@@ -187,7 +188,14 @@ export function connectionState(usage: ProviderUsage, now: Date): ConnectionStat
   if (usage.health === "error" || usage.health === "unavailable") {
     return failureState(usage);
   }
-  if (usage.health === "stale") return "stale";
+  if (usage.health === "stale") {
+    // Claude Code with a live block follows the shared freshness helper, so
+    // a healthy idle lane between its 15-30 minute checks is not called
+    // stale here while the status surfaces call it "Recent". Without a live
+    // block — and for every other provider — the runtime's verdict stands.
+    const claudeLive = isClaudeProviderId(usage.id) ? claudeLiveFor(usage) : null;
+    if (!claudeLive) return "stale";
+  }
   if (usage.health === "unknown" || usage.limits.length === 0) return "awaiting";
   // Success family: reuse the Status view's own verdict, so this surface
   // can never call something connected that the Status view calls stale.

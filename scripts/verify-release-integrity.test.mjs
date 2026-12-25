@@ -5,11 +5,13 @@
 // minisign fixture material — no real key, no network, no git).
 
 import { describe, expect, it } from "vitest";
-import { readFileSync } from "node:fs";
+import { readFileSync, readdirSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   auditClaudeCli,
+  collectCfgTestOnlyFiles,
+  functionBodyRange,
   classifyVersionChannel,
   decodeConfigPubkey,
   evaluateRcInvocation,
@@ -485,7 +487,258 @@ describe("S8 Claude registration boundary", () => {
     const source = (file) => readFileSync(new URL(`../${file}`, import.meta.url), "utf8");
     expect(extractProviderStatus(main).claudeRegistered).toBe(false);
     expect(auditClaudeCli(main, source)).toEqual([]);
-    expect(auditClaudeCli(main, () => null)).toHaveLength(5);
+    // 3 (claude_cli graph) + 2 (statusline graph) + 4 (live lane graph) = 9
+    // fingerprinted files, all reported missing when the reader returns null.
+    expect(auditClaudeCli(main, () => null)).toHaveLength(9);
+  });
+
+  it("permits the reviewed live-lane module declarations", () => {
+    for (const mod of [
+      "mod claude_usage_cache;",
+      "mod claude_live;",
+      "mod claude_live_lane;",
+      "mod claude_live_runtime;",
+    ]) {
+      expect(extractProviderStatus(canonical + "\n" + mod).claudeRegistered, mod).toBe(false);
+    }
+  });
+
+  it("rejects a native Claude call site outside the reviewed runtime entry point", () => {
+    const main = readFileSync(new URL("../src-tauri/src/main.rs", import.meta.url), "utf8");
+    const source = (file) => readFileSync(new URL(`../${file}`, import.meta.url), "utf8");
+    // A synthetic src list where some OTHER file references the symbol.
+    const listSrcFiles = () => [
+      "src-tauri/src/runtime.rs",
+      "src-tauri/src/evil.rs",
+      "src-tauri/src/claude_cli.rs",
+    ];
+    const evilSource = (file) =>
+      file === "src-tauri/src/evil.rs"
+        ? "fn f() { let _ = crate::claude_cli::refresh_native_blocking(); }"
+        : source(file);
+    const issues = auditClaudeCli(main, evilSource, listSrcFiles);
+    expect(issues).toContain(
+      "unreviewed native Claude call site in src-tauri/src/evil.rs: only src-tauri/src/runtime.rs may reference refresh_native_blocking",
+    );
+    // PR18: a `use` import or alias also bypasses nothing — it is flagged too.
+    const useSource = (file) =>
+      file === "src-tauri/src/evil.rs"
+        ? "use crate::claude_cli::{refresh_native_blocking as sneaky};\nfn f() { let _ = sneaky(); }"
+        : source(file);
+    const useIssues = auditClaudeCli(main, useSource, listSrcFiles);
+    expect(useIssues.some((i) => i.includes("evil.rs"))).toBe(true);
+    // Glob import of claude_cli is forbidden too.
+    const globSource = (file) =>
+      file === "src-tauri/src/evil.rs"
+        ? "use crate::claude_cli::*;\nfn f() {}"
+        : source(file);
+    const globIssues = auditClaudeCli(main, globSource, listSrcFiles);
+    expect(globIssues.some((i) => i.includes("evil.rs") && i.includes("glob"))).toBe(true);
+    // A second call site inside runtime.rs itself must fail the exactly-1 count.
+    const doubleRuntime = (file) =>
+      file === "src-tauri/src/runtime.rs"
+        ? `${source(file)}\nfn extra() { let _ = crate::claude_cli::refresh_native_blocking(); }`
+        : file === "src-tauri/src/evil.rs"
+          ? ""
+          : source(file);
+    const doubleIssues = auditClaudeCli(main, doubleRuntime, listSrcFiles);
+    expect(doubleIssues.some((i) => i.includes("expected exactly 1") && i.includes("found 2"))).toBe(true);
+    // The real tree: runtime.rs has exactly one call site, no other file
+    // references the symbol.
+    const realList = () => {
+      const dir = fileURLToPath(new URL("../src-tauri/src", import.meta.url));
+      const walk = (d, prefix) => readdirSync(d, { withFileTypes: true }).flatMap((e) => {
+        const rel = prefix ? `${prefix}/${e.name}` : e.name;
+        if (e.isDirectory()) return walk(path.join(d, e.name), rel);
+        return e.name.endsWith(".rs") ? [`src-tauri/src/${rel}`] : [];
+      });
+      return walk(dir, "");
+    };
+    const realIssues = auditClaudeCli(main, source, realList);
+    expect(realIssues.filter((i) => i.includes("call site") || i.includes("refresh_native_blocking"))).toEqual([]);
+  });
+
+  it("rejects direct Anthropic HTTP usage calls in Claude sources", () => {
+    const main = readFileSync(new URL("../src-tauri/src/main.rs", import.meta.url), "utf8");
+    const source = (file) => {
+      if (file === "src-tauri/src/claude_usage_cache.rs") {
+        return "fn f() { let _ = reqwest::Client::new().get(\"https://api.anthropic.com/api/oauth/usage\"); }";
+      }
+      return readFileSync(new URL(`../${file}`, import.meta.url), "utf8");
+    };
+    expect(auditClaudeCli(main, source)).toContain(
+      "unreviewed Claude source src-tauri/src/claude_usage_cache.rs",
+    );
+  });
+
+  it("rejects credential file reads in Claude sources", () => {
+    const main = readFileSync(new URL("../src-tauri/src/main.rs", import.meta.url), "utf8");
+    const source = (file) => {
+      if (file === "src-tauri/src/claude_live_runtime.rs") {
+        return 'fn f() { let _ = std::fs::read(".credentials.json"); }';
+      }
+      return readFileSync(new URL(`../${file}`, import.meta.url), "utf8");
+    };
+    expect(auditClaudeCli(main, source)).toContain(
+      "unreviewed Claude source src-tauri/src/claude_live_runtime.rs",
+    );
+  });
+
+  it("flags a test-named file that is not proven to be included under #[cfg(test)]", () => {
+    // Regression probe from the adversarial review: a production module
+    // named *_tests.rs (or under tests/) used to be exempt from the
+    // call-site audit by name alone. Now the exemption requires proof of
+    // #[cfg(test)] inclusion, and anything else is flagged and scanned.
+    const main = readFileSync(new URL("../src-tauri/src/main.rs", import.meta.url), "utf8");
+    const realSource = (file) => readFileSync(new URL(`../${file}`, import.meta.url), "utf8");
+    const evilBody = "fn f() { let _ = crate::claude_cli::refresh_native_blocking(); }";
+    const listSrcFiles = () => [
+      "src-tauri/src/main.rs",
+      "src-tauri/src/runtime.rs",
+      "src-tauri/src/claude_cli.rs",
+      "src-tauri/src/claude_native.rs",
+      "src-tauri/src/claude_native_windows.rs",
+      "src-tauri/src/claude_statusline.rs",
+      "src-tauri/src/durable_file.rs",
+      "src-tauri/src/claude_usage_cache.rs",
+      "src-tauri/src/claude_live.rs",
+      "src-tauri/src/claude_live_lane.rs",
+      "src-tauri/src/claude_live_runtime.rs",
+      "src-tauri/src/sneaky_tests.rs",
+      "src-tauri/src/tests/sneaky.rs",
+    ];
+    const source = (file) =>
+      file === "src-tauri/src/sneaky_tests.rs" || file === "src-tauri/src/tests/sneaky.rs"
+        ? evilBody
+        : realSource(file);
+    const issues = auditClaudeCli(main, source, listSrcFiles);
+    expect(issues).toContain(
+      "test-named file src-tauri/src/sneaky_tests.rs is not proven to be included under #[cfg(test)]; treating it as production source",
+    );
+    expect(issues).toContain(
+      "test-named file src-tauri/src/tests/sneaky.rs is not proven to be included under #[cfg(test)]; treating it as production source",
+    );
+    expect(issues).toContain(
+      "unreviewed native Claude call site in src-tauri/src/sneaky_tests.rs: only src-tauri/src/runtime.rs may reference refresh_native_blocking",
+    );
+    expect(issues).toContain(
+      "unreviewed native Claude call site in src-tauri/src/tests/sneaky.rs: only src-tauri/src/runtime.rs may reference refresh_native_blocking",
+    );
+  });
+
+  it("exempts a test-named file only when a #[cfg(test)] mod declaration proves it", () => {
+    const main = readFileSync(new URL("../src-tauri/src/main.rs", import.meta.url), "utf8");
+    const realSource = (file) => readFileSync(new URL(`../${file}`, import.meta.url), "utf8");
+    const evilBody = "fn f() { let _ = crate::claude_cli::refresh_native_blocking(); }";
+    const declaring = [
+      "// module file",
+      "#[cfg(test)]",
+      '#[path = "sneaky_tests.rs"]',
+      "mod tests;",
+      "",
+    ].join("\n");
+    const listSrcFiles = () => [
+      "src-tauri/src/main.rs",
+      "src-tauri/src/runtime.rs",
+      "src-tauri/src/claude_cli.rs",
+      "src-tauri/src/claude_native.rs",
+      "src-tauri/src/claude_native_windows.rs",
+      "src-tauri/src/claude_statusline.rs",
+      "src-tauri/src/durable_file.rs",
+      "src-tauri/src/claude_usage_cache.rs",
+      "src-tauri/src/claude_live.rs",
+      "src-tauri/src/claude_live_lane.rs",
+      "src-tauri/src/claude_live_runtime.rs",
+      "src-tauri/src/declaring.rs",
+      "src-tauri/src/sneaky_tests.rs",
+    ];
+    const source = (file) => {
+      if (file === "src-tauri/src/declaring.rs") return declaring;
+      if (file === "src-tauri/src/sneaky_tests.rs") return evilBody;
+      return realSource(file);
+    };
+    const issues = auditClaudeCli(main, source, listSrcFiles);
+    // Proven #[cfg(test)] inclusion: exempt, no issue mentions the file.
+    expect(issues.filter((i) => i.includes("sneaky_tests"))).toEqual([]);
+    // Without the gating declaration the same file is flagged again.
+    const ungated = declaring.replace("#[cfg(test)]\n", "");
+    const issues2 = auditClaudeCli(
+      main,
+      (file) => (file === "src-tauri/src/declaring.rs" ? ungated : source(file)),
+      listSrcFiles,
+    );
+    expect(issues2.some((i) => i.includes("sneaky_tests.rs") && i.includes("not proven"))).toBe(true);
+    expect(issues2.some((i) => i.includes("sneaky_tests.rs") && i.includes("call site"))).toBe(true);
+  });
+
+  it("requires the single runtime.rs mention to sit inside production_claude_live_engine", () => {
+    const main = readFileSync(new URL("../src-tauri/src/main.rs", import.meta.url), "utf8");
+    const realSource = (file) => readFileSync(new URL(`../${file}`, import.meta.url), "utf8");
+    const listSrcFiles = () => [
+      "src-tauri/src/main.rs",
+      "src-tauri/src/runtime.rs",
+      "src-tauri/src/claude_cli.rs",
+      "src-tauri/src/claude_native.rs",
+      "src-tauri/src/claude_native_windows.rs",
+      "src-tauri/src/claude_statusline.rs",
+      "src-tauri/src/durable_file.rs",
+      "src-tauri/src/claude_usage_cache.rs",
+      "src-tauri/src/claude_live.rs",
+      "src-tauri/src/claude_live_lane.rs",
+      "src-tauri/src/claude_live_runtime.rs",
+    ];
+    // Real tree: exactly one mention, inside the reviewed function.
+    const realIssues = auditClaudeCli(main, realSource, listSrcFiles);
+    expect(
+      realIssues.filter(
+        (i) =>
+          i.includes("refresh_native_blocking") ||
+          i.includes("call site") ||
+          i.includes("production_claude_live_engine"),
+      ),
+    ).toEqual([]);
+    // Mention moved outside the reviewed function: flagged even though the
+    // count is still exactly one.
+    const runtimeText = realSource("src-tauri/src/runtime.rs");
+    const withoutOriginal = runtimeText.replace(
+      "crate::claude_cli::refresh_native_blocking()",
+      "crate::claude_cli::native_read_placeholder()",
+    );
+    const moved = `${withoutOriginal}\nfn extra() { let _ = crate::claude_cli::refresh_native_blocking(); }\n`;
+    const issues = auditClaudeCli(
+      main,
+      (file) => (file === "src-tauri/src/runtime.rs" ? moved : realSource(file)),
+      listSrcFiles,
+    );
+    expect(issues).toContain(
+      "the refresh_native_blocking mention in src-tauri/src/runtime.rs is outside production_claude_live_engine",
+    );
+  });
+
+  it("collectCfgTestOnlyFiles resolves #[path] and plain mod declarations", () => {
+    const files = {
+      "src-tauri/src/main.rs": "#[cfg(test)]\nmod store_safety_fixtures;\nmod last_good;\n",
+      "src-tauri/src/claude_live.rs": "#[cfg(test)]\n#[path = \"claude_live_tests.rs\"]\nmod tests;\n",
+      "src-tauri/src/runtime.rs": "#[cfg(test)]\nmod codex_identity_tests;\n",
+      "src-tauri/src/other.rs": "mod production_mod;\n",
+    };
+    const readAtTree = (file) => (file in files ? files[file] : null);
+    const proven = collectCfgTestOnlyFiles(() => Object.keys(files), readAtTree);
+    expect(proven.has("src-tauri/src/store_safety_fixtures.rs")).toBe(true);
+    expect(proven.has("src-tauri/src/claude_live_tests.rs")).toBe(true);
+    expect(proven.has("src-tauri/src/runtime/codex_identity_tests.rs")).toBe(true);
+    expect(proven.has("src-tauri/src/production_mod.rs")).toBe(false);
+    expect(proven.has("src-tauri/src/other/production_mod.rs")).toBe(false);
+  });
+
+  it("functionBodyRange brace-matches a function body", () => {
+    const src = "fn outer() {\n  let x = 1;\n}\nfn production_claude_live_engine() {\n  if true {\n    call();\n  }\n}\nfn after() {}\n";
+    const range = functionBodyRange(src, "production_claude_live_engine");
+    expect(range).not.toBeNull();
+    const body = src.slice(range.start, range.end);
+    expect(body).toContain("call();");
+    expect(body).not.toContain("fn after");
+    expect(functionBodyRange(src, "missing_fn")).toBeNull();
   });
 
   it.each([

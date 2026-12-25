@@ -1,13 +1,25 @@
 import type { QuotaPrediction } from "./prediction/types";
 import { isUsableQuotaWindow, primaryQuotaWindow } from "./quotaStrip";
-import { visiblePrediction } from "./v03Integration";
+import { providerStatusPresentation, visiblePrediction } from "./v03Integration";
 import { baseProviderId, isCodexAccountScopedId } from "./providerIds";
+import { claudeLiveFor, claudeWindowDisplayLabel, isClaudeProviderId } from "./claudeLive";
 import type { LimitWindow, ProviderUsage } from "../types";
 import {
   quotaPresentation,
   type QuotaPerspective,
 } from "./quotaPresentation";
 import { CRITICAL_PERCENT, NEAR_LIMIT_PERCENT } from "./thresholds";
+
+/**
+ * The window name a surface displays: Claude Code's windows use the shared
+ * wording (the weekly pool reads "Weekly", as the floating bar's rows do);
+ * every other provider keeps its raw label, trimmed.
+ */
+export function displayWindowLabel(usage: ProviderUsage, rawLabel: string): string {
+  return isClaudeProviderId(usage.id)
+    ? claudeWindowDisplayLabel(rawLabel)
+    : rawLabel.trim();
+}
 
 /**
  * Presentation-only derivations for the v0.5 main-window dashboard: which
@@ -196,6 +208,7 @@ export function attentionItems(
     windowLabel: string,
   ) => QuotaPrediction | undefined,
   perspective: QuotaPerspective = "used",
+  now: Date = new Date(),
 ): AttentionItem[] {
   const items: AttentionItem[] = [];
   const seen = new Set<string>();
@@ -211,7 +224,7 @@ export function attentionItems(
       primary: entry.primary,
       percent: entry.percent,
     };
-    const item = attentionItemFor(source, predictionFor, perspective);
+    const item = attentionItemFor(source, predictionFor, perspective, now);
     if (item) items.push(item);
   }
   // Stable severity order; registry order is preserved within a kind.
@@ -227,6 +240,7 @@ function attentionItemFor(
     windowLabel: string,
   ) => QuotaPrediction | undefined,
   perspective: QuotaPerspective,
+  now: Date,
 ): AttentionItem | null {
   const { usage, shortName, primary, percent } = source;
   const displayPerspective = usage.id === "opendesign" ? "remaining" : perspective;
@@ -235,7 +249,7 @@ function attentionItemFor(
   // screen through stale and retained-error states, so it outranks the
   // freshness caveats those states add.
   if (primary !== undefined && percent !== undefined) {
-    const windowLabel = primary.label.trim();
+    const windowLabel = displayWindowLabel(usage, primary.label);
     const presentation = quotaPresentation(primary.usedPercent, displayPerspective);
     if (percent >= ATTENTION_CRITICAL_PERCENT) {
       return {
@@ -261,18 +275,29 @@ function attentionItemFor(
             : "Refresh failed",
     };
   }
-  if (usage.dataFreshness === "stale" || usage.health === "stale") {
+  // Claude Code with a live block follows the shared freshness helper, so a
+  // healthy idle lane between its 15-30 minute checks is not flagged stale
+  // here while the status surfaces call it "Recent". Without a live block —
+  // and for every other provider — the runtime's own verdict stands.
+  const claudeLive = isClaudeProviderId(usage.id) ? claudeLiveFor(usage) : null;
+  const staleSource = claudeLive
+    ? providerStatusPresentation(usage, now).className === "stale"
+    : usage.dataFreshness === "stale" || usage.health === "stale";
+  if (staleSource) {
     return { providerId: usage.id, providerName: shortName, kind: "stale", line: "Source data stale" };
   }
   if (primary !== undefined && percent !== undefined) {
-    const windowLabel = primary.label.trim();
+    // The prediction gate keys on the raw label history records; only the
+    // displayed line uses the shared wording.
+    const rawLabel = primary.label.trim();
+    const windowLabel = displayWindowLabel(usage, primary.label);
     const presentation = quotaPresentation(primary.usedPercent, displayPerspective);
     // The gate wants the raw window percent: the display figure is rounded,
     // and a 99.6% window must still read as <100 while it truly is.
     const prediction = visiblePrediction(
       usage,
       primary.usedPercent,
-      predictionFor(usage.id, windowLabel),
+      predictionFor(usage.id, rawLabel),
     );
     if (prediction?.willExhaustBeforeReset === true) {
       return {

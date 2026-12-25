@@ -328,8 +328,10 @@ fn set_health(dto: &mut ProviderUsageDto, health: ProviderHealth) {
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UsageLimitDto {
-    /// Internal per-window source time; not part of the wire contract.
-    #[serde(skip)]
+    /// True observation time per window (ISO 8601). The wire contract
+    /// `limits[].observedAt`: when the value was genuinely observed by its
+    /// source, not when LimitScope happened to read it.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub observed_at: Option<String>,
     pub label: String,
     pub used_percent: f64,
@@ -364,6 +366,22 @@ pub struct ClaudeStatuslineTimes {
     pub five_hour_confirmed_at: Option<String>,
 }
 
+/// The Claude live lane state on the wire. Present only on the claude-code
+/// entry when the lane is active (the tool switch is ON and no route
+/// override disables it). Absent means the old passive-only behaviour.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClaudeLiveDto {
+    /// "ok" | "checking" | "backoff" | "unavailable".
+    pub state: &'static str,
+    /// Which source the displayed reading came from.
+    pub source: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub observed_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_check_at: Option<String>,
+}
+
 /// One provider's entry in the snapshot — the exact `ProviderUsage` wire
 /// shape from `src/types.ts` (camelCase, optional fields omitted when None).
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -371,6 +389,10 @@ pub struct ClaudeStatuslineTimes {
 pub struct ProviderUsageDto {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub claude_statusline_times: Option<ClaudeStatuslineTimes>,
+    /// Claude live lane state (claude-code entry only). Absent when the
+    /// lane is inactive — the old passive-only behaviour.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub claude_live: Option<ClaudeLiveDto>,
     pub id: String,
     pub name: String,
     /// Legacy vocabulary `"ok" | "stale" | "error" | "unknown"`, derived
@@ -952,7 +974,7 @@ async fn fetch_wallet_contained(spec: &WalletSpec) -> Result<WalletBalance, Prov
     .await
 }
 
-fn clamp_percent(value: f64) -> f64 {
+pub(crate) fn clamp_percent(value: f64) -> f64 {
     // The Rust backends already clamp; repeated defensively at the boundary,
     // exactly like the TS adapters did.
     value.clamp(0.0, 100.0)
@@ -986,7 +1008,7 @@ fn limits_from(
         .collect()
 }
 
-fn base_usage(
+pub(crate) fn base_usage(
     kind: ProviderKind,
     health: ProviderHealth,
     limits: Vec<UsageLimitDto>,
@@ -1005,6 +1027,7 @@ fn base_usage(
         error_category: None,
         error_http_status: None,
         claude_statusline_times: None,
+        claude_live: None,
         source_updated_at: None,
         data_freshness: None,
         reset_credits: None,
@@ -1663,12 +1686,12 @@ fn opendesign_windows_dto(
 /// closed Claude Code stops refreshing the reading; past this age the value
 /// is shown as stale (and never recorded as a live observation) until the
 /// window resets.
-const CLAUDE_STATUSLINE_LIVE_S: i64 = 15 * 60;
+pub(crate) const CLAUDE_STATUSLINE_LIVE_S: i64 = 15 * 60;
 
 /// Projects the stored statusLine snapshot onto the common provider
 /// contract. Missing, unreadable, expired and idle data are each reported
 /// as such — an absent or reset window is NEVER inferred to be 0% used.
-fn normalize_claude_statusline(
+pub(crate) fn normalize_claude_statusline(
     read: crate::claude_statusline::StoreRead,
     now: DateTime<Utc>,
 ) -> ProviderUsageDto {
@@ -1744,7 +1767,7 @@ fn claude_with_receipt(dto: ProviderUsageDto, receipt: Option<i64>) -> ProviderU
     claude_with_receipt_info(dto, receipt, None, i64::MAX)
 }
 
-fn claude_with_receipt_info(
+pub(crate) fn claude_with_receipt_info(
     mut dto: ProviderUsageDto,
     receipt: Option<i64>,
     five_hour_confirmation: Option<crate::claude_statusline::FiveHourConfirmation>,
@@ -1924,24 +1947,16 @@ fn other_production_specs() -> Vec<ProviderSpec> {
     vec![
         ProviderSpec {
             kind: ProviderKind::ClaudeCode,
-            // Offline by construction: reads only the local snapshot the
-            // documented statusLine hook delivered. No network, no model
-            // call, no credential, and nothing is started or polled.
+            // Offline one-shot entry through the shared Claude live builder:
+            // reads only the local statusLine snapshot, its receipt and the
+            // one approved `.claude.json` key. Inside RuntimeCore, cycles
+            // route through RuntimeCore's owned ClaudeLiveEngine so startup,
+            // periodic cycles, manual refreshes and the 5-second lane all
+            // share one engine and one merged entry.
             fetch: Arc::new(|| {
                 Box::pin(async {
-                    let now = Utc::now();
-                    let dto = normalize_claude_statusline(
-                        crate::claude_statusline::read_default_store(now),
-                        now,
-                    );
-                    let (receipt, five_hour_confirmation) = crate::claude_statusline::data_dir()
-                        .map(|dir| crate::claude_statusline::read_receipt_info(&dir, now.timestamp()))
-                        .unwrap_or((None, None));
-                    Ok(claude_with_receipt_info(
-                        dto,
-                        receipt,
-                        five_hour_confirmation,
-                        now.timestamp(),
+                    Ok(crate::claude_live_runtime::build_production_one_shot_entry(
+                        Utc::now(),
                     ))
                 })
             }),
@@ -2481,6 +2496,12 @@ struct PreparedCodexResult {
 enum ProviderJobResult {
     /// A non-Codex job whose existing state transition ran in its worker.
     Applied(ProviderUsageDto),
+    /// A Claude Code cycle result produced by RuntimeCore's owned
+    /// ClaudeLiveEngine, fenced by the engine's lane-publish generation.
+    Claude {
+        read_generation: u64,
+        dto: ProviderUsageDto,
+    },
     Codex(PreparedCodexResult),
     Discarded,
 }
@@ -2562,6 +2583,18 @@ pub enum RuntimeEvent {
     Snapshot(RuntimeSnapshot),
 }
 
+/// Phase-1 result of a Claude lane commit: the entry to persist and whether
+/// its limits or health changed (the persistence gate).
+struct StagedLaneCommit {
+    dto: ProviderUsageDto,
+    should_record: bool,
+}
+
+#[cfg(test)]
+/// Test probe: records which thread ran the lane persistence step, so tests
+/// can assert it never runs on an async worker thread.
+pub(crate) static LANE_PERSIST_THREAD: Mutex<Option<std::thread::ThreadId>> = Mutex::new(None);
+
 pub struct RuntimeCore {
     grok_identity: Option<Arc<dyn Fn() -> Option<String> + Send + Sync>>,
     inner: Mutex<RuntimeInner>,
@@ -2574,7 +2607,10 @@ pub struct RuntimeCore {
     specs: RwLock<Arc<Vec<ProviderSpec>>>,
     wallet_specs: Vec<WalletSpec>,
     retry_delay_ms: Box<dyn Fn() -> u64 + Send + Sync>,
-    now: Box<dyn Fn() -> DateTime<Utc> + Send + Sync>,
+    now: Arc<dyn Fn() -> DateTime<Utc> + Send + Sync>,
+    /// The single Claude live engine owned by this runtime (injected clock,
+    /// source reader and native reader; no process-wide static state).
+    claude_live: Arc<crate::claude_live_runtime::ClaudeLiveEngine>,
     /// The Rust-owned quota history store, when one is attached (production
     /// always attaches; tests without history leave it off).
     history: Option<Arc<QuotaHistoryStore>>,
@@ -2746,7 +2782,25 @@ impl RuntimeCore {
             Box::new(Utc::now),
         );
         core.codex_identity_resolver = Some(Arc::new(codex::current_codex_identity));
+        core.claude_live = production_claude_live_engine(core.now.clone());
         core
+    }
+
+    /// Attaches a custom Claude live engine (used by tests to inject a fake
+    /// clock, fake source reader and fake native reader on the real runtime
+    /// path).
+    #[cfg(test)]
+    pub(crate) fn with_claude_live(
+        mut self,
+        engine: Arc<crate::claude_live_runtime::ClaudeLiveEngine>,
+    ) -> Self {
+        self.claude_live = engine;
+        self
+    }
+
+    /// Notifies the owned Claude live engine of a system resume from sleep.
+    pub(crate) fn note_claude_resume(&self) {
+        self.claude_live.note_resume(self.now().timestamp());
     }
 
     /// Attaches the quota history store this runtime records into. Chainable
@@ -3192,6 +3246,10 @@ impl RuntimeCore {
         retry_delay_ms: Box<dyn Fn() -> u64 + Send + Sync>,
         now: Box<dyn Fn() -> DateTime<Utc> + Send + Sync>,
     ) -> Self {
+        let now: Arc<dyn Fn() -> DateTime<Utc> + Send + Sync> = Arc::from(now);
+        let claude_live = Arc::new(crate::claude_live_runtime::ClaudeLiveEngine::offline_default(
+            now.clone(),
+        ));
         Self {
             grok_identity: None,
             inner: Mutex::new(RuntimeInner {
@@ -3234,6 +3292,7 @@ impl RuntimeCore {
             wallet_specs: Vec::new(),
             retry_delay_ms,
             now,
+            claude_live,
             history: None,
             usage_intelligence: None,
             notifications: None,
@@ -3520,6 +3579,8 @@ impl RuntimeCore {
         let mut lifecycle = self.codex_lifecycle.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let mut usages: Vec<ProviderUsageDto> = Vec::new();
         let mut discarded_codex_ids: HashSet<&'static str> = HashSet::new();
+        let mut cycle_claude_read_gen: Option<u64> = None;
+        let mut claude_fenced_by_lane = false;
         for (index, result) in results {
             let Some(spec) = specs.get(index) else { continue };
             // A tool the user switched off while this cycle was in flight
@@ -3531,6 +3592,25 @@ impl RuntimeCore {
             }
             let dto = match result {
                 ProviderJobResult::Applied(dto) => Some(dto),
+                ProviderJobResult::Claude {
+                    read_generation,
+                    dto,
+                } => {
+                    cycle_claude_read_gen = Some(read_generation);
+                    if self.claude_live.generation() > read_generation {
+                        claude_fenced_by_lane = true;
+                        None
+                    } else {
+                        if matches!(dto.health, ProviderHealth::Live | ProviderHealth::Stale) {
+                            self.inner
+                                .lock()
+                                .unwrap()
+                                .last_successes
+                                .insert(ProviderKind::ClaudeCode.id(), (self.now(), None));
+                        }
+                        Some(dto)
+                    }
+                }
                 ProviderJobResult::Codex(prepared) => {
                     self.commit_prepared_codex_locked(&mut lifecycle, spec.kind, prepared)
                 }
@@ -3599,6 +3679,29 @@ impl RuntimeCore {
                     .find(|usage| usage.id == ProviderKind::OpenDesign.id())
                 {
                     *slot = current;
+                }
+            }
+        }
+        // A live-lane Claude publish may have landed while this full cycle was
+        // fetching other providers (or right before this lock was acquired).
+        // Preserve the newer shared entry instead of overwriting it with the
+        // cycle's earlier projection.
+        if claude_fenced_by_lane
+            || cycle_claude_read_gen.is_some_and(|g| self.claude_live.generation() > g)
+        {
+            if let Some(current) = inner
+                .usages
+                .iter()
+                .find(|usage| usage.id == ProviderKind::ClaudeCode.id())
+                .cloned()
+            {
+                if let Some(slot) = usages
+                    .iter_mut()
+                    .find(|usage| usage.id == ProviderKind::ClaudeCode.id())
+                {
+                    *slot = current;
+                } else {
+                    usages.push(current);
                 }
             }
         }
@@ -3762,6 +3865,25 @@ impl RuntimeCore {
         // not even a cooldown or cadence-cache read touches its state.
         if !is_codex_provider_id(spec.kind.id()) && self.provider_kind_disabled(spec.kind) {
             return ProviderJobResult::Discarded;
+        }
+        if spec.kind == ProviderKind::ClaudeCode {
+            // Startup, periodic cycles and manual refreshes all build the
+            // Claude entry through RuntimeCore's owned ClaudeLiveEngine on a
+            // blocking thread (no file I/O on async worker threads, never
+            // under the runtime mutex).
+            let engine = self.claude_live.clone();
+            let joined =
+                tokio::task::spawn_blocking(move || engine.refresh_for_cycle_blocking(true)).await;
+            if self.provider_kind_disabled(spec.kind) {
+                return ProviderJobResult::Discarded;
+            }
+            return match joined {
+                Ok((read_generation, dto)) => ProviderJobResult::Claude {
+                    read_generation,
+                    dto,
+                },
+                Err(_) => ProviderJobResult::Applied(self.apply_failure(spec.kind, job_lost_failure())),
+            };
         }
         if spec.kind == ProviderKind::OpenDesign {
             // Keep the offline registry closure as the only runtime input,
@@ -4977,6 +5099,254 @@ impl RuntimeCore {
         self.snapshot()
     }
 
+    // ---- Claude live lane publication ----
+
+    /// Staged lane commit, phase 1: re-checks the tool switch under
+    /// `self.inner`, applies the entry when it materially changed and returns
+    /// what phase 2 needs. Never inserts Claude into `inner.last_good`.
+    fn commit_claude_lane_dto_staged(&self, dto: ProviderUsageDto) -> Option<StagedLaneCommit> {
+        let mut inner = self.inner.lock().unwrap();
+        if self.provider_disabled_locked(&inner, ProviderKind::ClaudeCode) {
+            return None;
+        }
+        let existing = inner
+            .usages
+            .iter()
+            .find(|usage| usage.id == ProviderKind::ClaudeCode.id());
+        if existing.is_some_and(|e| {
+            crate::claude_live_runtime::claude_dto_materially_equal(e, &dto)
+        }) {
+            return None;
+        }
+        let should_record = existing
+            .is_none_or(|e| e.limits != dto.limits || e.health != dto.health);
+        if matches!(dto.health, ProviderHealth::Live | ProviderHealth::Stale) {
+            inner
+                .last_successes
+                .insert(ProviderKind::ClaudeCode.id(), (self.now(), None));
+        }
+        if let Some(slot) = inner
+            .usages
+            .iter_mut()
+            .find(|usage| usage.id == ProviderKind::ClaudeCode.id())
+        {
+            *slot = dto.clone();
+        } else {
+            let specs = self.specs_snapshot();
+            let claude_order = specs
+                .iter()
+                .position(|spec| spec.kind == ProviderKind::ClaudeCode)
+                .unwrap_or(specs.len());
+            let insert_at = inner
+                .usages
+                .iter()
+                .position(|usage| {
+                    specs
+                        .iter()
+                        .position(|spec| spec.kind.id() == usage.id)
+                        .unwrap_or(specs.len())
+                        > claude_order
+                })
+                .unwrap_or(inner.usages.len());
+            inner.usages.insert(insert_at, dto.clone());
+        }
+        inner.seq += 1;
+        self.claude_live.advance_generation();
+        Some(StagedLaneCommit { dto, should_record })
+    }
+
+    /// Staged lane commit, phase 2: history and notifications. Runs on a
+    /// blocking thread, never on an async worker, outside `self.inner`.
+    /// History goes through the same suspicious-drop hold as the cycle
+    /// commit (`admit_observations`); notifications evaluate the shown entry
+    /// exactly like the cycle. Order: history, then notifications.
+    fn persist_lane_commit_blocking(&self, staged: StagedLaneCommit) {
+        #[cfg(test)]
+        {
+            *LANE_PERSIST_THREAD.lock().unwrap() = Some(std::thread::current().id());
+        }
+        if !staged.should_record {
+            return;
+        }
+        let usages = std::slice::from_ref(&staged.dto);
+        if let Some(history) = &self.history {
+            let observations = crate::history::observations_from_usages(usages);
+            let now_ms = self.now().timestamp_millis();
+            let stored = history.history_range(None, None, None, "24h");
+            let (accepted, confirmation_requested) =
+                self.admit_observations(&stored, observations, now_ms);
+            let _ = history.record(accepted);
+            if confirmation_requested {
+                self.request_confirmation_follow_up();
+            }
+        }
+        if let Some(lane) = &self.notifications {
+            lane.process(usages, self.now());
+        }
+    }
+
+    /// Finishes a staged lane commit: runs phase 2 on a blocking thread when
+    /// the entry's limits or health changed, then emits the snapshot. Order
+    /// is kept — the `inner` update (phase 1) happened before, and history
+    /// and notifications run before the snapshot is taken.
+    async fn finish_lane_commit<F: FnMut(RuntimeSnapshot)>(
+        self: &Arc<Self>,
+        staged: StagedLaneCommit,
+        on_snapshot: &mut F,
+    ) {
+        if staged.should_record {
+            let core = self.clone();
+            let _ =
+                tokio::task::spawn_blocking(move || core.persist_lane_commit_blocking(staged)).await;
+        }
+        on_snapshot(self.snapshot());
+    }
+
+    /// Runs one 5-second Claude live-lane tick on the owned engine.
+    ///
+    /// * Switch OFF or route override: returns immediately with zero stat,
+    ///   zero file read, zero native start and zero late publish.
+    /// * All file metadata stats, conditional file reads, native CLI reads,
+    ///   scheduling-state persists and history/notification writes run on
+    ///   blocking threads (`spawn_blocking`), never on async worker threads
+    ///   and never under `self.inner`.
+    /// * The started scheduling state is persisted BEFORE the reader launches
+    ///   claude.exe; the switch is re-checked inside the blocking call right
+    ///   before launch.
+    /// * Emits snapshots only when the visible entry or `claudeLive` changed.
+    /// * Always clears `in_flight` and publishes the final state after a
+    ///   native read — and after a panic in the prepare pass — including on
+    ///   failure, backoff, panic or join error, unless the tool switch was
+    ///   turned OFF meanwhile.
+    pub async fn run_claude_live_tick<F: FnMut(RuntimeSnapshot)>(
+        self: &Arc<Self>,
+        mut on_snapshot: F,
+    ) {
+        let (switch_on, current_claude) = {
+            let inner = self.inner.lock().unwrap();
+            let switch_on = !self.provider_disabled_locked(&inner, ProviderKind::ClaudeCode);
+            let current = inner
+                .usages
+                .iter()
+                .find(|usage| usage.id == ProviderKind::ClaudeCode.id())
+                .cloned();
+            (switch_on, current)
+        };
+        if !switch_on || !self.claude_live.server_lane_enabled() {
+            return;
+        }
+
+        let engine = self.claude_live.clone();
+        let plan = match tokio::task::spawn_blocking(move || {
+            engine.prepare_tick_blocking(true, current_claude.as_ref())
+        })
+        .await
+        {
+            Ok(plan) => plan,
+            Err(_) => {
+                // prepare panicked — possibly after record_start set
+                // read_in_flight: recover on a blocking thread and publish
+                // the final state so "checking" always ends.
+                let engine = self.claude_live.clone();
+                if let Ok(dto) =
+                    tokio::task::spawn_blocking(move || engine.recover_from_join_error()).await
+                {
+                    if let Some(staged) = self.commit_claude_lane_dto_staged(dto) {
+                        self.finish_lane_commit(staged, &mut on_snapshot).await;
+                    }
+                }
+                return;
+            }
+        };
+
+        match plan {
+            crate::claude_live_runtime::TickPlan::Idle
+            | crate::claude_live_runtime::TickPlan::Disabled => {}
+            crate::claude_live_runtime::TickPlan::Publish(dto) => {
+                if let Some(staged) = self.commit_claude_lane_dto_staged(dto) {
+                    self.finish_lane_commit(staged, &mut on_snapshot).await;
+                }
+            }
+            crate::claude_live_runtime::TickPlan::StartNativeRead {
+                checking_dto,
+                start_s,
+                previous_attempt_s,
+                baseline_fetched_at_ms,
+                cache_age_before_s,
+                schedule_snapshot,
+            } => {
+                if self.provider_kind_disabled(ProviderKind::ClaudeCode) {
+                    let engine = self.claude_live.clone();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        engine.cancel_unstarted_read(start_s, previous_attempt_s)
+                    })
+                    .await;
+                    return;
+                }
+                if let Some(staged) = self.commit_claude_lane_dto_staged(checking_dto) {
+                    self.finish_lane_commit(staged, &mut on_snapshot).await;
+                }
+                if self.provider_kind_disabled(ProviderKind::ClaudeCode) {
+                    let engine = self.claude_live.clone();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        engine.cancel_unstarted_read(start_s, previous_attempt_s)
+                    })
+                    .await;
+                    return;
+                }
+                // Persist the started scheduling state BEFORE the reader
+                // launches claude.exe, on a blocking thread outside any lock.
+                // A failed persist does not block the read: the in-memory
+                // state still gates this session.
+                {
+                    let engine = self.claude_live.clone();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        engine.persist_schedule_snapshot(schedule_snapshot)
+                    })
+                    .await;
+                }
+                let engine = self.claude_live.clone();
+                let core = Arc::downgrade(self);
+                let final_dto = match tokio::task::spawn_blocking(move || {
+                    // Last switch check inside the blocking call, immediately
+                    // before the reader launches claude.exe: a switch flipped
+                    // to OFF after the async checks still prevents the launch.
+                    let still_enabled = || {
+                        core.upgrade().is_some_and(|c| {
+                            !c.provider_kind_disabled(ProviderKind::ClaudeCode)
+                        })
+                    };
+                    engine.execute_native_read_blocking_gated(
+                        start_s,
+                        previous_attempt_s,
+                        baseline_fetched_at_ms,
+                        cache_age_before_s,
+                        &still_enabled,
+                    )
+                })
+                .await
+                {
+                    Ok(Some(dto)) => dto,
+                    // The switch went OFF before launch; the read was rolled
+                    // back inside the blocking call. Nothing to publish.
+                    Ok(None) => return,
+                    Err(_) => {
+                        let engine = self.claude_live.clone();
+                        match tokio::task::spawn_blocking(move || engine.recover_from_join_error())
+                            .await
+                        {
+                            Ok(dto) => dto,
+                            Err(_) => return,
+                        }
+                    }
+                };
+                if let Some(staged) = self.commit_claude_lane_dto_staged(final_dto) {
+                    self.finish_lane_commit(staged, &mut on_snapshot).await;
+                }
+            }
+        }
+    }
+
     /// Read-only source data for the diagnostics safety layer. These are the
     /// runtime's normalized DTOs and structured failures only; provider
     /// response payloads are never retained here and cannot cross this API.
@@ -5104,6 +5474,49 @@ impl RuntimeCore {
             .collect();
         earliest_reset_wake_at(&eligible, self.now())
     }
+}
+
+/// Builds the production Claude live engine with the ONE reviewed runtime
+/// entry point into `claude_cli::refresh_native_blocking`. Audited by S8.
+fn production_claude_live_engine(
+    clock: Arc<dyn Fn() -> DateTime<Utc> + Send + Sync>,
+) -> Arc<crate::claude_live_runtime::ClaudeLiveEngine> {
+    Arc::new(
+        crate::claude_live_runtime::ClaudeLiveEngine::new(
+            clock,
+            Arc::new(crate::claude_live_runtime::SystemClaudeSourceReader),
+            Arc::new(|| match crate::claude_cli::refresh_native_blocking() {
+            Ok(obs) => Ok(crate::claude_live_runtime::NativeObservation {
+                five_hour: obs.five_hour.map(|w| crate::claude_live_runtime::NativeWindow {
+                    used_percent: w.used_percent,
+                    resets_at: w.resets_at,
+                }),
+                seven_day: obs.seven_day.map(|w| crate::claude_live_runtime::NativeWindow {
+                    used_percent: w.used_percent,
+                    resets_at: w.resets_at,
+                }),
+            }),
+            Err(crate::claude_cli::NativeFailure::Busy) => {
+                Err(crate::claude_live_runtime::NativeReadError::Busy)
+            }
+            Err(crate::claude_cli::NativeFailure::Cooldown) => {
+                Err(crate::claude_live_runtime::NativeReadError::Cooldown)
+            }
+            Err(crate::claude_cli::NativeFailure::UnsupportedCli) => {
+                Err(crate::claude_live_runtime::NativeReadError::UnsupportedCli)
+            }
+            Err(crate::claude_cli::NativeFailure::UnsupportedRoute) => {
+                Err(crate::claude_live_runtime::NativeReadError::UnsupportedRoute)
+            }
+            Err(crate::claude_cli::NativeFailure::Unavailable) => {
+                Err(crate::claude_live_runtime::NativeReadError::Unavailable)
+            }
+        }),
+        )
+        .with_schedule_store(Arc::new(
+            crate::claude_live_runtime::FileScheduleStore::new(),
+        )),
+    )
 }
 
 /// Nanosecond-derived jitter in `0..ms` — no new dependency, and the intent
@@ -5732,6 +6145,8 @@ pub fn start(app: AppHandle) -> RuntimeHandle {
                     // The wake refresh replaces the pending tick; the next
                     // interval starts counting from now.
                     scheduler_handle.request_refresh_on_wake();
+                    // Schedule one post-resume Claude live read 60 s later.
+                    scheduler_handle.core.note_claude_resume();
                 }
                 SchedulerOutcome::ResetWake => {
                     // Like the suspend wake, the reset wake is a real cycle,
@@ -5743,6 +6158,27 @@ pub fn start(app: AppHandle) -> RuntimeHandle {
             }
         }
     });
+
+    // ---- Claude live lane: 5-second metadata tick ----
+    // Active only while the Claude Code tool switch is ON and no route
+    // override disables the server lane. All file stats, reads and native
+    // reads run on blocking threads through RuntimeCore's owned engine.
+    let lane_handle = handle.clone();
+    tauri::async_runtime::spawn(async move {
+        loop {
+            tokio::time::sleep(Duration::from_secs(
+                crate::claude_live_lane::TICK_S as u64,
+            ))
+            .await;
+            lane_handle
+                .core
+                .run_claude_live_tick(|snapshot| {
+                    let _ = lane_handle.app.emit(SNAPSHOT_EVENT, &snapshot);
+                })
+                .await;
+        }
+    });
+
     handle
 }
 
@@ -6102,6 +6538,7 @@ mod tests {
             error_category: None,
             error_http_status: None,
             claude_statusline_times: None,
+            claude_live: None,
             source_updated_at: None,
             data_freshness: None,
             reset_credits: None,
@@ -6472,8 +6909,15 @@ mod tests {
         assert_eq!(observations[0].observed_at, dto.limits[0].observed_at.clone().unwrap());
         assert_eq!(observations[1].observed_at, dto.limits[1].observed_at.clone().unwrap());
         assert_ne!(observations[0].observed_at, observations[1].observed_at);
-        let wire = serde_json::to_value(dto).unwrap();
-        assert!(wire["limits"][0].get("observedAt").is_none());
+        let wire = serde_json::to_value(&dto).unwrap();
+        // The wire contract now carries limits[].observedAt: the true
+        // per-window observation time (changed on purpose for the live
+        // lane; the frontend is built against it).
+        assert!(wire["limits"][0].get("observedAt").is_some());
+        assert_eq!(
+            wire["limits"][0]["observedAt"].as_str().unwrap(),
+            dto.limits[0].observed_at.as_deref().unwrap()
+        );
     }
 
     #[test]
@@ -9948,6 +10392,7 @@ mod tests {
             error_category: None,
             error_http_status: None,
             claude_statusline_times: None,
+            claude_live: None,
             source_updated_at: None,
             data_freshness: None,
             reset_credits: None,

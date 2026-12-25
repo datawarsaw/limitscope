@@ -63,21 +63,25 @@ async function render(element: React.ReactNode) {
 }
 
 describe("Claude Code provider presentation", () => {
-  it("uses a short name and features the 7-day window on the floating deck", () => {
+  it("uses a short name and leads with the 5-hour window on the floating deck", () => {
     expect(shortProviderName(live)).toBe("Claude");
     const [item] = floatingQuotaItems([live]);
-    expect(item.windowLabel).toBe("7-day");
-    expect(item.usedPercent).toBe(41.2);
+    // The 5-hour session window leads: the weekly pool (41.2%) is below the
+    // 80% takeover threshold, so the segment shows the window a working
+    // session spends, and the weekly window rides along as the secondary.
+    expect(item.windowLabel).toBe("5-hour");
+    expect(item.usedPercent).toBe(23.5);
+    expect(item.secondary).toEqual({ label: "7-day", usedPercent: 41.2 });
     expect(item.windows.map((w) => [w.label, w.usedPercent])).toEqual([
       ["5-hour", 23.5],
       ["7-day", 41.2],
     ]);
   });
 
-  it("renders Weekly reset in for Claude Code 7-day countdown while retaining 7-day window metadata", async () => {
+  it("renders the leading 5-hour countdown while retaining both windows' metadata", async () => {
     const [item] = floatingQuotaItems([live]);
-    expect(item.windowLabel).toBe("7-day");
-    expect(item.primaryReset?.label).toBe("7-day");
+    expect(item.windowLabel).toBe("5-hour");
+    expect(item.primaryReset?.label).toBe("5-hour");
 
     await render(
       <FloatingProviderPopover
@@ -94,11 +98,13 @@ describe("Claude Code provider presentation", () => {
       />,
     );
 
+    // The headline countdown describes the same window as the headline
+    // number: the 5-hour window's own reset (15:00, three hours out).
     expect(container.querySelector(".fq-primary-reset")?.textContent).toBe(
-      "Weekly reset in 2d 12h",
+      "5-hour reset in 3h 0m",
     );
-    // The detail row names the same window Weekly; the raw "7-day" label
-    // stays in the stored metadata asserted above.
+    // The detail rows keep both windows; the weekly one is named Weekly
+    // while the raw "7-day" label stays in the stored metadata asserted above.
     const windowLabels = Array.from(
       container.querySelectorAll(".fq-window-label"),
     ).map((el) => el.textContent);
@@ -173,7 +179,11 @@ describe("Claude Code provider presentation", () => {
     await render(<PrimaryQuotaPanel usage={stale} now={now} predictionFor={() => undefined} perspective="used" />);
     expect(container.textContent).toContain("Last known");
     expect(container.textContent).toContain("7d usage changed: 4h ago");
-    expect(container.textContent).toContain("41% used");
+    // The headline leads with the same window the floating bar shows: the
+    // 80% rule keeps the 5-hour window ahead while the weekly pool (41%) is
+    // under the takeover threshold, and the panel words it as the bar does.
+    expect(container.querySelector(".primary-window")?.textContent).toBe("5-hour");
+    expect(container.querySelector(".primary-percent")?.textContent).toBe("24% used");
     await render(<FloatingProviderPopover item={floatingQuotaItems([stale], now)[0]} pinned={false} now={now} note={null} align={0} exiting={false} onMouseEnter={() => {}} onMouseLeave={() => {}} onFocus={() => {}} onBlur={() => {}} />);
     expect(container.textContent).toContain("Last known");
     expect(container.textContent).toContain("7d usage changed: 4h ago");

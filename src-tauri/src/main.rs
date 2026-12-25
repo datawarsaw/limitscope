@@ -3,7 +3,11 @@
 
 mod antigravity;
 mod claude_cli;
+mod claude_live;
+mod claude_live_lane;
+mod claude_live_runtime;
 mod claude_statusline;
+mod claude_usage_cache;
 mod codex;
 mod codex_accounts;
 mod codex_login;

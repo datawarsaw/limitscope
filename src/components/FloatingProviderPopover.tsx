@@ -1,5 +1,12 @@
 import { useEffect, useRef } from "react";
 import type { CSSProperties, FocusEvent } from "react";
+import type { ClaudeLiveUsage } from "../types";
+import {
+  claudeAgePresentation,
+  claudeLiveNoteLines,
+  formatReadingAge,
+  type ClaudeAgePresentation,
+} from "../lib/claudeLive";
 import { formatCountdown } from "../lib/format";
 import { claudeTimesNote } from "../lib/v03Integration";
 import type { FloatingQuotaItem } from "../lib/floatingQuota";
@@ -48,6 +55,14 @@ function primaryResetLine(
  * One window inventory row: label, remaining value with countdown, and a
  * thin semantic meter. Values stay neutral text; the meter carries the
  * quota color, matching the approved card.
+ *
+ * Ages follow the shared rule (claudeAgePresentation): in "rows" mode a
+ * dated window states its own age on the label line, so the value line below
+ * never wraps onto a second line at normal card width; in "single" mode no
+ * row states an age — the card's bottom line carries it. The age is plain
+ * text, not a live region: it changes with the clock and must not be
+ * announced every time it does. A window that has not started says so
+ * instead of showing a percentage.
  */
 function WindowRow({
   item,
@@ -55,6 +70,9 @@ function WindowRow({
   usedPercent,
   resetAt,
   resetText,
+  observedAt,
+  notStarted = false,
+  ageMode,
   now,
 }: {
   item: FloatingQuotaItem;
@@ -62,6 +80,9 @@ function WindowRow({
   usedPercent: number;
   resetAt: string | null;
   resetText?: string;
+  observedAt?: string;
+  notStarted?: boolean;
+  ageMode: ClaudeAgePresentation["mode"];
   now: Date;
 }) {
   const presentation = floatingQuotaPresentation(
@@ -69,42 +90,94 @@ function WindowRow({
     FLOATING_QUOTA_PERSPECTIVE,
   );
   const countdown = resetAt ? formatCountdown(resetAt, now) : null;
+  const age = ageMode === "rows" ? formatReadingAge(observedAt, now) : null;
   return (
     <div className="fq-window-row" key={label}>
-      <span className="fq-window-label">{label}</span>
+      <div className="fq-window-head">
+        <span className="fq-window-label">{label}</span>
+        {age ? <span className="fq-window-age">{age}</span> : null}
+      </div>
       <div className="fq-window-body">
         <p className="fq-window-line">
-          <span className="fq-window-value">
-            {presentation.displayPercentText}
-          </span>
-          {presentation.displayPercent !== null ? (
-            <span> remaining</span>
-          ) : null}
-          {countdown ? (
-            <span className="fq-window-count">
-              {" · resets in "}
-              <span className="fq-window-strong">{countdown}</span>
-            </span>
-          ) : null}
-          {resetText ? <span className="fq-observed-reset">{` · At observation: ${resetText}`}</span> : null}
+          {notStarted ? (
+            <span className="fq-window-value">Not started</span>
+          ) : (
+            <>
+              <span className="fq-window-value">
+                {presentation.displayPercentText}
+              </span>
+              {presentation.displayPercent !== null ? (
+                <span> remaining</span>
+              ) : null}
+              {/* Each trailing fact is its own inline block, separated by a
+                  real space, so a long row wraps between facts and never
+                  inside one — and never overflows the card. */}
+              {countdown ? (
+                <>
+                  {" "}
+                  <span className="fq-window-count">
+                    · resets in <span className="fq-window-strong">{countdown}</span>
+                  </span>
+                </>
+              ) : null}
+              {resetText ? <span className="fq-observed-reset">{` · At observation: ${resetText}`}</span> : null}
+            </>
+          )}
         </p>
-        <span
-          className="fq-meter fq-meter-row"
-          data-quota={quotaColorLevel(presentation)}
-          role="progressbar"
-          aria-label={`${item.name} ${label} quota · ${presentation.ariaLabel}`}
-          aria-valuemin={0}
-          aria-valuemax={100}
-          aria-valuenow={presentation.meterAriaValueNow ?? undefined}
-          aria-valuetext={presentation.meterAriaValueText}
-        >
+        {notStarted ? null : (
           <span
-            className="fq-meter-fill"
-            style={{ width: `${presentation.meterPercent ?? 0}%` }}
-          />
-        </span>
+            className="fq-meter fq-meter-row"
+            data-quota={quotaColorLevel(presentation)}
+            role="progressbar"
+            aria-label={`${item.name} ${label} quota · ${presentation.ariaLabel}`}
+            aria-valuemin={0}
+            aria-valuemax={100}
+            aria-valuenow={presentation.meterAriaValueNow ?? undefined}
+            aria-valuetext={presentation.meterAriaValueText}
+          >
+            <span
+              className="fq-meter-fill"
+              style={{ width: `${presentation.meterPercent ?? 0}%` }}
+            />
+          </span>
+        )}
       </div>
     </div>
+  );
+}
+
+/**
+ * What the Claude Code live check is doing: at most two quiet lines under
+ * the quota windows. A healthy check states only when the next one is due;
+ * a check that cannot run says so, and that the reading shown is the last
+ * one, in the amber a retained reading wears elsewhere on the card.
+ *
+ * In "single" age mode the second line is the combined age line ("Updated
+ * 2 min ago · next check in about 4 min") instead of the bare next-check
+ * line, so the schedule is never stated twice; in "rows" mode each window
+ * row carries its own age and this keeps the plain next-check line.
+ */
+function ClaudeLiveNote({
+  live,
+  hasReading,
+  agePres,
+  now,
+}: {
+  live: ClaudeLiveUsage;
+  hasReading: boolean;
+  agePres: ClaudeAgePresentation;
+  now: Date;
+}) {
+  const note = claudeLiveNoteLines(live, hasReading, now);
+  const secondLine =
+    agePres.mode === "single" && agePres.line ? agePres.line : note.nextCheck;
+  if (!note.state && !secondLine) return null;
+  const className = "fq-popover-note" + (note.degraded ? " is-degraded" : "");
+  return (
+    <>
+      {note.state ? <p className={className}>{note.state}</p> : null}
+      {secondLine ? <p className="fq-popover-note">{secondLine}</p> : null}
+    </>
   );
 }
 
@@ -150,6 +223,14 @@ export function FloatingProviderPopover({
     FLOATING_QUOTA_PERSPECTIVE,
   );
   const reset = primaryResetLine(item, now);
+  // The shared age rule for this card: one bottom line when both windows
+  // were observed within a minute of each other, per-row ages otherwise.
+  const agePres = claudeAgePresentation(
+    item.claudeLive ?? null,
+    item.windows,
+    item.windowLabel,
+    now,
+  );
   const resetCredits = formatResetCredits(
     { id: item.providerId, resetCredits: item.resetCredits },
     now.getTime(),
@@ -251,6 +332,9 @@ export function FloatingProviderPopover({
                 usedPercent={window.usedPercent}
                 resetAt={window.resetAt}
                 resetText={window.resetText}
+                observedAt={window.observedAt}
+                notStarted={window.notStarted === true}
+                ageMode={agePres.mode}
                 now={now}
               />
             ))}
@@ -289,10 +373,18 @@ export function FloatingProviderPopover({
             {item.error}
           </p>
         ) : null}
-        {!note && item.providerId === "claude-code" ? (
+        {/* Claude Code's source note. A live block replaces the long
+            statusLine explanation with the short live-check lines (next
+            check, checking, backoff). The lines are plain text, never a
+            live region: the countdown in them changes with the clock and
+            must not be announced each time it does. Without a live block —
+            an older runtime — the statusLine explanation stays. */}
+        {item.claudeLive ? (
+          <ClaudeLiveNote live={item.claudeLive} hasReading={item.windows.some((window) => !window.notStarted)} agePres={agePres} now={now} />
+        ) : item.providerId === "claude-code" && !note ? (
           <p className="fq-popover-note">{claudeTimesNote(item.claudeStatuslineTimes, now)}</p>
         ) : null}
-        {note ? <p className="fq-popover-note">{note}</p> : null}
+        {item.claudeLive ? null : note ? <p className="fq-popover-note">{note}</p> : null}
 
         {item.accountLabel ? (
           <footer className="fq-footer">

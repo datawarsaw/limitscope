@@ -80,9 +80,12 @@ describe("Claude Code weekly detail row", () => {
     const [item] = floatingQuotaItems([claude]);
 
     // The stored window metadata keeps the raw label the runtime reported:
-    // primary-window selection, history and metrics all key on it.
-    expect(item.windowLabel).toBe("7-day");
-    expect(item.primaryReset?.label).toBe("7-day");
+    // history and metrics all key on it. The bar leads with the 5-hour
+    // session window (the weekly pool is below the 80% takeover threshold),
+    // and the weekly window rides along as the secondary marker.
+    expect(item.windowLabel).toBe("5-hour");
+    expect(item.primaryReset?.label).toBe("5-hour");
+    expect(item.secondary).toEqual({ label: "7-day", usedPercent: 41.2 });
     expect(item.windows.map((w) => [w.label, w.usedPercent, w.resetAt])).toEqual([
       ["5-hour", 23.5, "2026-11-17T15:00:00.000Z"],
       ["7-day", 41.2, "2026-11-20T00:00:00.000Z"],
@@ -95,22 +98,22 @@ describe("Claude Code weekly detail row", () => {
     expect(rowLabels(view)).toEqual(["5-hour", "Weekly"]);
     expect(view.container.textContent).not.toContain("7-day");
 
-    // The headline and the countdown are unchanged.
+    // The headline and the countdown describe the leading 5-hour window.
     expect(view.container.querySelector(".fq-value-num")?.textContent).toBe(
-      "59%",
+      "77%",
     );
     expect(view.container.querySelector(".fq-value-unit")?.textContent).toBe(
       "remaining",
     );
     expect(
       view.container.querySelector(".fq-primary-reset")?.textContent,
-    ).toBe("Weekly reset in 2d 12h");
+    ).toBe("5-hour reset in 3h 0m");
 
     // The quota percentages and the server reset timestamps are unchanged.
-    expect(item.percent).toBe(41);
-    expect(item.usedPercent).toBe(41.2);
-    expect(item.resetAt).toBe("2026-11-20T00:00:00.000Z");
-    expect(item.primaryReset?.resetAt).toBe("2026-11-20T00:00:00.000Z");
+    expect(item.percent).toBe(24);
+    expect(item.usedPercent).toBe(23.5);
+    expect(item.resetAt).toBe("2026-11-17T15:00:00.000Z");
+    expect(item.primaryReset?.resetAt).toBe("2026-11-17T15:00:00.000Z");
     expect(rowValues(view)).toEqual(["77%", "59%"]);
     expect(
       view.container.querySelectorAll(".fq-window-row")[1].textContent,

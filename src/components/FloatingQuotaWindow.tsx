@@ -31,7 +31,7 @@ import {
   type FloatingDockMode,
 } from "../lib/floatingWindowPrefs";
 import type { SmartDockGesture } from "../lib/smartDocking";
-import { readDevFixture } from "../dev/usageFixtures";
+import { devTickClaude, readDevFixture } from "../dev/usageFixtures";
 import { FloatingDockStrip } from "./FloatingDockStrip";
 import { FloatingQuotaBar } from "./FloatingQuotaBar";
 
@@ -67,14 +67,16 @@ const DOCK_LEAVE_GRACE_MS = 140;
 export const LOCATE_PULSE_MS = 1600;
 
 export function FloatingQuotaWindow() {
-  const devOverlay =
+  const devParams =
     import.meta.env.DEV && typeof window !== "undefined"
-      ? new URLSearchParams(window.location.search).get("overlay")
+      ? new URLSearchParams(window.location.search)
       : null;
+  const devOverlay = devParams?.get("overlay") ?? null;
   const devFixture =
-    import.meta.env.DEV && typeof window !== "undefined"
-      ? readDevFixture(window.location.search)
-      : null;
+    devParams ? readDevFixture(devParams.toString()) : null;
+  // Dev-only (`?tick=<ms>`): a real new value arrives on a timer, so the
+  // segment's value motion can be watched in a browser.
+  const devTickMs = Number(devParams?.get("tick"));
   const { settings, providerMonitored } = useSettings();
   // The floating window is a read-only view: it never writes a preference, so
   // it cannot push a stale cadence into the shared runtime and race the
@@ -88,7 +90,18 @@ export function FloatingQuotaWindow() {
     refreshWallet,
     walletRefreshing = false,
   } = useProviderUsage();
-  const allUsages = devFixture?.usages ?? runtimeUsages;
+  const [devStep, setDevStep] = useState(0);
+  useEffect(() => {
+    if (!devFixture || !Number.isFinite(devTickMs) || devTickMs <= 0) return;
+    const timer = window.setInterval(
+      () => setDevStep((step) => step + 1),
+      devTickMs,
+    );
+    return () => window.clearInterval(timer);
+  }, [devFixture, devTickMs]);
+  const allUsages = devFixture
+    ? devTickClaude(devFixture.usages, devStep)
+    : runtimeUsages;
   const usages = monitoredTools(allUsages, providerMonitored, devFixture?.disabledProviderIds ?? disabledProviderIds);
   // Wallets are an independent snapshot collection: hidden-provider
   // preferences never filter them, and an older runtime without the field
@@ -122,7 +135,10 @@ export function FloatingQuotaWindow() {
       ? { id: "openai-codex", pinned: false }
       : devOverlay === "quick"
         ? { id: "openai-codex", pinned: true }
-        : null,
+        : // Any other value names a provider of the fixture to pin open.
+          devOverlay && devFixture?.usages.some((usage) => usage.id === devOverlay)
+          ? { id: devOverlay, pinned: true }
+          : null,
   );
   const [menuOpen, setMenuOpen] = useState(false);
   // The card that is playing its close fade: detail became null but the card

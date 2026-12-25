@@ -1,4 +1,9 @@
-import type { ApiWallet, ProviderUsage } from "../types";
+import type {
+  ApiWallet,
+  ClaudeLiveUsage,
+  LimitWindow,
+  ProviderUsage,
+} from "../types";
 import {
   QUOTA_PERSPECTIVES,
   THEMES,
@@ -731,6 +736,7 @@ function buildFixtures(): Record<string, DevFixture> {
       byRange: { "24h": e, "7d": e7 },
     },
   });
+  Object.assign(byName, claudeLiveFixtures(floatingNow, floatingReset, e, e7));
 
   const built: Record<string, DevFixture> = {};
   for (const [name, fixture] of Object.entries(byName)) {
@@ -1067,6 +1073,338 @@ function intelligenceFixtures(now: number): Record<string, DevFixture> {
     };
   }
   return built;
+}
+
+/* ----------------------------------------------------------------- */
+/* Claude Code live-quota fixtures (floating bar + dashboard).        */
+/* ----------------------------------------------------------------- */
+
+const MIN = 60 * 1000;
+
+type ClaudeFixtureWindow = {
+  usedPercent: number;
+  /** How long ago this window was observed; absent leaves it undated. */
+  observedAgoMs?: number;
+};
+
+/** The wire's `observedAt` for a dated fixture window. */
+function observed(
+  window: ClaudeFixtureWindow,
+  now: number,
+  legacy: boolean,
+): { observedAt?: string } {
+  return !legacy && window.observedAgoMs !== undefined
+    ? { observedAt: iso(now - window.observedAgoMs) }
+    : {};
+}
+
+/**
+ * One Claude Code entry shaped like the live runtime's: both subscription
+ * windows, each with its own observation time, plus the live block when the
+ * runtime reports one. `legacy` is an older runtime instead: no observation
+ * times, no live block, and the statusLine times the old presentation reads.
+ */
+function claudeLiveUsage(
+  now: number,
+  windows: {
+    fiveHour?: ClaudeFixtureWindow;
+    /** A 5-hour window at 0% with no reset time: no session has started. */
+    fiveHourNotStarted?: boolean;
+    weekly: ClaudeFixtureWindow;
+  },
+  live?: ClaudeLiveUsage,
+  legacy = false,
+): ProviderUsage {
+  const limits: LimitWindow[] = [];
+  if (windows.fiveHourNotStarted) {
+    limits.push({ label: "5-hour", usedPercent: 0 });
+  } else if (windows.fiveHour) {
+    limits.push({
+      label: "5-hour",
+      usedPercent: windows.fiveHour.usedPercent,
+      resetAt: iso(now + 161 * MIN),
+      ...observed(windows.fiveHour, now, legacy),
+    });
+  }
+  limits.push({
+    label: "7-day",
+    usedPercent: windows.weekly.usedPercent,
+    resetAt: iso(now + 76 * HOUR),
+    ...observed(windows.weekly, now, legacy),
+  });
+  return {
+    id: "claude-code",
+    name: "Claude Code",
+    status: "ok",
+    health: "live",
+    checkedAt: iso(now),
+    limits,
+    ...(live ? { claudeLive: live } : {}),
+    ...(legacy
+      ? {
+          claudeStatuslineTimes: {
+            receiptAt: iso(now - 1 * MIN),
+            fiveHourChangedAt: iso(now - 2 * MIN),
+            sevenDayChangedAt: iso(now - 4 * HOUR),
+          },
+        }
+      : {}),
+  };
+}
+
+/**
+ * The Claude Code live fixtures, one per state the live wire contract can
+ * report. Each is the same five-segment bar — the tightest everyday layout,
+ * with a neighbour on each side of the Claude segment — and Claude Code is
+ * the most depleted provider in every one, so the dashboard opens on its
+ * panel.
+ *
+ *   bar:       `?surface=floating&fixture=claude-live[&overlay=claude-code]`
+ *   dashboard: `?fixture=claude-live`
+ */
+function claudeLiveFixtures(
+  now: number,
+  reset: string,
+  empty24: UsageAnalytics,
+  empty7: UsageAnalytics,
+): Record<
+  string,
+  { usages: ProviderUsage[]; byRange: Record<"24h" | "7d", UsageAnalytics> }
+> {
+  const around = (claude: ProviderUsage): ProviderUsage[] => [
+    usage("openai-codex", "OpenAI / Codex", [
+      { label: "Weekly", usedPercent: 21, resetAt: reset },
+    ]),
+    claude,
+    usage("zai", "Z.ai", [{ label: "Weekly", usedPercent: 17, resetAt: reset }]),
+    usage("opencode-go", "OpenCode Go", [
+      { label: "30-day", usedPercent: 6, resetAt: reset },
+    ]),
+    usage("antigravity", "Google Antigravity", [
+      { label: "Gemini Weekly", usedPercent: 12, resetAt: reset },
+    ]),
+  ];
+  const entry = (claude: ProviderUsage) => ({
+    usages: around(claude),
+    byRange: { "24h": empty24, "7d": empty7 },
+  });
+  // A crowded bar: the same healthy Claude segment with two more providers
+  // (seven segments in all: the compact density) or four more (nine: the
+  // squeezed, stacked layout).
+  const crowded = (claude: ProviderUsage, extraCount: 2 | 4) => {
+    const extra = [
+      usage("grok", "Grok (xAI)", [
+        { label: "Weekly credits", usedPercent: 29, resetAt: reset },
+      ]),
+      usage("mistral", "Mistral", [
+        { label: "Vibe Budget", usedPercent: 4, resetAt: reset },
+      ]),
+      usage("minimax-token-plan", "MiniMax Token Plan", [
+        { label: "Weekly", usedPercent: 18, resetAt: reset },
+      ]),
+      usage("qwen-token-plan", "Qwen Token Plan", [
+        { label: "Monthly", usedPercent: 15, resetAt: reset },
+      ]),
+      usage("opendesign", "OpenDesign", [
+        { label: "7-day", usedPercent: 9, resetAt: reset },
+      ]),
+      usage("zai:backup", "Z.ai · backup", [
+        { label: "Weekly", usedPercent: 33, resetAt: reset },
+      ]),
+    ].slice(0, extraCount);
+    return { usages: [...around(claude), ...extra], byRange: { "24h": empty24, "7d": empty7 } };
+  };
+  const live = (
+    state: ClaudeLiveUsage["state"],
+    extra: Partial<ClaudeLiveUsage> = {},
+  ): ClaudeLiveUsage => ({ state, source: "server", ...extra });
+  const healthy = claudeLiveUsage(
+    now,
+    {
+      fiveHour: { usedPercent: 23.5, observedAgoMs: 2 * MIN },
+      weekly: { usedPercent: 41.2, observedAgoMs: 9 * MIN },
+    },
+    live("ok", {
+      observedAt: iso(now - 2 * MIN),
+      nextCheckAt: iso(now + 4 * MIN),
+    }),
+  );
+
+  return {
+    // Healthy: both windows dated, the next check scheduled. The windows
+    // were observed 7 minutes apart, so each row states its own age.
+    "claude-live": entry(healthy),
+    // Healthy with both windows observed within a minute of each other:
+    // the card and the dashboard drop the per-row ages and show one bottom
+    // line ("Updated 2 min ago · next check in about 4 min") instead.
+    "claude-synced": entry(
+      claudeLiveUsage(
+        now,
+        {
+          fiveHour: { usedPercent: 23.5, observedAgoMs: 2 * MIN },
+          weekly: { usedPercent: 41.2, observedAgoMs: 2 * MIN },
+        },
+        live("ok", {
+          observedAt: iso(now - 2 * MIN),
+          nextCheckAt: iso(now + 4 * MIN),
+        }),
+      ),
+    ),
+    // A check is running right now: the mark pulses, no schedule is stated.
+    "claude-checking": entry(
+      claudeLiveUsage(
+        now,
+        {
+          fiveHour: { usedPercent: 31.2, observedAgoMs: 5 * MIN },
+          weekly: { usedPercent: 44, observedAgoMs: 6 * MIN },
+        },
+        live("checking", { observedAt: iso(now - 5 * MIN) }),
+      ),
+    ),
+    // Claude is limiting checks: the reading is retained and past its fresh
+    // age, so the segment is marked Last known.
+    "claude-backoff": entry(
+      claudeLiveUsage(
+        now,
+        {
+          fiveHour: { usedPercent: 58.4, observedAgoMs: 22 * MIN },
+          weekly: { usedPercent: 71.5, observedAgoMs: 22 * MIN },
+        },
+        live("backoff", {
+          observedAt: iso(now - 22 * MIN),
+          nextCheckAt: iso(now + 12 * MIN),
+        }),
+      ),
+    ),
+    // The weekly window is nearly spent and more used than the 5-hour one,
+    // so it leads the segment.
+    "claude-weekly": entry(
+      claudeLiveUsage(
+        now,
+        {
+          fiveHour: { usedPercent: 46, observedAgoMs: 1 * MIN },
+          weekly: { usedPercent: 86.3, observedAgoMs: 3 * MIN },
+        },
+        live("ok", {
+          observedAt: iso(now - 1 * MIN),
+          nextCheckAt: iso(now + 2 * MIN),
+        }),
+      ),
+    ),
+    // No session is running: the 5-hour window has not started, so the
+    // weekly window leads and the card says "Not started" for the other.
+    "claude-not-started": entry(
+      claudeLiveUsage(
+        now,
+        {
+          fiveHourNotStarted: true,
+          weekly: { usedPercent: 38, observedAgoMs: 4 * MIN },
+        },
+        live("ok", {
+          observedAt: iso(now - 4 * MIN),
+          nextCheckAt: iso(now + 3 * MIN),
+        }),
+      ),
+    ),
+    // Live checks cannot run; the last reading is retained and dated.
+    "claude-unavailable": entry(
+      claudeLiveUsage(
+        now,
+        {
+          fiveHour: { usedPercent: 64, observedAgoMs: 40 * MIN },
+          weekly: { usedPercent: 52.6, observedAgoMs: 40 * MIN },
+        },
+        live("unavailable", {
+          source: "statusline",
+          observedAt: iso(now - 40 * MIN),
+        }),
+      ),
+    ),
+    // An older runtime: no live block and no observation times, only the
+    // statusLine times, so the statusLine presentation stays as it was.
+    "claude-legacy": entry(
+      claudeLiveUsage(
+        now,
+        { fiveHour: { usedPercent: 23.5 }, weekly: { usedPercent: 41.2 } },
+        undefined,
+        true,
+      ),
+    ),
+    // Idle lane between its 30-minute checks: the reading is 20 minutes old
+    // and the next check is scheduled in 10, and nothing is wrong. The
+    // backend health for a reading this old is "stale" (15-minute cutoff),
+    // which is what used to turn the segment amber; the shared helper keeps
+    // it "Recent" with normal styling and the exact age text.
+    "claude-idle-20min": entry({
+      ...claudeLiveUsage(
+        now,
+        {
+          fiveHour: { usedPercent: 23.5, observedAgoMs: 20 * MIN },
+          weekly: { usedPercent: 41.2, observedAgoMs: 20 * MIN },
+        },
+        live("ok", {
+          observedAt: iso(now - 20 * MIN),
+          nextCheckAt: iso(now + 10 * MIN),
+        }),
+      ),
+      health: "stale",
+      status: "stale",
+      dataFreshness: "stale",
+    }),
+    // A healthy active cycle whose previous check replayed the still-valid
+    // cache: the reading is 7 minutes old and the next check is scheduled in
+    // 5. Under the old six-minute live age this already read "Recent"; with
+    // the eight-minute live age it stays "Live" through the whole cycle.
+    "claude-7min": entry(
+      claudeLiveUsage(
+        now,
+        {
+          fiveHour: { usedPercent: 23.5, observedAgoMs: 7 * MIN },
+          weekly: { usedPercent: 41.2, observedAgoMs: 7 * MIN },
+        },
+        live("ok", {
+          observedAt: iso(now - 7 * MIN),
+          nextCheckAt: iso(now + 5 * MIN),
+        }),
+      ),
+    ),
+    // The healthy segment on a crowded bar: seven segments (compact
+    // density) and nine (the squeezed, stacked layout).
+    "claude-live-seven": crowded(healthy, 2),
+    "claude-live-nine": crowded(healthy, 4),
+  };
+}
+
+/**
+ * Dev-only "a real new value arrives" step for `?tick=<ms>`: the Claude
+ * Code 5-hour reading moves between two fixture values, each stamped as a
+ * new observation, so the segment's value motion can be watched in a
+ * browser. Fixture-side only — the runtime delivers real snapshots.
+ */
+export function devTickClaude(
+  usages: readonly ProviderUsage[],
+  step: number,
+): ProviderUsage[] {
+  if (step === 0) return [...usages];
+  const now = Date.now();
+  return usages.map((entry) => {
+    if (entry.id !== "claude-code") return entry;
+    return {
+      ...entry,
+      limits: entry.limits.map((limit) =>
+        limit.label === "5-hour"
+          ? {
+              ...limit,
+              usedPercent: limit.usedPercent + (step % 2 === 1 ? 6.4 : 0),
+              observedAt: iso(now),
+            }
+          : limit,
+      ),
+      claudeLive: entry.claudeLive
+        ? { ...entry.claudeLive, observedAt: iso(now) }
+        : undefined,
+    };
+  });
 }
 
 let fixtures: Record<string, DevFixture> | null = null;

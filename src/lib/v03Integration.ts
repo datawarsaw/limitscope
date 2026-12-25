@@ -1,6 +1,12 @@
 import type { QuotaObservation } from "./quotaHistory";
 import type { QuotaPrediction } from "./prediction/types";
 import { formatAge, formatTime } from "./format";
+import {
+  claudeLiveFreshness,
+  claudeLiveNote,
+  claudeLiveNoteText,
+  type ClaudeLiveFreshness,
+} from "./claudeLive";
 import { baseProviderId, CLAUDE_CODE_PROVIDER_ID } from "./providerIds";
 import type { ProviderUsage } from "../types";
 
@@ -22,6 +28,26 @@ export type ProviderStatusPresentation = {
 };
 
 const CLAUDE_WINDOW_FRESH_MS = 15 * 60 * 1000;
+
+/**
+ * How a live-checked Claude Code reading is labelled by the age of the
+ * window that is shown: "Live" while it was observed within the last eight
+ * minutes (the lane's true cadence is about six), "Recent" after that, and
+ * "Last known" only once the reading is past fifteen minutes AND something
+ * is wrong — the lane is backing off or unavailable, the next check is
+ * missing or overdue (never mid-check), or the reading is over forty
+ * minutes old. A healthy idle lane between its 15-30 minute checks stays
+ * "Recent". Both fresh states keep the healthy class, exactly like the
+ * statusLine rule below.
+ */
+const CLAUDE_LIVE_FRESHNESS_LABELS: Record<
+  ClaudeLiveFreshness,
+  ProviderStatusPresentation
+> = {
+  live: { label: "Live", className: "ok" },
+  recent: { label: "Recent", className: "ok" },
+  "last-known": { label: "Last known", className: "stale" },
+};
 
 function validTime(value: string | undefined): string | undefined {
   if (!value || Number.isNaN(Date.parse(value))) return undefined;
@@ -145,6 +171,12 @@ export function visiblePrediction(
  * Exception (presentation-only): for Claude Code's passive statusLine source,
  * the top status badge and provider icon reflect the 5-hour window's own
  * confirmation recency (15-minute cutoff), independent of 7-day window age.
+ * While the runtime reports a live block, that rule gives way to the age of
+ * the window the floating bar shows (claudeLiveFreshness): "Live" up to eight
+ * minutes, "Recent" after that, and "Last known" only past fifteen minutes
+ * when the lane is degraded, the next check is missing or overdue, or the
+ * reading is over forty minutes old. Without a dated reading the statusLine
+ * rule stands.
  */
 export function providerStatusPresentation(
   usage: ProviderUsage,
@@ -162,6 +194,8 @@ export function providerStatusPresentation(
   if (usage.health === "unavailable") return { label: "Unavailable", className: "error" };
   if (baseProviderId(usage.id) === CLAUDE_CODE_PROVIDER_ID) {
     if (usage.health === "unknown") return { label: "Unknown", className: "unknown" };
+    const live = claudeLiveFreshness(usage, now);
+    if (live) return CLAUDE_LIVE_FRESHNESS_LABELS[live];
     return isClaudeFiveHourRecent(usage, now)
       ? { label: "Recent", className: "ok" }
       : { label: "Last known", className: "stale" };
@@ -204,6 +238,11 @@ function sourceNoteText(
 ): string {
   if (status.label === "Mock") return "Deterministic sample data";
   if (usage.id === "claude-code") {
+    // A live block replaces the long statusLine explanation with the short
+    // live-check note (next check, checking, backoff). Without one — an
+    // older runtime — the statusLine explanation stays.
+    const liveNote = claudeLiveNote(usage, now);
+    if (liveNote) return claudeLiveNoteText(liveNote);
     return claudeTimesNote(usage.claudeStatuslineTimes, now);
   }
   if (status.label === "Unavailable") return "Provider data unavailable";

@@ -255,3 +255,54 @@ describe("quotaStripItems", () => {
     expect(items[0].percent).toBe(50);
   });
 });
+
+describe("primaryQuotaWindow for Claude Code", () => {
+  it("leads with the 5-hour window while the weekly pool is under the takeover threshold", () => {
+    const u = usage("claude-code", [limit("5-hour", 23.5), limit("7-day", 41.2)]);
+    expect(primaryQuotaWindow(u)?.label).toBe("5-hour");
+  });
+
+  it("lets the weekly window take over at 80% used and more used than the 5-hour window", () => {
+    const u = usage("claude-code", [limit("5-hour", 77), limit("7-day", 80)]);
+    expect(primaryQuotaWindow(u)?.label).toBe("7-day");
+  });
+
+  it("keeps the 5-hour window leading when the weekly window is not more used", () => {
+    const u = usage("claude-code", [limit("5-hour", 90), limit("7-day", 85)]);
+    expect(primaryQuotaWindow(u)?.label).toBe("5-hour");
+  });
+
+  it("lets the weekly window lead when the 5-hour window has not started", () => {
+    const u = usage("claude-code", [limit("5-hour", 0), limit("7-day", 12)]);
+    expect(primaryQuotaWindow(u)?.label).toBe("7-day");
+  });
+
+  it("matches account-scoped ids too", () => {
+    const u = usage("claude-code:secondary", [limit("5-hour", 23.5), limit("7-day", 41.2)]);
+    expect(primaryQuotaWindow(u)?.label).toBe("5-hour");
+  });
+
+  it("leaves every other provider on the highest-percent rule", () => {
+    const u = usage("openai-codex", [limit("5-hour", 23.5), limit("7-day", 41.2)]);
+    expect(primaryQuotaWindow(u)?.label).toBe("7-day");
+  });
+});
+
+describe("quotaStripItems for Claude Code", () => {
+  it("shows the same window and wording as the floating bar", () => {
+    const items = quotaStripItems([
+      usage("claude-code", [limit("5-hour", 23.5), limit("7-day", 41.2)]),
+    ]);
+    expect(items).toHaveLength(1);
+    expect(items[0].percent).toBe(24);
+    expect(items[0].windowLabel).toBe("5-hour");
+  });
+
+  it("words a leading weekly window Weekly", () => {
+    const items = quotaStripItems([
+      usage("claude-code", [limit("5-hour", 77), limit("7-day", 80)]),
+    ]);
+    expect(items[0].percent).toBe(80);
+    expect(items[0].windowLabel).toBe("Weekly");
+  });
+});

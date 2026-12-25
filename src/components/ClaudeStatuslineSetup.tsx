@@ -28,8 +28,13 @@ export function chainedSnippet(command: string): string {
  * reads them, and never starts Claude Code. The operator copies the snippet
  * into their own `~/.claude/settings.json` and can remove it again at any
  * time by deleting the `statusLine` entry.
+ *
+ * `live` says whether the runtime reports live checks. Without one, the
+ * paragraph describes the passive statusLine source; with one, that
+ * description would be false (checks do run automatically), so it states
+ * what the live checks are instead.
  */
-export function ClaudeStatuslineSetup() {
+export function ClaudeStatuslineSetup({ live = false }: { live?: boolean }) {
   const [setup, setSetup] = useState<ClaudeStatuslineSetupInfo | null | "failed">(null);
   const [copied, setCopied] = useState<string | null>(null);
 
@@ -60,15 +65,22 @@ export function ClaudeStatuslineSetup() {
   const command = info?.command ?? null;
   return (
     <div className="claude-setup">
-      <p>
-        Passive source. LimitScope receives your Claude subscription 5-hour and
-        7-day usage only when Claude Code runs its status line hook, so values
-        can update after Claude Code responses and become last known when no new
-        quota information arrives.
-        It needs a claude.ai Pro, Max or Ultra plan and one Claude Code
-        response. LimitScope itself makes no network request, login or model
-        call; the ping above starts Claude Code, which sends one request.
-      </p>
+      {live ? (
+        <p>
+          LimitScope checks your limits automatically through the installed
+          Claude Code. These checks don't use your quota.
+        </p>
+      ) : (
+        <p>
+          Passive source. LimitScope receives your Claude subscription 5-hour and
+          7-day usage only when Claude Code runs its status line hook, so values
+          can update after Claude Code responses and become last known when no new
+          quota information arrives.
+          It needs a claude.ai Pro, Max or Ultra plan and one Claude Code
+          response. LimitScope itself makes no network request, login or model
+          call; the ping above starts Claude Code, which sends one request.
+        </p>
+      )}
       <details>
         <summary>Set up Claude Code monitoring (opt-in)</summary>
         {setup === null ? <p>Loading…</p> : null}

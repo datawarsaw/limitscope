@@ -4,6 +4,7 @@ import {
   ATTENTION_WARN_PERCENT,
   attentionItems,
   defaultSelectedProviderId,
+  displayWindowLabel,
   providerMark,
   providerRailEntries,
   shortProviderName,
@@ -211,6 +212,31 @@ describe("attentionItems", () => {
     expect(items[0]?.line).toBe("Warning · 80% used · Weekly credits");
   });
 
+  it("words a Claude Code window the way the floating bar does", () => {
+    // The weekly pool leads here (95% is over the 80% takeover threshold and
+    // more used than the 5-hour window), and the line names it "Weekly" — the
+    // same wording the bar and the headline panel use, never the raw "7-day".
+    const items = attentionItems(
+      [
+        usage({
+          id: "claude-code",
+          name: "Claude Code",
+          limits: [
+            { label: "5-hour", usedPercent: 77 },
+            { label: "7-day", usedPercent: ATTENTION_CRITICAL_PERCENT },
+          ],
+        }),
+      ],
+      noPredictions,
+    );
+    expect(items).toHaveLength(1);
+    expect(items[0]).toMatchObject({
+      providerId: "claude-code",
+      kind: "critical",
+      line: `Critical · ${ATTENTION_CRITICAL_PERCENT}% used · Weekly`,
+    });
+  });
+
   it("derives stale and error items from runtime state", () => {
     const items = attentionItems(
       [
@@ -324,5 +350,89 @@ describe("attentionItems", () => {
         noPredictions,
       ),
     ).toEqual([]);
+  });
+});
+
+describe("displayWindowLabel", () => {
+  it("words Claude Code's weekly window Weekly and keeps its 5-hour window's label", () => {
+    expect(displayWindowLabel(usage({ id: "claude-code" }), "7-day")).toBe("Weekly");
+    expect(displayWindowLabel(usage({ id: "claude-code" }), "7d")).toBe("Weekly");
+    expect(displayWindowLabel(usage({ id: "claude-code" }), " 5-hour ")).toBe("5-hour");
+    expect(displayWindowLabel(usage({ id: "claude-code:secondary" }), "7-day")).toBe("Weekly");
+  });
+
+  it("keeps every other provider's raw label, trimmed", () => {
+    expect(displayWindowLabel(usage({ id: "openai-codex" }), "7-day")).toBe("7-day");
+    expect(displayWindowLabel(usage({ id: "zai" }), " Weekly credits ")).toBe("Weekly credits");
+  });
+});
+
+describe("attentionItems — Claude live freshness rule", () => {
+  const NOW = new Date("2026-12-25T12:00:00.000Z");
+  const MIN = 60_000;
+  const iso = (ms: number) => new Date(NOW.getTime() + ms).toISOString();
+
+  const claudeLiveEntry = (
+    ageMinutes: number,
+    live: Partial<NonNullable<ProviderUsage["claudeLive"]>> = {},
+    extra: Partial<ProviderUsage> = {},
+  ): ProviderUsage =>
+    usage({
+      id: "claude-code",
+      name: "Claude Code",
+      status: "stale",
+      health: "stale",
+      dataFreshness: "stale",
+      limits: [
+        {
+          label: "5-hour",
+          usedPercent: 23.5,
+          resetAt: iso(161 * MIN),
+          observedAt: iso(-ageMinutes * MIN),
+        },
+      ],
+      claudeLive: {
+        state: "ok",
+        source: "server",
+        observedAt: iso(-ageMinutes * MIN),
+        ...live,
+      },
+      ...extra,
+    });
+
+  it("does not flag a healthy idle lane with a live block as stale", () => {
+    const items = attentionItems(
+      [claudeLiveEntry(20, { nextCheckAt: iso(10 * MIN) })],
+      noPredictions,
+      "used",
+      NOW,
+    );
+    expect(items).toEqual([]);
+  });
+
+  it("still flags a degraded or overdue Claude lane with a live block", () => {
+    const backoff = attentionItems(
+      [claudeLiveEntry(22, { state: "backoff", nextCheckAt: iso(12 * MIN) })],
+      noPredictions,
+      "used",
+      NOW,
+    );
+    expect(backoff.map((item) => item.kind)).toEqual(["stale"]);
+    const overdue = attentionItems(
+      [claudeLiveEntry(20, { nextCheckAt: iso(-5 * MIN) })],
+      noPredictions,
+      "used",
+      NOW,
+    );
+    expect(overdue.map((item) => item.kind)).toEqual(["stale"]);
+  });
+
+  it("keeps flagging a Claude entry without a live block from runtime health", () => {
+    const { claudeLive: _omit, ...noLive } = claudeLiveEntry(20, {
+      nextCheckAt: iso(10 * MIN),
+    });
+    const items = attentionItems([noLive], noPredictions, "used", NOW);
+    expect(items.map((item) => item.kind)).toEqual(["stale"]);
+    expect(items[0]?.line).toBe("Source data stale");
   });
 });

@@ -1,3 +1,5 @@
+import { useEffect, useState } from "react";
+import { claudeWindowTag, isClaudeProviderId } from "../lib/claudeLive";
 import type { FloatingQuotaItem } from "../lib/floatingQuota";
 import { floatingItemLabel, FLOATING_QUOTA_PERSPECTIVE } from "../lib/floatingQuota";
 import { baseProviderId } from "../lib/providerIds";
@@ -189,6 +191,84 @@ export function ProviderMark({ id }: { id: string }) {
   return <span className="fq-mark-fallback">{provider.slice(0, 1).toUpperCase()}</span>;
 }
 
+/**
+ * How long one real reading takes the place of the one before it on a
+ * Claude Code segment. It mirrors the fq-roll-in / fq-roll-out keyframes in
+ * floating.css; under prefers-reduced-motion those keyframes are switched
+ * off and the value simply changes at once.
+ */
+export const FQ_VALUE_ROLL_MS = 600;
+
+type ValueRoll = {
+  /** The reading that is on its way out, or null once it has gone. */
+  leaving: string | null;
+  /** Which way the new reading travels: up when it reads higher. */
+  direction: "up" | "down";
+  /** Bumped per change, so every arriving value gets a fresh entrance. */
+  seq: number;
+};
+
+const NO_ROLL: ValueRoll = { leaving: null, direction: "up", seq: 0 };
+
+/** The number a readout states; an unavailable em dash sorts below any. */
+function readoutValue(text: string): number {
+  const parsed = Number.parseFloat(text);
+  return Number.isFinite(parsed) ? parsed : -1;
+}
+
+/**
+ * The compact percentage of a live Claude Code segment.
+ *
+ * When a real new value arrives, the reading that was shown rolls out while
+ * the new one rolls in. Only ever those two real readings are on screen:
+ * nothing is counted, tweened or invented between them, and nothing moves
+ * until a value actually changes — a re-render with the same reading, a
+ * clock tick or a checking pulse leaves the number still.
+ *
+ * The whole element is decorative (aria-hidden): the segment's accessible
+ * name and its progressbar carry the real value, and change only when a
+ * reading does.
+ */
+function RollingPercent({ text }: { text: string }) {
+  const [shown, setShown] = useState(text);
+  const [roll, setRoll] = useState<ValueRoll>(NO_ROLL);
+  if (text !== shown) {
+    const direction = readoutValue(text) >= readoutValue(shown) ? "up" : "down";
+    setRoll((current) => ({
+      leaving: shown,
+      direction,
+      seq: current.seq + 1,
+    }));
+    setShown(text);
+  }
+  useEffect(() => {
+    if (roll.leaving === null) return;
+    // The outgoing reading is dropped once its exit has played. A timer
+    // rather than animationend: under reduced motion no animation runs, and
+    // the stale copy must still go.
+    const timer = window.setTimeout(
+      () => setRoll((current) => (current.leaving === null ? current : { ...current, leaving: null })),
+      FQ_VALUE_ROLL_MS,
+    );
+    return () => window.clearTimeout(timer);
+  }, [roll]);
+  return (
+    <span className="fq-roll" aria-hidden="true" data-roll={roll.direction}>
+      {roll.leaving !== null ? (
+        <span key={`out-${roll.seq}`} className="fq-percent fq-percent-out">
+          {roll.leaving}
+        </span>
+      ) : null}
+      <span
+        key={`in-${roll.seq}`}
+        className={roll.seq > 0 ? "fq-percent fq-percent-in" : "fq-percent"}
+      >
+        {shown}
+      </span>
+    </span>
+  );
+}
+
 export function FloatingProviderItem({
   item,
   expanded,
@@ -209,6 +289,19 @@ export function FloatingProviderItem({
     FLOATING_QUOTA_PERSPECTIVE,
   );
   const percent = presentation.displayPercentText;
+  // A Claude Code segment names its window in a short tag ("5h" / "7d") and,
+  // when the other window is a reading too, marks it underneath the meter.
+  // The tag is what tells the eye which window the number belongs to, so
+  // it is never hidden; the marker is the eye's only, since the spoken label
+  // already names both windows. The provider decides: another provider's
+  // own "Weekly" window is not one of Claude Code's pair.
+  const windowTag =
+    isClaudeProviderId(item.providerId) && item.windowLabel
+      ? claudeWindowTag(item.windowLabel)
+      : null;
+  const secondary = item.secondary
+    ? floatingQuotaPresentation(item.secondary.usedPercent, FLOATING_QUOTA_PERSPECTIVE)
+    : null;
   return (
     <button
       type="button"
@@ -217,6 +310,10 @@ export function FloatingProviderItem({
       data-provider-id={item.providerId}
       data-state={item.state}
       data-quota={quotaColorLevel(presentation)}
+      // Claude Code's two-window segment: its own motion (the value roll and
+      // the slower meter) and, while a live check runs, the mark's pulse.
+      data-segment={windowTag ? "claude" : undefined}
+      data-live-state={item.claudeLive?.state}
       aria-label={floatingItemLabel(item)}
       aria-haspopup="dialog"
       aria-expanded={expanded}
@@ -235,7 +332,21 @@ export function FloatingProviderItem({
         <ProviderMark id={item.providerId} />
       </span>
       <span className="fq-readout">
-        <span className="fq-percent">{percent}</span>
+        {windowTag ? (
+          // Keyed by the shown window: when the window itself changes (a
+          // reset can make the 5-hour window absent for a minute, handing
+          // the segment to the weekly window), the reading remounts and swaps
+          // instantly — no roll from one window's number to the other's.
+          // Same-window value changes keep the key and roll as before.
+          <RollingPercent key={item.windowLabel ?? "none"} text={percent} />
+        ) : (
+          <span className="fq-percent">{percent}</span>
+        )}
+        {windowTag ? (
+          <span className="fq-window-tag" aria-hidden="true">
+            {windowTag}
+          </span>
+        ) : null}
         {/* The "!" badge marks a degraded READING, so it belongs over a
             value. A provider with no reading at all — still loading, or
             whose local source is unavailable — shows a bare em dash, and
@@ -256,11 +367,28 @@ export function FloatingProviderItem({
         aria-valuenow={presentation.meterAriaValueNow ?? undefined}
         aria-valuetext={presentation.meterAriaValueText}
       >
+        {/* Keyed by the shown window like the number: a window switch snaps
+            the meter to the new window's level instead of sweeping from the
+            old window's fill. */}
         <span
+          key={item.windowLabel ?? "none"}
           className="fq-meter-fill"
           style={{ width: `${presentation.meterPercent ?? 0}%` }}
         />
       </span>
+      {item.secondary && secondary ? (
+        <span
+          className="fq-meter fq-meter-secondary"
+          data-quota={quotaColorLevel(secondary)}
+          aria-hidden="true"
+        >
+          <span
+            key={item.secondary.label}
+            className="fq-meter-fill"
+            style={{ width: `${secondary.meterPercent ?? 0}%` }}
+          />
+        </span>
+      ) : null}
     </button>
   );
 }

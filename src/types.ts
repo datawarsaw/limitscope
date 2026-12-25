@@ -4,6 +4,31 @@ export type LimitWindow = {
   resetAt?: string;
   /** Source countdown at observation time; never an inferred timestamp. */
   resetText?: string;
+  /**
+   * RFC-3339 time this window's value was truly observed. Optional on the
+   * wire: an older runtime sends none, and the UI then states no age.
+   */
+  observedAt?: string;
+};
+
+/** What the Claude Code live check is doing right now. */
+export type ClaudeLiveState = "ok" | "checking" | "backoff" | "unavailable";
+
+/** Where the Claude Code reading the UI shows came from. */
+export type ClaudeLiveSource = "server" | "statusline";
+
+/**
+ * Claude Code live-check state (claude-code entry only). Everything in it
+ * is optional on the wire except `state` and `source`: an older runtime
+ * sends no block at all, and the UI then keeps its statusLine-only
+ * presentation. `observedAt` is the live check's own observation time and
+ * `nextCheckAt` when the runtime plans its next check.
+ */
+export type ClaudeLiveUsage = {
+  state: ClaudeLiveState;
+  source: ClaudeLiveSource;
+  observedAt?: string;
+  nextCheckAt?: string;
 };
 
 /**
@@ -264,6 +289,10 @@ export type ProviderUsage = {
     sevenDayChangedAt?: string;
     fiveHourConfirmedAt?: string;
   };
+  /** Live-check state (Claude Code entry only). Absent on an older runtime:
+   * the UI then keeps its statusLine-only presentation. See
+   * {@link ClaudeLiveUsage}. */
+  claudeLive?: ClaudeLiveUsage;
   /**
    * Provider-specific banked reset-credit observation (v0.7, Codex only).
    * Present only on a fresh, account-bound observation from the Codex usage
