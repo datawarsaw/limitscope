@@ -415,8 +415,8 @@ const CLAUDE_S8_GRAPH = {
   claude_live: [
     ["claude_usage_cache", "7f1f92cb9f32fd6ad9ddf095b297e1ca3165268321f82a21f3e0f92e03822afe"],
     ["claude_live", "bfb4efbb16eed203829fd7f246441130a589003afbe1686e6b6fd003c397306f"],
-    ["claude_live_lane", "d293445a9b101ac0437e8030466e6537e23e6656f2e9c4f9a68c81e60d856c80"],
-    ["claude_live_runtime", "43ef238defcf66f2dc64bf4304963e7e2f9369c4286e308946b4e5351bb7a628"],
+    ["claude_live_lane", "74568680c92c522b268f65e30cbd56de295ee8a30ad452c0710b23f423b74b64"],
+    ["claude_live_runtime", "77ec6e7347404132e682b49dbd57b903f287e84e93f01204fce7493432e38873"],
   ],
 };
 
@@ -433,6 +433,90 @@ const CLAUDE_NATIVE_IMPL_FILES = new Set([
   "src-tauri/src/claude_native.rs",
   "src-tauri/src/claude_native_windows.rs",
 ]);
+
+
+/** Normalize a repo-relative path for comparisons. */
+function normalizeRepoPath(p) {
+  return String(p).replace(/\\/g, "/").replace(/^\.\//, "");
+}
+
+/** Strip block comments, line comments and string literals. */
+function stripCommentsAndStrings(source) {
+  return String(source)
+    .replace(/\/\*[\s\S]*?\*\//g, " ")
+    .replace(/\/\/[^\n]*/g, " ")
+    .replace(/"([^"\\\n]|\\.)*"/g, '""');
+}
+
+/**
+ * Files proven to be included only under #[cfg(test)]: scan every source
+ * file for attribute-gated `mod` declarations and resolve their targets.
+ * `#[path = "..."]` resolves relative to the declaring file's directory; a
+ * plain `mod name;` resolves relative to that directory for
+ * main.rs/mod.rs/lib.rs and to the file's stem directory otherwise.
+ */
+export function collectCfgTestOnlyFiles(listSrcFiles, readAtTree) {
+  const proven = new Set();
+  for (const file of listSrcFiles()) {
+    const source = readAtTree(file);
+    if (source === null) continue;
+    const normalized = normalizeRepoPath(file);
+    const dir = normalized.includes("/") ? normalized.slice(0, normalized.lastIndexOf("/")) : "";
+    const filename = normalized.slice(normalized.lastIndexOf("/") + 1);
+    const stem = filename.replace(/\.rs$/, "");
+    const baseForPlainMod = ["main.rs", "mod.rs", "lib.rs"].includes(filename)
+      ? dir
+      : dir
+        ? `${dir}/${stem}`
+        : stem;
+    const lines = String(source).split(/\r?\n/);
+    let attrs = [];
+    for (const rawLine of lines) {
+      const line = rawLine.trim();
+      if (line.startsWith("#[") || line.startsWith("#![")) {
+        attrs.push(line);
+        continue;
+      }
+      const modMatch = line.match(/^mod\s+(?:r#)?(\w+)\s*;/);
+      if (modMatch) {
+        const joined = attrs.join(" ");
+        if (/cfg\(test\)/.test(joined)) {
+          const pathMatch = joined.match(/path\s*=\s*"([^"]+)"/);
+          if (pathMatch) {
+            proven.add(normalizeRepoPath(dir ? `${dir}/${pathMatch[1]}` : pathMatch[1]));
+          } else {
+            const name = modMatch[1];
+            proven.add(normalizeRepoPath(baseForPlainMod ? `${baseForPlainMod}/${name}.rs` : `${name}.rs`));
+            proven.add(normalizeRepoPath(baseForPlainMod ? `${baseForPlainMod}/${name}/mod.rs` : `${name}/mod.rs`));
+          }
+        }
+        attrs = [];
+        continue;
+      }
+      if (line === "" || line.startsWith("//")) continue;
+      attrs = [];
+    }
+  }
+  return proven;
+}
+
+/** Brace-match the body range { start, end } of `fn <name>` in stripped source. */
+export function functionBodyRange(strippedSource, fnName) {
+  const fnIndex = strippedSource.indexOf(`fn ${fnName}`);
+  if (fnIndex < 0) return null;
+  const braceStart = strippedSource.indexOf("{", fnIndex);
+  if (braceStart < 0) return null;
+  let depth = 0;
+  for (let i = braceStart; i < strippedSource.length; i += 1) {
+    const ch = strippedSource[i];
+    if (ch === "{") depth += 1;
+    else if (ch === "}") {
+      depth -= 1;
+      if (depth === 0) return { start: fnIndex, end: i + 1 };
+    }
+  }
+  return null;
+}
 
 /** Audit the pinned source graph and reject unreviewed module indirection. */
 export function auditClaudeCli(mainRs, readAtTree, listSrcFiles = null) {
@@ -467,25 +551,34 @@ export function auditClaudeCli(mainRs, readAtTree, listSrcFiles = null) {
   }
   // PR18: call-site audit. Flag ANY mention of refresh_native_blocking —
   // direct path, `use` import, glob import, or alias — outside claude_cli.rs
-  // and the one entry point. Search recursively. Assert exactly one call site
-  // in the entry point. Test files (*_tests.rs, /tests/) are excluded:
-  // they are #[cfg(test)] and not part of the production binary.
+  // and the one entry point. Search recursively. Assert exactly one call
+  // site in the entry point, located inside production_claude_live_engine.
+  // A file is exempt from the scan only when it is proven to be included
+  // under #[cfg(test)]; a test-NAMED file without that proof is flagged and
+  // scanned as production source.
   if (typeof listSrcFiles === "function") {
     const entryFile = `src-tauri/src/${CLAUDE_NATIVE_ENTRY_POINT}`;
+    const provenTestOnly = collectCfgTestOnlyFiles(listSrcFiles, readAtTree);
     let entryCallSites = 0;
+    const entryMentionIndices = [];
     for (const file of listSrcFiles()) {
-      // Skip test-only files: they are #[cfg(test)] and not shipped.
-      if (file.endsWith("_tests.rs") || file.includes("/tests/")) continue;
+      const normalized = normalizeRepoPath(file);
+      const namedTest = file.endsWith("_tests.rs") || file.includes("/tests/");
+      if (provenTestOnly.has(normalized)) continue; // #[cfg(test)]-only: not shipped
+      if (namedTest) {
+        issues.push(`test-named file ${file} is not proven to be included under #[cfg(test)]; treating it as production source`);
+      }
       const source = readAtTree(file);
       if (source === null) continue;
-      const stripped = source.replace(/\/\*[\s\S]*?\*\//g, " ").replace(/\/\/[^\n]*/g, " ");
+      const stripped = stripCommentsAndStrings(source);
       if (!CLAUDE_NATIVE_IMPL_FILES.has(file) && CLAUDE_NATIVE_GLOB_PATTERN.test(stripped)) {
         issues.push(`unreviewed native Claude glob import in ${file}: claude_cli::* is forbidden`);
       }
-      const mentions = (stripped.match(CLAUDE_NATIVE_CALL_PATTERN) || []).length;
-      if (mentions === 0) continue;
+      const mentions = [...stripped.matchAll(CLAUDE_NATIVE_CALL_PATTERN)];
+      if (mentions.length === 0) continue;
       if (file === entryFile) {
-        entryCallSites += mentions;
+        entryCallSites += mentions.length;
+        for (const m of mentions) entryMentionIndices.push(m.index);
         continue;
       }
       // claude_cli.rs defines the re-export; the native modules are the
@@ -493,9 +586,20 @@ export function auditClaudeCli(mainRs, readAtTree, listSrcFiles = null) {
       if (CLAUDE_NATIVE_IMPL_FILES.has(file)) continue;
       issues.push(`unreviewed native Claude call site in ${file}: only src-tauri/src/${CLAUDE_NATIVE_ENTRY_POINT} may reference refresh_native_blocking`);
     }
-    // PR18: assert exactly one call site in the entry point.
+    // PR18: assert exactly one call site in the entry point, inside
+    // production_claude_live_engine.
     if (entryCallSites !== 1) {
       issues.push(`expected exactly 1 refresh_native_blocking call site in src-tauri/src/${CLAUDE_NATIVE_ENTRY_POINT}, found ${entryCallSites}`);
+    } else {
+      const entrySource = readAtTree(entryFile);
+      if (entrySource !== null) {
+        const range = functionBodyRange(stripCommentsAndStrings(entrySource), "production_claude_live_engine");
+        if (range === null) {
+          issues.push(`could not locate production_claude_live_engine in src-tauri/src/${CLAUDE_NATIVE_ENTRY_POINT}`);
+        } else if (!(entryMentionIndices[0] >= range.start && entryMentionIndices[0] < range.end)) {
+          issues.push(`the refresh_native_blocking mention in src-tauri/src/${CLAUDE_NATIVE_ENTRY_POINT} is outside production_claude_live_engine`);
+        }
+      }
     }
   }
   return issues;

@@ -52,9 +52,19 @@ fn high_usage_caps_regular_interval_at_ten_minutes() {
     let mut l = lane();
     l.last_activity_s = Some(NOW - 4 * 3600); // 30m idle
     l.last_server_fetch_s = Some(NOW);
-    assert_eq!(next_start_at_s(&l, NOW, 79.9), NOW + INTERVAL_IDLE_LATER_S);
-    assert_eq!(next_start_at_s(&l, NOW, 80.0), NOW + INTERVAL_HIGH_USAGE_S);
-    assert_eq!(next_start_at_s(&l, NOW, 95.0), NOW + INTERVAL_HIGH_USAGE_S);
+    // The fetch anchor carries FETCH_ANCHOR_MARGIN_S on top of the interval.
+    assert_eq!(
+        next_start_at_s(&l, NOW, 79.9),
+        NOW + FETCH_ANCHOR_MARGIN_S + INTERVAL_IDLE_LATER_S
+    );
+    assert_eq!(
+        next_start_at_s(&l, NOW, 80.0),
+        NOW + FETCH_ANCHOR_MARGIN_S + INTERVAL_HIGH_USAGE_S
+    );
+    assert_eq!(
+        next_start_at_s(&l, NOW, 95.0),
+        NOW + FETCH_ANCHOR_MARGIN_S + INTERVAL_HIGH_USAGE_S
+    );
 }
 
 #[test]
@@ -159,7 +169,8 @@ fn fresh_server_reading_defers_and_matches_next_check_at() {
     let mut l = lane();
     l.last_activity_s = Some(NOW - 10);
     l.last_server_fetch_s = Some(NOW - 120);
-    let expected_at = NOW - 120 + INTERVAL_ACTIVE_S;
+    // The fetch anchor carries FETCH_ANCHOR_MARGIN_S past the nominal interval.
+    let expected_at = NOW - 120 + INTERVAL_ACTIVE_S + FETCH_ANCHOR_MARGIN_S;
     assert_eq!(next_check_at_s(&l, NOW, 0.0), Some(expected_at));
     assert_eq!(
         native_read_decision(&l, NOW, 0.0),
@@ -341,4 +352,90 @@ fn wire_state_strings_match_the_contract() {
     assert_eq!(ClaudeLiveState::Checking.as_str(), "checking");
     assert_eq!(ClaudeLiveState::Backoff.as_str(), "backoff");
     assert_eq!(ClaudeLiveState::Unavailable.as_str(), "unavailable");
+}
+
+// ---------- persisted scheduling state & clock-jump guards ----------
+
+#[test]
+fn clock_jump_back_does_not_block_checks_for_hours() {
+    let mut l = lane();
+    // State as it looks after the clock jumped back two hours: every
+    // scheduling timestamp is now far in the future.
+    l.last_native_attempt_s = Some(NOW + 7200);
+    l.last_server_fetch_s = Some(NOW + 7200);
+    l.last_replay_attempt_s = Some(NOW + 7200);
+    l.resume_at_s = Some(NOW + 7200);
+    l.pending_resets = vec![NOW + 7200];
+    for _ in 0..MAX_STARTS_PER_HOUR {
+        l.start_times.push(NOW + 7200);
+    }
+    l.backoff_level = 4;
+    // A wrong clock must not block checks for hours: future-dated inputs are
+    // ignored, so the next start is due now rather than hours away.
+    assert_eq!(native_read_decision(&l, NOW, 0.0), NativeReadDecision::Start);
+}
+
+#[test]
+fn seed_ignores_future_dated_values_and_wrong_version() {
+    let mut l = lane();
+    let future = PersistedScheduleState {
+        version: SCHEDULE_STATE_VERSION,
+        last_attempt_s: Some(NOW + 3600),
+        start_times: vec![NOW + 3600, NOW - 10],
+        backoff_level: 2,
+        consecutive_unmoved: 1,
+        unavailable_retry: true,
+    };
+    seed_lane_from_persisted(&mut l, &future, NOW);
+    assert_eq!(l.last_native_attempt_s, None, "future-dated attempt ignored");
+    assert_eq!(l.start_times, vec![NOW - 10], "future-dated starts ignored, past kept");
+    assert_eq!(l.backoff_level, 0, "retry flags need a valid attempt");
+    assert!(!l.unavailable_retry);
+
+    let mut l2 = lane();
+    let wrong_version = PersistedScheduleState {
+        version: 99,
+        last_attempt_s: Some(NOW - 60),
+        start_times: vec![NOW - 60],
+        backoff_level: 1,
+        consecutive_unmoved: 0,
+        unavailable_retry: false,
+    };
+    seed_lane_from_persisted(&mut l2, &wrong_version, NOW);
+    assert_eq!(l2.last_native_attempt_s, None, "wrong version seeds nothing");
+    assert!(l2.start_times.is_empty());
+
+    let mut l3 = lane();
+    let valid = PersistedScheduleState {
+        version: SCHEDULE_STATE_VERSION,
+        last_attempt_s: Some(NOW - 60),
+        start_times: vec![NOW - 60],
+        backoff_level: 2,
+        consecutive_unmoved: 1,
+        unavailable_retry: false,
+    };
+    seed_lane_from_persisted(&mut l3, &valid, NOW);
+    assert_eq!(l3.last_native_attempt_s, Some(NOW - 60));
+    assert_eq!(l3.start_times, vec![NOW - 60]);
+    assert_eq!(l3.backoff_level, 2);
+    assert_eq!(l3.consecutive_unmoved, 1);
+    assert_eq!(l3.wire_state, ClaudeLiveState::Backoff);
+    // The seeded floor and backoff hold from the persisted attempt.
+    let next = next_start_at_s(&l3, NOW, 0.0);
+    assert!(next >= NOW - 60 + 20 * 60, "backoff from seeded attempt: {next}");
+}
+
+#[test]
+fn snapshot_schedule_state_prunes_starts_older_than_an_hour() {
+    let mut l = lane();
+    l.last_native_attempt_s = Some(NOW);
+    l.start_times = vec![NOW - 3700, NOW - 100, NOW];
+    l.backoff_level = 1;
+    l.consecutive_unmoved = 2;
+    let snap = snapshot_schedule_state(&l, NOW);
+    assert_eq!(snap.start_times, vec![NOW - 100, NOW]);
+    assert_eq!(snap.last_attempt_s, Some(NOW));
+    assert_eq!(snap.backoff_level, 1);
+    assert_eq!(snap.consecutive_unmoved, 2);
+    assert_eq!(snap.version, SCHEDULE_STATE_VERSION);
 }

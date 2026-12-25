@@ -27,6 +27,7 @@ import {
   floatingWindowHeight,
   haloMeterRects,
   haloWalletRect,
+  primaryResetTarget,
   primaryResetWindow,
 } from "./floatingQuota";
 
@@ -1603,5 +1604,47 @@ describe("floating detail row label", () => {
     expect(floatingDetailRowLabel("antigravity", "Gemini Weekly")).toBe(
       "Gemini Weekly",
     );
+  });
+});
+
+describe("primaryResetTarget Claude Code countdown", () => {
+  it("never borrows another window's reset for Claude Code", () => {
+    // The 5-hour window leads at 24% but carries no reset of its own; the
+    // weekly window has one. The countdown must not silently switch to the
+    // weekly reset while the number and label describe the 5-hour window.
+    const claude = usage(
+      "claude-code",
+      [limit("5-hour", 24), limit("7-day", 41.2, "2026-11-20T00:00:00.000Z")],
+      { name: "Claude Code" },
+    );
+    expect(floatingPrimaryWindow(claude)?.label).toBe("5-hour");
+    expect(primaryResetTarget(claude)).toBeNull();
+    // The item carries no countdown either.
+    const [item] = floatingQuotaItems([claude]);
+    expect(item.windowLabel).toBe("5-hour");
+    expect(item.primaryReset).toBeNull();
+  });
+
+  it("still shows the leading window's own reset when it has one", () => {
+    const claude = usage(
+      "claude-code",
+      [
+        limit("5-hour", 24, "2026-11-17T15:00:00.000Z"),
+        limit("7-day", 41.2, "2026-11-20T00:00:00.000Z"),
+      ],
+      { name: "Claude Code" },
+    );
+    expect(primaryResetTarget(claude)).toEqual({
+      label: "5-hour",
+      resetAt: "2026-11-17T15:00:00.000Z",
+    });
+  });
+
+  it("keeps the longest-reset fallback for every other provider", () => {
+    const codex = usage("openai-codex", [limit("5-hour", 24), limit("Weekly", 41.2, "2026-11-20T00:00:00.000Z")]);
+    expect(primaryResetTarget(codex)).toEqual({
+      label: "Weekly",
+      resetAt: "2026-11-20T00:00:00.000Z",
+    });
   });
 });

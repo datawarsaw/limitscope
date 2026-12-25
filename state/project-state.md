@@ -12,18 +12,32 @@
   owns one `ClaudeLiveEngine` (injected clock, source reader, native reader)
   that merges the passive statusLine store with the single `cachedUsageUtilization`
   key of `%USERPROFILE%\.claude.json` and runs adaptive control-only `get_usage`
-  checks through the verified Windows `claude.exe` (5m active / 15m first idle
-  hour / 30m idle; <=10m at >=80%; 5m floor; 12/hr cap; 10/20/40/60m backoff
-  measured from last attempt; 60m retry when unavailable; one-shot reset+60s
-  and resume+60s reads). UI leads floating/summary surfaces with the 5-hour
-  window (weekly takeover at >=80% and higher than 5h), displays per-window
-  observation ages and honest live/backoff notes, and collapses secondary
-  Claude controls under More Claude options. S8 enforces exactly one reviewed
-  `refresh_native_blocking` call site in `runtime.rs` with recursive audit and
-  updated fingerprints. Local live check exercised the real engine against the
-  local `.claude.json` and 1 real control-only `get_usage` read; full
-  multi-provider live diagnostic and installer verification were not run.
-  See [release notes](../docs/release-notes-v0.8.51.md).
+  checks through the verified Windows `claude.exe` (nominal 5m active / 15m first idle
+  hour / 30m idle, each scheduled 60s past the interval because the CLI cache
+  lifetime is jittered above 5m — measured live; <=10m at >=80%; 5m floor; 12/hr cap;
+  10/20/40/60m backoff measured from last attempt; 60m retry when unavailable;
+  one-shot reset+60s and resume+60s reads). Review fixes on top of a0df807:
+  scheduling state (last attempt, last-hour starts, backoff level, unmoved
+  counter, unavailable flag) persists in `claude-live-schedule-v1.json` via
+  `durable_file` outside locks, the start is persisted before `claude.exe`
+  launches, and future-dated values (>5min ahead) are ignored so a wrong clock
+  cannot block checks; lane history/notifications now go through
+  `admit_observations` (suspicious-drop hold) on blocking threads; a prepare
+  panic after `record_start` recovers and publishes the final state; the tool
+  switch is re-checked inside the blocking call right before launch; Claude
+  Code never borrows another window's reset for the countdown; S8 exempts a
+  test file only when proven included under `#[cfg(test)]` and requires the
+  single `runtime.rs` mention inside `production_claude_live_engine`. UI leads
+  floating/summary surfaces with the 5-hour window (weekly takeover at >=80%
+  and higher than 5h), displays per-window observation ages and honest
+  live/backoff notes, and collapses secondary Claude controls under More
+  Claude options. S8 enforces exactly one reviewed `refresh_native_blocking`
+  call site in `runtime.rs` with recursive audit and updated fingerprints.
+  Local live check exercised the real engine against the local `.claude.json`
+  with 8 real control-only `get_usage` reads at targeted cache ages: 2 true
+  fetches (301.0s, 332.6s), 6 replays (up to 334.5s), no errors, percentages
+  unmoved; full multi-provider live diagnostic and installer verification were
+  not run. See [release notes](../docs/release-notes-v0.8.51.md).
 
 - 0.8.50 (released on `main`, `679a3c8`) — Rust owns tool switches. Qwen Token Plan, MiniMax Token
   Plan and Z.ai default off. Tools consolidates setup and Codex re-login.

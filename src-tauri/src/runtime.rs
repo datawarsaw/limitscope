@@ -2583,6 +2583,18 @@ pub enum RuntimeEvent {
     Snapshot(RuntimeSnapshot),
 }
 
+/// Phase-1 result of a Claude lane commit: the entry to persist and whether
+/// its limits or health changed (the persistence gate).
+struct StagedLaneCommit {
+    dto: ProviderUsageDto,
+    should_record: bool,
+}
+
+#[cfg(test)]
+/// Test probe: records which thread ran the lane persistence step, so tests
+/// can assert it never runs on an async worker thread.
+pub(crate) static LANE_PERSIST_THREAD: Mutex<Option<std::thread::ThreadId>> = Mutex::new(None);
+
 pub struct RuntimeCore {
     grok_identity: Option<Arc<dyn Fn() -> Option<String> + Send + Sync>>,
     inner: Mutex<RuntimeInner>,
@@ -5089,92 +5101,123 @@ impl RuntimeCore {
 
     // ---- Claude live lane publication ----
 
-    /// Commits a Claude entry produced by the owned [`ClaudeLiveEngine`] when
-    /// the visible entry or `claudeLive` materially changed. Re-checks the
-    /// tool switch under `self.inner` so an OFF switch never receives a late
-    /// publish. Never inserts Claude into `inner.last_good`. History and
-    /// notifications run AFTER releasing `self.inner`.
-    fn commit_claude_lane_dto(&self, dto: ProviderUsageDto) -> Option<RuntimeSnapshot> {
-        let should_record;
-        let history_record;
-        let notify;
+    /// Staged lane commit, phase 1: re-checks the tool switch under
+    /// `self.inner`, applies the entry when it materially changed and returns
+    /// what phase 2 needs. Never inserts Claude into `inner.last_good`.
+    fn commit_claude_lane_dto_staged(&self, dto: ProviderUsageDto) -> Option<StagedLaneCommit> {
+        let mut inner = self.inner.lock().unwrap();
+        if self.provider_disabled_locked(&inner, ProviderKind::ClaudeCode) {
+            return None;
+        }
+        let existing = inner
+            .usages
+            .iter()
+            .find(|usage| usage.id == ProviderKind::ClaudeCode.id());
+        if existing.is_some_and(|e| {
+            crate::claude_live_runtime::claude_dto_materially_equal(e, &dto)
+        }) {
+            return None;
+        }
+        let should_record = existing
+            .is_none_or(|e| e.limits != dto.limits || e.health != dto.health);
+        if matches!(dto.health, ProviderHealth::Live | ProviderHealth::Stale) {
+            inner
+                .last_successes
+                .insert(ProviderKind::ClaudeCode.id(), (self.now(), None));
+        }
+        if let Some(slot) = inner
+            .usages
+            .iter_mut()
+            .find(|usage| usage.id == ProviderKind::ClaudeCode.id())
         {
-            let mut inner = self.inner.lock().unwrap();
-            if self.provider_disabled_locked(&inner, ProviderKind::ClaudeCode) {
-                return None;
-            }
-            let existing = inner
+            *slot = dto.clone();
+        } else {
+            let specs = self.specs_snapshot();
+            let claude_order = specs
+                .iter()
+                .position(|spec| spec.kind == ProviderKind::ClaudeCode)
+                .unwrap_or(specs.len());
+            let insert_at = inner
                 .usages
                 .iter()
-                .find(|usage| usage.id == ProviderKind::ClaudeCode.id());
-            if existing.is_some_and(|e| {
-                crate::claude_live_runtime::claude_dto_materially_equal(e, &dto)
-            }) {
-                return None;
-            }
-            should_record = existing
-                .is_none_or(|e| e.limits != dto.limits || e.health != dto.health);
-            if matches!(dto.health, ProviderHealth::Live | ProviderHealth::Stale) {
-                inner
-                    .last_successes
-                    .insert(ProviderKind::ClaudeCode.id(), (self.now(), None));
-            }
-            if let Some(slot) = inner
-                .usages
-                .iter_mut()
-                .find(|usage| usage.id == ProviderKind::ClaudeCode.id())
-            {
-                *slot = dto.clone();
-            } else {
-                let specs = self.specs_snapshot();
-                let claude_order = specs
-                    .iter()
-                    .position(|spec| spec.kind == ProviderKind::ClaudeCode)
-                    .unwrap_or(specs.len());
-                let insert_at = inner
-                    .usages
-                    .iter()
-                    .position(|usage| {
-                        specs
-                            .iter()
-                            .position(|spec| spec.kind.id() == usage.id)
-                            .unwrap_or(specs.len())
-                            > claude_order
-                    })
-                    .unwrap_or(inner.usages.len());
-                inner.usages.insert(insert_at, dto.clone());
-            }
-            inner.seq += 1;
-            self.claude_live.advance_generation();
-            history_record = self.history.clone();
-            notify = self.notifications.clone();
+                .position(|usage| {
+                    specs
+                        .iter()
+                        .position(|spec| spec.kind.id() == usage.id)
+                        .unwrap_or(specs.len())
+                        > claude_order
+                })
+                .unwrap_or(inner.usages.len());
+            inner.usages.insert(insert_at, dto.clone());
         }
-        if should_record {
-            if let Some(history) = &history_record {
-                let observations =
-                    crate::history::observations_from_usages(std::slice::from_ref(&dto));
-                if !observations.is_empty() {
-                    let _ = history.record(observations);
-                }
-            }
-            if let Some(lane) = &notify {
-                lane.process(std::slice::from_ref(&dto), self.now());
+        inner.seq += 1;
+        self.claude_live.advance_generation();
+        Some(StagedLaneCommit { dto, should_record })
+    }
+
+    /// Staged lane commit, phase 2: history and notifications. Runs on a
+    /// blocking thread, never on an async worker, outside `self.inner`.
+    /// History goes through the same suspicious-drop hold as the cycle
+    /// commit (`admit_observations`); notifications evaluate the shown entry
+    /// exactly like the cycle. Order: history, then notifications.
+    fn persist_lane_commit_blocking(&self, staged: StagedLaneCommit) {
+        #[cfg(test)]
+        {
+            *LANE_PERSIST_THREAD.lock().unwrap() = Some(std::thread::current().id());
+        }
+        if !staged.should_record {
+            return;
+        }
+        let usages = std::slice::from_ref(&staged.dto);
+        if let Some(history) = &self.history {
+            let observations = crate::history::observations_from_usages(usages);
+            let now_ms = self.now().timestamp_millis();
+            let stored = history.history_range(None, None, None, "24h");
+            let (accepted, confirmation_requested) =
+                self.admit_observations(&stored, observations, now_ms);
+            let _ = history.record(accepted);
+            if confirmation_requested {
+                self.request_confirmation_follow_up();
             }
         }
-        Some(self.snapshot())
+        if let Some(lane) = &self.notifications {
+            lane.process(usages, self.now());
+        }
+    }
+
+    /// Finishes a staged lane commit: runs phase 2 on a blocking thread when
+    /// the entry's limits or health changed, then emits the snapshot. Order
+    /// is kept — the `inner` update (phase 1) happened before, and history
+    /// and notifications run before the snapshot is taken.
+    async fn finish_lane_commit<F: FnMut(RuntimeSnapshot)>(
+        self: &Arc<Self>,
+        staged: StagedLaneCommit,
+        on_snapshot: &mut F,
+    ) {
+        if staged.should_record {
+            let core = self.clone();
+            let _ =
+                tokio::task::spawn_blocking(move || core.persist_lane_commit_blocking(staged)).await;
+        }
+        on_snapshot(self.snapshot());
     }
 
     /// Runs one 5-second Claude live-lane tick on the owned engine.
     ///
     /// * Switch OFF or route override: returns immediately with zero stat,
     ///   zero file read, zero native start and zero late publish.
-    /// * All file metadata stats, conditional file reads and native CLI reads
-    ///   run on blocking threads (`spawn_blocking`), never on async worker
-    ///   threads and never under `self.inner`.
+    /// * All file metadata stats, conditional file reads, native CLI reads,
+    ///   scheduling-state persists and history/notification writes run on
+    ///   blocking threads (`spawn_blocking`), never on async worker threads
+    ///   and never under `self.inner`.
+    /// * The started scheduling state is persisted BEFORE the reader launches
+    ///   claude.exe; the switch is re-checked inside the blocking call right
+    ///   before launch.
     /// * Emits snapshots only when the visible entry or `claudeLive` changed.
     /// * Always clears `in_flight` and publishes the final state after a
-    ///   native read, including on failure, backoff, panic or join error,
-    ///   unless the tool switch was turned OFF meanwhile.
+    ///   native read — and after a panic in the prepare pass — including on
+    ///   failure, backoff, panic or join error, unless the tool switch was
+    ///   turned OFF meanwhile.
     pub async fn run_claude_live_tick<F: FnMut(RuntimeSnapshot)>(
         self: &Arc<Self>,
         mut on_snapshot: F,
@@ -5200,15 +5243,28 @@ impl RuntimeCore {
         .await
         {
             Ok(plan) => plan,
-            Err(_) => return,
+            Err(_) => {
+                // prepare panicked — possibly after record_start set
+                // read_in_flight: recover on a blocking thread and publish
+                // the final state so "checking" always ends.
+                let engine = self.claude_live.clone();
+                if let Ok(dto) =
+                    tokio::task::spawn_blocking(move || engine.recover_from_join_error()).await
+                {
+                    if let Some(staged) = self.commit_claude_lane_dto_staged(dto) {
+                        self.finish_lane_commit(staged, &mut on_snapshot).await;
+                    }
+                }
+                return;
+            }
         };
 
         match plan {
             crate::claude_live_runtime::TickPlan::Idle
             | crate::claude_live_runtime::TickPlan::Disabled => {}
             crate::claude_live_runtime::TickPlan::Publish(dto) => {
-                if let Some(snapshot) = self.commit_claude_lane_dto(dto) {
-                    on_snapshot(snapshot);
+                if let Some(staged) = self.commit_claude_lane_dto_staged(dto) {
+                    self.finish_lane_commit(staged, &mut on_snapshot).await;
                 }
             }
             crate::claude_live_runtime::TickPlan::StartNativeRead {
@@ -5217,31 +5273,75 @@ impl RuntimeCore {
                 previous_attempt_s,
                 baseline_fetched_at_ms,
                 cache_age_before_s,
+                schedule_snapshot,
             } => {
                 if self.provider_kind_disabled(ProviderKind::ClaudeCode) {
-                    self.claude_live
-                        .cancel_unstarted_read(start_s, previous_attempt_s);
+                    let engine = self.claude_live.clone();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        engine.cancel_unstarted_read(start_s, previous_attempt_s)
+                    })
+                    .await;
                     return;
                 }
-                if let Some(snapshot) = self.commit_claude_lane_dto(checking_dto) {
-                    on_snapshot(snapshot);
+                if let Some(staged) = self.commit_claude_lane_dto_staged(checking_dto) {
+                    self.finish_lane_commit(staged, &mut on_snapshot).await;
                 }
                 if self.provider_kind_disabled(ProviderKind::ClaudeCode) {
-                    self.claude_live
-                        .cancel_unstarted_read(start_s, previous_attempt_s);
+                    let engine = self.claude_live.clone();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        engine.cancel_unstarted_read(start_s, previous_attempt_s)
+                    })
+                    .await;
                     return;
                 }
+                // Persist the started scheduling state BEFORE the reader
+                // launches claude.exe, on a blocking thread outside any lock.
+                // A failed persist does not block the read: the in-memory
+                // state still gates this session.
+                {
+                    let engine = self.claude_live.clone();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        engine.persist_schedule_snapshot(schedule_snapshot)
+                    })
+                    .await;
+                }
                 let engine = self.claude_live.clone();
+                let core = Arc::downgrade(self);
                 let final_dto = match tokio::task::spawn_blocking(move || {
-                    engine.execute_native_read_blocking(baseline_fetched_at_ms, cache_age_before_s)
+                    // Last switch check inside the blocking call, immediately
+                    // before the reader launches claude.exe: a switch flipped
+                    // to OFF after the async checks still prevents the launch.
+                    let still_enabled = || {
+                        core.upgrade().is_some_and(|c| {
+                            !c.provider_kind_disabled(ProviderKind::ClaudeCode)
+                        })
+                    };
+                    engine.execute_native_read_blocking_gated(
+                        start_s,
+                        previous_attempt_s,
+                        baseline_fetched_at_ms,
+                        cache_age_before_s,
+                        &still_enabled,
+                    )
                 })
                 .await
                 {
-                    Ok(dto) => dto,
-                    Err(_) => self.claude_live.recover_from_join_error(),
+                    Ok(Some(dto)) => dto,
+                    // The switch went OFF before launch; the read was rolled
+                    // back inside the blocking call. Nothing to publish.
+                    Ok(None) => return,
+                    Err(_) => {
+                        let engine = self.claude_live.clone();
+                        match tokio::task::spawn_blocking(move || engine.recover_from_join_error())
+                            .await
+                        {
+                            Ok(dto) => dto,
+                            Err(_) => return,
+                        }
+                    }
                 };
-                if let Some(snapshot) = self.commit_claude_lane_dto(final_dto) {
-                    on_snapshot(snapshot);
+                if let Some(staged) = self.commit_claude_lane_dto_staged(final_dto) {
+                    self.finish_lane_commit(staged, &mut on_snapshot).await;
                 }
             }
         }
@@ -5381,10 +5481,11 @@ impl RuntimeCore {
 fn production_claude_live_engine(
     clock: Arc<dyn Fn() -> DateTime<Utc> + Send + Sync>,
 ) -> Arc<crate::claude_live_runtime::ClaudeLiveEngine> {
-    Arc::new(crate::claude_live_runtime::ClaudeLiveEngine::new(
-        clock,
-        Arc::new(crate::claude_live_runtime::SystemClaudeSourceReader),
-        Arc::new(|| match crate::claude_cli::refresh_native_blocking() {
+    Arc::new(
+        crate::claude_live_runtime::ClaudeLiveEngine::new(
+            clock,
+            Arc::new(crate::claude_live_runtime::SystemClaudeSourceReader),
+            Arc::new(|| match crate::claude_cli::refresh_native_blocking() {
             Ok(obs) => Ok(crate::claude_live_runtime::NativeObservation {
                 five_hour: obs.five_hour.map(|w| crate::claude_live_runtime::NativeWindow {
                     used_percent: w.used_percent,
@@ -5411,7 +5512,11 @@ fn production_claude_live_engine(
                 Err(crate::claude_live_runtime::NativeReadError::Unavailable)
             }
         }),
-    ))
+        )
+        .with_schedule_store(Arc::new(
+            crate::claude_live_runtime::FileScheduleStore::new(),
+        )),
+    )
 }
 
 /// Nanosecond-derived jitter in `0..ms` — no new dependency, and the intent

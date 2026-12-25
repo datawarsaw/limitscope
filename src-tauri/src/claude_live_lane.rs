@@ -57,6 +57,86 @@ pub(crate) const THROTTLE_AGE_S: i64 = 10 * 60;
 /// UnsupportedCli / UnsupportedRoute retry every 60 minutes.
 pub(crate) const UNAVAILABLE_RETRY_S: i64 = 60 * 60;
 
+/// A scheduling timestamp more than this far in the future is ignored, both
+/// when seeding from the persisted state file and in memory after a clock
+/// jump: a wrong clock must not block checks for hours.
+pub(crate) const FUTURE_SKEW_S: i64 = 300;
+
+/// True when a scheduling timestamp is usable at `now_s`: not more than
+/// [`FUTURE_SKEW_S`] ahead of it.
+fn schedule_time_valid(t: i64, now_s: i64) -> bool {
+    t <= now_s + FUTURE_SKEW_S
+}
+
+/// Version of the persisted scheduling-state file.
+pub(crate) const SCHEDULE_STATE_VERSION: u32 = 1;
+
+/// The lane scheduling state that survives an app restart. Scheduling
+/// metadata only — attempt times, the rolling start log and retry counters;
+/// no quota values, file paths or account data.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct PersistedScheduleState {
+    pub version: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_attempt_s: Option<i64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub start_times: Vec<i64>,
+    #[serde(default)]
+    pub backoff_level: u32,
+    #[serde(default)]
+    pub consecutive_unmoved: u32,
+    #[serde(default)]
+    pub unavailable_retry: bool,
+}
+
+/// Captures the persistable scheduling state. Pure; the caller persists it
+/// outside any lock. Start times older than the rolling hour are dropped.
+pub(crate) fn snapshot_schedule_state(lane: &ClaudeLiveLane, now_s: i64) -> PersistedScheduleState {
+    PersistedScheduleState {
+        version: SCHEDULE_STATE_VERSION,
+        last_attempt_s: lane.last_native_attempt_s,
+        start_times: lane
+            .start_times
+            .iter()
+            .copied()
+            .filter(|t| now_s - *t < 3600)
+            .collect(),
+        backoff_level: lane.backoff_level,
+        consecutive_unmoved: lane.consecutive_unmoved,
+        unavailable_retry: lane.unavailable_retry,
+    }
+}
+
+/// Seeds the lane from persisted state at startup. Future-dated values (more
+/// than [`FUTURE_SKEW_S`] ahead) are ignored so a wrong clock cannot block
+/// checks for hours; the retry flags only describe a last attempt, so they
+/// are seeded only together with a valid one. Pure.
+pub(crate) fn seed_lane_from_persisted(
+    lane: &mut ClaudeLiveLane,
+    persisted: &PersistedScheduleState,
+    now_s: i64,
+) {
+    if persisted.version != SCHEDULE_STATE_VERSION {
+        return;
+    }
+    lane.start_times = persisted
+        .start_times
+        .iter()
+        .copied()
+        .filter(|t| schedule_time_valid(*t, now_s) && now_s - *t < 3600)
+        .collect();
+    if let Some(last_attempt) = persisted
+        .last_attempt_s
+        .filter(|t| schedule_time_valid(*t, now_s))
+    {
+        lane.last_native_attempt_s = Some(last_attempt);
+        lane.backoff_level = persisted.backoff_level.min(BACKOFF_STEPS_S.len() as u32);
+        lane.consecutive_unmoved = persisted.consecutive_unmoved;
+        lane.unavailable_retry = persisted.unavailable_retry;
+        lane.wire_state = resting_wire_state(lane);
+    }
+}
+
 // ---------- wire state ----------
 
 /// The `claudeLive.state` wire vocabulary.
@@ -238,14 +318,32 @@ pub(crate) fn base_interval_s(lane: &ClaudeLiveLane, now_s: i64) -> i64 {
 /// where `anchor = max(last_server_fetch_s, last_replay_attempt_s)`.
 ///
 /// Computing the fixed point over the 3-step piecewise-constant interval makes
+/// Extra seconds added to the server-fetch anchor only, in
+/// [`regular_cadence_at_s`]. Measured live on 2026-12-25 with eight
+/// control-only reads against the real CLI: the CLI's cache lifetime is
+/// jittered above the nominal 300 s — true fetches were observed at cache
+/// ages 301.0 s and 332.6 s while replays occurred up to 334.5 s — so a
+/// check scheduled at exactly fetch + interval can replay and cost an extra
+/// interval. The margin lands the regular check past every observed replay
+/// age. The replay anchor is deliberately not margined: a replay already
+/// proves the cache was still fresh at that attempt.
+pub(crate) const FETCH_ANCHOR_MARGIN_S: i64 = 60;
+
 /// the result independent of `now_s`: `nextCheckAt` does not drift on idle
 /// ticks and predicts the exact instant the next read will actually start.
 /// Returns `None` when neither a server fetch nor a replay attempt exists yet
-/// (meaning an initial read is due immediately).
-fn regular_cadence_at_s(lane: &ClaudeLiveLane, max_used_percent: f64) -> Option<i64> {
-    let anchor = match (lane.last_server_fetch_s, lane.last_replay_attempt_s) {
-        (Some(fetch), Some(replay)) => fetch.max(replay),
-        (Some(fetch), None) => fetch,
+/// (meaning an initial read is due immediately). Anchors more than
+/// [`FUTURE_SKEW_S`] ahead of `now_s` are ignored: after a clock jump back
+/// they would otherwise push the cadence hours into the future. The server
+/// fetch anchor carries [`FETCH_ANCHOR_MARGIN_S`]; the replay anchor does not.
+fn regular_cadence_at_s(lane: &ClaudeLiveLane, now_s: i64, max_used_percent: f64) -> Option<i64> {
+    let fetch = lane.last_server_fetch_s.filter(|t| schedule_time_valid(*t, now_s));
+    let replay = lane
+        .last_replay_attempt_s
+        .filter(|t| schedule_time_valid(*t, now_s));
+    let anchor = match (fetch, replay) {
+        (Some(fetch), Some(replay)) => (fetch + FETCH_ANCHOR_MARGIN_S).max(replay),
+        (Some(fetch), None) => fetch + FETCH_ANCHOR_MARGIN_S,
         (None, Some(replay)) => replay,
         (None, None) => return None,
     };
@@ -284,7 +382,7 @@ pub(crate) fn rolling_cap_ready_at_s(lane: &ClaudeLiveLane, now_s: i64) -> Optio
         .start_times
         .iter()
         .copied()
-        .filter(|t| now_s - *t < 3600)
+        .filter(|t| now_s - *t < 3600 && schedule_time_valid(*t, now_s))
         .collect();
     if recent.len() < MAX_STARTS_PER_HOUR {
         return None;
@@ -299,17 +397,22 @@ pub(crate) fn start_cap_allows(lane: &ClaudeLiveLane, now_s: i64) -> bool {
     rolling_cap_ready_at_s(lane, now_s).is_none()
 }
 
-/// Prunes the rolling-hour start log. Pure.
+/// Prunes the rolling-hour start log. Pure. Starts more than
+/// [`FUTURE_SKEW_S`] ahead (a clock that jumped back) are dropped so they
+/// cannot hold the cap closed for hours.
 pub(crate) fn prune_start_times(lane: &mut ClaudeLiveLane, now_s: i64) {
-    lane.start_times.retain(|t| now_s - *t < 3600);
+    lane.start_times
+        .retain(|t| now_s - *t < 3600 && schedule_time_valid(*t, now_s));
 }
 
 /// The earliest pending one-shot post-reset event (`reset + 60 s`), if any.
-fn earliest_pending_reset_event_s(lane: &ClaudeLiveLane) -> Option<i64> {
+/// Resets more than [`FUTURE_SKEW_S`] ahead are ignored so a clock that
+/// jumped back cannot push the event hours into the future.
+fn earliest_pending_reset_event_s(lane: &ClaudeLiveLane, now_s: i64) -> Option<i64> {
     lane.pending_resets
         .iter()
         .copied()
-        .filter(|r| !is_reset_in_list(&lane.fired_resets, *r))
+        .filter(|r| schedule_time_valid(*r, now_s) && !is_reset_in_list(&lane.fired_resets, *r))
         .min()
         .map(|r| r + POST_EVENT_DELAY_S)
 }
@@ -338,12 +441,15 @@ pub(crate) fn next_start_at_s(
     now_s: i64,
     max_used_percent: f64,
 ) -> i64 {
-    let regular_at = regular_cadence_at_s(lane, max_used_percent);
-    let first_term = if let Some(resume_at) = lane.resume_at_s {
+    let regular_at = regular_cadence_at_s(lane, now_s, max_used_percent);
+    let first_term = if let Some(resume_at) = lane
+        .resume_at_s
+        .filter(|t| schedule_time_valid(*t, now_s))
+    {
         // Post-resume one-shot event replaces the first term: waits 60 s
         // after wake before running a read, and runs earlier than idle cadence.
         resume_at
-    } else if let Some(reset_event_at) = earliest_pending_reset_event_s(lane) {
+    } else if let Some(reset_event_at) = earliest_pending_reset_event_s(lane, now_s) {
         // Post-reset one-shot event replaces the first term when it arrives
         // earlier than regular cadence (never delays an earlier regular check).
         match regular_at {
@@ -356,7 +462,10 @@ pub(crate) fn next_start_at_s(
 
     let mut next = first_term;
 
-    if let Some(last_attempt) = lane.last_native_attempt_s {
+    if let Some(last_attempt) = lane
+        .last_native_attempt_s
+        .filter(|t| schedule_time_valid(*t, now_s))
+    {
         next = next.max(last_attempt + INTERVAL_FLOOR_S);
         if lane.unavailable_retry {
             next = next.max(last_attempt + UNAVAILABLE_RETRY_S);

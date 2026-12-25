@@ -31,8 +31,8 @@ use crate::claude_live::{
 use crate::claude_live_lane::{
     cancel_unstarted_read, native_read_decision, next_check_at_s, note_activity,
     note_external_server_fetch, note_known_reset, note_resume, record_read_failure,
-    record_read_outcome, record_start, ClaudeLiveLane, ClaudeLiveState, NativeReadDecision,
-    ReadFailureKind,
+    record_read_outcome, record_start, seed_lane_from_persisted, snapshot_schedule_state,
+    ClaudeLiveLane, ClaudeLiveState, NativeReadDecision, PersistedScheduleState, ReadFailureKind,
 };
 use crate::claude_usage_cache::{
     cache_path, file_stamp, read_cache, CacheReading, CacheWindow, FileStamp,
@@ -143,6 +143,67 @@ impl ClaudeSourceReader for SystemClaudeSourceReader {
 
 pub(crate) type NativeReaderFn =
     Arc<dyn Fn() -> Result<NativeObservation, NativeReadError> + Send + Sync>;
+
+// ---------- persisted scheduling state (survives an app restart) ----------
+
+/// File name of the lane's persisted scheduling state inside the per-user
+/// app data directory.
+pub(crate) const SCHEDULE_STATE_FILE_NAME: &str = "claude-live-schedule-v1.json";
+
+/// Injected boundary for the lane's persisted scheduling state. `load` runs
+/// once before the first source application, outside any lock; `store` runs
+/// on blocking threads only, outside any lock. The state carries scheduling
+/// timestamps and retry counters only — no quota values, paths or account
+/// data.
+pub(crate) trait ScheduleStateStore: Send + Sync {
+    fn load(&self) -> Option<PersistedScheduleState>;
+    fn store(&self, state: &PersistedScheduleState);
+}
+
+/// Production store: one small versioned JSON file in the per-user app data
+/// directory, written through the durable atomic-replace helper. Missing,
+/// unreadable or malformed files load as `None` (a fresh schedule).
+pub(crate) struct FileScheduleStore {
+    path: Option<std::path::PathBuf>,
+}
+
+impl FileScheduleStore {
+    pub(crate) fn new() -> Self {
+        let path = crate::claude_statusline::data_dir()
+            .map(|dir| dir.join(SCHEDULE_STATE_FILE_NAME));
+        Self { path }
+    }
+}
+
+impl ScheduleStateStore for FileScheduleStore {
+    fn load(&self) -> Option<PersistedScheduleState> {
+        let path = self.path.as_ref()?;
+        let bytes = std::fs::read(path).ok()?;
+        // Version and shape are validated by the typed parse; a wrong
+        // version or malformed document loads as None.
+        let state: PersistedScheduleState = serde_json::from_slice(&bytes).ok()?;
+        (state.version == crate::claude_live_lane::SCHEDULE_STATE_VERSION).then_some(state)
+    }
+
+    fn store(&self, state: &PersistedScheduleState) {
+        let Some(path) = self.path.as_ref() else { return };
+        if let Ok(bytes) = serde_json::to_vec(state) {
+            let _ = crate::durable_file::replace(path, &bytes);
+        }
+    }
+}
+
+/// Default store that loads and persists nothing. Used by default engine
+/// construction so tests and offline paths never touch a real state file.
+pub(crate) struct NullScheduleStore;
+
+impl ScheduleStateStore for NullScheduleStore {
+    fn load(&self) -> Option<PersistedScheduleState> {
+        None
+    }
+
+    fn store(&self, _state: &PersistedScheduleState) {}
+}
 
 // ---------- pure entry computation & DTO projection ----------
 
@@ -500,14 +561,17 @@ pub(crate) enum TickPlan {
     /// Sources changed, a window expired or freshness transitioned: publish
     /// if materially changed.
     Publish(ProviderUsageDto),
-    /// A native read is due: publish `checking_dto` first, then run the
-    /// native read on a blocking thread.
+    /// A native read is due: publish `checking_dto` first, persist the
+    /// started scheduling state, then run the native read on a blocking
+    /// thread. `schedule_snapshot` is the state captured at `record_start`;
+    /// the runtime persists it BEFORE the reader launches claude.exe.
     StartNativeRead {
         checking_dto: ProviderUsageDto,
         start_s: i64,
         previous_attempt_s: Option<i64>,
         baseline_fetched_at_ms: i64,
         cache_age_before_s: i64,
+        schedule_snapshot: PersistedScheduleState,
     },
 }
 
@@ -545,6 +609,7 @@ pub(crate) struct ClaudeLiveEngine {
     clock: Arc<dyn Fn() -> DateTime<Utc> + Send + Sync>,
     sources: Arc<dyn ClaudeSourceReader>,
     native_reader: NativeReaderFn,
+    schedule_store: Arc<dyn ScheduleStateStore>,
     state: Mutex<EngineState>,
     generation: AtomicU64,
 }
@@ -559,6 +624,7 @@ impl ClaudeLiveEngine {
             clock,
             sources,
             native_reader,
+            schedule_store: Arc::new(NullScheduleStore),
             state: Mutex::new(EngineState {
                 lane: ClaudeLiveLane::new(),
                 initialized: false,
@@ -566,6 +632,34 @@ impl ClaudeLiveEngine {
             }),
             generation: AtomicU64::new(0),
         }
+    }
+
+    /// Attaches the persisted scheduling-state store. Default is
+    /// [`NullScheduleStore`], so only production wiring persists state.
+    pub(crate) fn with_schedule_store(mut self, store: Arc<dyn ScheduleStateStore>) -> Self {
+        self.schedule_store = store;
+        self
+    }
+
+    /// Loads the persisted scheduling state when the engine has not applied
+    /// sources yet. The file read runs outside the engine lock; the seed is
+    /// applied inside `apply_sources_locked`'s initialization branch.
+    fn load_seed_if_uninitialized(&self) -> Option<PersistedScheduleState> {
+        let uninitialized = {
+            let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            !state.initialized
+        };
+        if uninitialized {
+            self.schedule_store.load()
+        } else {
+            None
+        }
+    }
+
+    /// Persists a captured scheduling snapshot. Called on blocking threads
+    /// only, outside any lock.
+    pub(crate) fn persist_schedule_snapshot(&self, snapshot: PersistedScheduleState) {
+        self.schedule_store.store(&snapshot);
     }
 
     /// Offline default engine used by `RuntimeCore::with_injections` when a
@@ -622,6 +716,7 @@ impl ClaudeLiveEngine {
         lane_active: bool,
         now: DateTime<Utc>,
         from_own_read: bool,
+        seed: Option<PersistedScheduleState>,
     ) -> ProviderUsageDto {
         let now_s = now.timestamp();
         if let Some(stamps) = stamps {
@@ -632,6 +727,11 @@ impl ClaudeLiveEngine {
 
         if !state.initialized {
             state.initialized = true;
+            // Seed the persisted scheduling state (attempt floor, rolling
+            // start log, retry counters) before the first entry is built.
+            if let Some(persisted) = seed {
+                seed_lane_from_persisted(&mut state.lane, &persisted, now_s);
+            }
             state.lane.idle_origin_s = Some(now_s);
             state.lane.last_receipt_s = sources.receipt;
             if let Some(cache) = sources.cache {
@@ -771,12 +871,14 @@ impl ClaudeLiveEngine {
         let now = self.now();
         let lane_active = switch_on && self.server_lane_enabled();
         let sources = self.sources.read_sources(now);
+        // Seed load runs outside the engine lock; applied on first use.
+        let seed = self.load_seed_if_uninitialized();
         let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
         // Do not advance `last_*_stamp` here: the cycle has not committed yet
         // (it may still wait on sibling providers), so an uncommitted cycle
         // read must never suppress the 5-second lane from publishing an update
         // immediately.
-        let dto = Self::apply_sources_locked(&mut state, sources, None, lane_active, now, false);
+        let dto = Self::apply_sources_locked(&mut state, sources, None, lane_active, now, false, seed);
         (read_gen, dto)
     }
 
@@ -810,6 +912,9 @@ impl ClaudeLiveEngine {
             None
         };
 
+        // Seed load runs outside the engine lock; applied on first use.
+        let seed = self.load_seed_if_uninitialized();
+
         let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
         if state.lane.idle_origin_s.is_none() {
             state.lane.idle_origin_s = Some(now_s);
@@ -825,6 +930,7 @@ impl ClaudeLiveEngine {
                 true,
                 now,
                 false,
+                seed,
             ));
         } else {
             // Check whether a displayed window expired or aged past the 15-min
@@ -890,6 +996,9 @@ impl ClaudeLiveEngine {
                 .map(|f| (now_s - f).max(0))
                 .unwrap_or(0);
             record_start(&mut state.lane, now_s);
+            // Captured at record_start so the runtime can persist the start
+            // BEFORE the reader launches claude.exe.
+            let schedule_snapshot = snapshot_schedule_state(&state.lane, now_s);
             let checking_dto = Self::rebuild_from_cached_sources_locked(&mut state, true, now);
             return TickPlan::StartNativeRead {
                 checking_dto,
@@ -897,6 +1006,7 @@ impl ClaudeLiveEngine {
                 previous_attempt_s,
                 baseline_fetched_at_ms,
                 cache_age_before_s,
+                schedule_snapshot,
             };
         }
 
@@ -912,10 +1022,16 @@ impl ClaudeLiveEngine {
     }
 
     /// Cancels an unstarted native read if the tool switch went OFF before the
-    /// blocking read task was launched.
+    /// blocking read task was launched, and persists the rolled-back
+    /// scheduling state. Runs on a blocking thread (the store write is file
+    /// I/O outside the engine lock).
     pub(crate) fn cancel_unstarted_read(&self, start_s: i64, previous_attempt_s: Option<i64>) {
+        let now_s = self.now().timestamp();
         let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
         cancel_unstarted_read(&mut state.lane, start_s, previous_attempt_s);
+        let schedule_snapshot = snapshot_schedule_state(&state.lane, now_s);
+        drop(state);
+        self.persist_schedule_snapshot(schedule_snapshot);
     }
 
     /// Executes the native read on a blocking thread, re-reads sources outside
@@ -1048,20 +1164,50 @@ impl ClaudeLiveEngine {
 
         let dto = project_claude_dto(&sources, &entry, &state.lane, true, now);
         state.last_sources = Some(sources);
+        let schedule_snapshot = snapshot_schedule_state(&state.lane, now_s);
+        drop(state);
         guard.disarm();
+        // Persist the outcome (backoff level, unmoved counter, unavailable
+        // flag) outside the engine lock, on this blocking thread.
+        self.persist_schedule_snapshot(schedule_snapshot);
         dto
     }
 
-    /// Recovery path when `spawn_blocking` returns `Err(JoinError)` (panic or
-    /// task cancellation): guarantees `read_in_flight` is cleared, backoff is
-    /// recorded, and a final non-checking DTO is built for publication.
+    /// The native read guarded by a last switch check taken at call time,
+    /// immediately before the reader launches claude.exe. Returns `None`
+    /// after rolling back the unstarted read when `still_enabled` is false.
+    /// Runs on a blocking thread.
+    pub(crate) fn execute_native_read_blocking_gated(
+        &self,
+        start_s: i64,
+        previous_attempt_s: Option<i64>,
+        baseline_fetched_at_ms: i64,
+        cache_age_before_s: i64,
+        still_enabled: &dyn Fn() -> bool,
+    ) -> Option<ProviderUsageDto> {
+        if !still_enabled() {
+            self.cancel_unstarted_read(start_s, previous_attempt_s);
+            return None;
+        }
+        Some(self.execute_native_read_blocking(baseline_fetched_at_ms, cache_age_before_s))
+    }
+
+    /// Recovery path when a blocking lane task panics or is cancelled: clears
+    /// `read_in_flight`, records the failure, rebuilds the final DTO and
+    /// persists the recovered scheduling state. Runs on a blocking thread —
+    /// the store write is file I/O outside the engine lock.
     pub(crate) fn recover_from_join_error(&self) -> ProviderUsageDto {
         let now = self.now();
+        let now_s = now.timestamp();
         let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
         if state.lane.read_in_flight {
             record_read_failure(&mut state.lane, ReadFailureKind::Failure);
         }
-        Self::rebuild_from_cached_sources_locked(&mut state, true, now)
+        let dto = Self::rebuild_from_cached_sources_locked(&mut state, true, now);
+        let schedule_snapshot = snapshot_schedule_state(&state.lane, now_s);
+        drop(state);
+        self.persist_schedule_snapshot(schedule_snapshot);
+        dto
     }
 
     /// Test-only snapshot of scheduling metadata (never cache content).

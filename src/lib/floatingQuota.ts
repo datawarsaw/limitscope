@@ -10,6 +10,7 @@ import {
   claudeLiveFor,
   claudeWindowDisplayLabel,
   claudeWindowPair,
+  isClaudeProviderId,
   isClaudeWindowNotStarted,
 } from "./claudeLive";
 import { grokBotFor } from "./grokBot";
@@ -670,13 +671,19 @@ export function floatingPrimaryWindow(
  * and the countdown always describe the same window — including Antigravity,
  * whose Gemini and Claude families report weekly resets days apart. When
  * that window carries no usable reset time, the countdown falls back to the
- * longest meaningful reset (primaryResetWindow) rather than disappearing.
+ * longest meaningful reset (primaryResetWindow) rather than disappearing —
+ * except Claude Code, which never borrows another window's reset: its
+ * countdown is shown only when the leading window carries its own reset.
  */
 export function primaryResetTarget(usage: ProviderUsage): FloatingQuotaReset | null {
   const primary = floatingPrimaryWindow(usage);
   if (primary?.resetAt && !Number.isNaN(Date.parse(primary.resetAt))) {
     return { label: primary.label.trim(), resetAt: primary.resetAt };
   }
+  // Claude Code never borrows another window's reset for the countdown: the
+  // headline number, its label and the countdown must describe the same
+  // window, so a primary without its own reset shows no countdown at all.
+  if (isClaudeProviderId(usage.id)) return null;
   return primaryResetWindow(usage);
 }
 

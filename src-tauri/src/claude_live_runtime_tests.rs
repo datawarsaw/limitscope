@@ -781,9 +781,13 @@ async fn defect_e_unrelated_cache_writes_do_not_prevent_idling() {
             .map(|t| (t - BASE_T) / 60)
             .collect::<Vec<_>>()
     );
-    // Verify the final gap reached 30 minutes.
+    // Verify the final gap reached 30 minutes plus the fetch-anchor margin.
     let last_gap = start_list[start_list.len() - 1] - start_list[start_list.len() - 2];
-    assert_eq!(last_gap, 30 * 60, "final idle spacing must be 30 min");
+    assert_eq!(
+        last_gap,
+        30 * 60 + crate::claude_live_lane::FETCH_ANCHOR_MARGIN_S,
+        "final idle spacing must be 30 min plus the fetch-anchor margin"
+    );
 }
 
 // =========================================================================
@@ -1647,10 +1651,11 @@ async fn simulated_24h_day_normal_work_idle_sleep_resume_and_resets() {
         report.history_points,
         report.final_state
     );
-    // 8h work @ 5m (~96 starts) + 1st idle hr @ 15m (~4) + 7h idle @ 30m (~14)
-    // + post-reset +60s + post-resume +60s + 2h quiet @ 30m (~4) => ~115..122 starts.
+    // 8h work @ 5m+margin (~80 starts) + 1st idle hr @ 15m+margin (~4)
+    // + 7h idle @ 30m+margin (~14) + post-reset +60s + post-resume +60s
+    // + 2h quiet @ 30m+margin (~4) => ~95..115 starts.
     assert!(
-        (110..=125).contains(&report.start_times.len()),
+        (95..=115).contains(&report.start_times.len()),
         "normal 24h day starts out of expected range: count={}, min_gap={}s, max/hr={}",
         report.start_times.len(),
         report.min_gap_s,
@@ -1672,7 +1677,8 @@ async fn simulated_24h_day_normal_work_idle_sleep_resume_and_resets() {
         report.start_times.contains(&resume_target),
         "post-resume read must fire at 22:01"
     );
-    // During deep idle (10:00..16:00), consecutive gaps must be 30 min.
+    // During deep idle (10:00..16:00), consecutive gaps must be 30 min plus
+    // the fetch-anchor margin.
     let deep_idle: Vec<i64> = report
         .start_times
         .iter()
@@ -1681,7 +1687,11 @@ async fn simulated_24h_day_normal_work_idle_sleep_resume_and_resets() {
         .collect();
     assert!(deep_idle.len() >= 10, "expected steady 30m idle checks");
     for w in deep_idle.windows(2) {
-        assert_eq!(w[1] - w[0], 30 * 60, "deep idle gap must be 30m");
+        assert_eq!(
+            w[1] - w[0],
+            30 * 60 + crate::claude_live_lane::FETCH_ANCHOR_MARGIN_S,
+            "deep idle gap must be 30m plus the fetch-anchor margin"
+        );
     }
     assert_eq!(report.final_state, "ok");
     assert!(report.history_points > 0);
@@ -1948,4 +1958,429 @@ async fn live_check_real_engine_against_local_claude() {
         c2.claude_live
     );
     assert!(read_count.load(Ordering::SeqCst) <= 3);
+}
+
+// =========================================================================
+// Review-fix tests: persisted scheduling state (A.1), suspicious-drop hold
+// on the lane path (A.2), prepare-panic recovery (A.4), gated read launch
+// (A.5) and lane persistence off the async workers (A.7).
+// =========================================================================
+
+#[derive(Clone, Default)]
+struct FakeScheduleStore {
+    writes: Arc<Mutex<Vec<PersistedScheduleState>>>,
+    load_value: Arc<Mutex<Option<PersistedScheduleState>>>,
+}
+
+impl ScheduleStateStore for FakeScheduleStore {
+    fn load(&self) -> Option<PersistedScheduleState> {
+        self.load_value.lock().unwrap().clone()
+    }
+
+    fn store(&self, state: &PersistedScheduleState) {
+        self.writes.lock().unwrap().push(state.clone());
+    }
+}
+
+fn build_runtime_with_store(
+    clock: &FakeClock,
+    sources: FakeSourceReader,
+    native_reader: NativeReaderFn,
+    store: Arc<FakeScheduleStore>,
+    history: Option<Arc<QuotaHistoryStore>>,
+) -> (Arc<RuntimeCore>, Arc<ClaudeLiveEngine>) {
+    let engine = Arc::new(
+        ClaudeLiveEngine::new(clock.fn_arc(), Arc::new(sources), native_reader)
+            .with_schedule_store(store),
+    );
+    let clock_fn = clock.fn_arc();
+    let core = RuntimeCore::with_injections(
+        vec![claude_spec()],
+        5,
+        Box::new(|| 0),
+        Box::new(move || clock_fn()),
+    )
+    .with_claude_live(engine.clone())
+    .with_history_store(history);
+    (Arc::new(core), engine)
+}
+
+#[tokio::test]
+async fn restart_seeds_floor_and_persists_start_before_launch() {
+    let clock = FakeClock::new(BASE_T);
+    let sources = FakeSourceReader::new();
+    let store = Arc::new(FakeScheduleStore::default());
+    let reader_calls = Arc::new(AtomicUsize::new(0));
+    let calls_cb = reader_calls.clone();
+    let store_cb = store.clone();
+    let persisted_before_launch = Arc::new(AtomicBool::new(true));
+    let pb_cb = persisted_before_launch.clone();
+    let native_reader: NativeReaderFn = Arc::new(move || {
+        calls_cb.fetch_add(1, Ordering::SeqCst);
+        if store_cb.writes.lock().unwrap().is_empty() {
+            pb_cb.store(false, Ordering::SeqCst);
+        }
+        Ok(NativeObservation {
+            five_hour: None,
+            seven_day: None,
+        })
+    });
+    let (core, _engine) =
+        build_runtime_with_store(&clock, sources.clone(), native_reader, store.clone(), None);
+    sources.set_cache(Some(CacheReading {
+        fetched_at_ms: BASE_T * 1000,
+        five_hour: Some(CacheWindow {
+            used_percent: 10.0,
+            resets_at: Some(BASE_T + 3600),
+        }),
+        seven_day: None,
+    }));
+
+    // Tick 1 initializes; the fresh cache defers the first read.
+    core.run_claude_live_tick(|_| {}).await;
+    assert_eq!(reader_calls.load(Ordering::SeqCst), 0);
+
+    // Tick 2: past the active cadence, a read starts. The start must be
+    // persisted BEFORE the reader launches claude.exe.
+    clock.set(BASE_T + 400);
+    core.run_claude_live_tick(|_| {}).await;
+    assert_eq!(reader_calls.load(Ordering::SeqCst), 1, "read started");
+    assert!(
+        persisted_before_launch.load(Ordering::SeqCst),
+        "start persisted before claude.exe launch"
+    );
+    {
+        let writes = store.writes.lock().unwrap();
+        assert_eq!(writes.len(), 2, "start + outcome persisted");
+        assert_eq!(writes[0].last_attempt_s, Some(BASE_T + 400));
+        assert_eq!(writes[0].start_times, vec![BASE_T + 400]);
+    }
+
+    // Restart: a fresh engine seeded from the same store keeps the floor.
+    let store2 = Arc::new(FakeScheduleStore::default());
+    *store2.load_value.lock().unwrap() = store.writes.lock().unwrap().last().cloned();
+    let calls2 = Arc::new(AtomicUsize::new(0));
+    let calls2_cb = calls2.clone();
+    let native2: NativeReaderFn = Arc::new(move || {
+        calls2_cb.fetch_add(1, Ordering::SeqCst);
+        Ok(NativeObservation {
+            five_hour: None,
+            seven_day: None,
+        })
+    });
+    let (core2, engine2) =
+        build_runtime_with_store(&clock, sources.clone(), native2, store2, None);
+    clock.set(BASE_T + 460); // 60s after the persisted attempt
+    core2.run_claude_live_tick(|_| {}).await;
+    assert_eq!(
+        calls2.load(Ordering::SeqCst),
+        0,
+        "floor from the persisted attempt blocks an immediate restart read"
+    );
+    let snap = engine2.lane_snapshot();
+    assert_eq!(snap.last_native_attempt_s, Some(BASE_T + 400));
+    assert_eq!(snap.start_times, vec![BASE_T + 400]);
+
+    // After the floor expires the restarted engine reads again.
+    clock.set(BASE_T + 800);
+    core2.run_claude_live_tick(|_| {}).await;
+    assert_eq!(calls2.load(Ordering::SeqCst), 1, "read resumes after the floor");
+}
+
+#[test]
+fn schedule_state_file_roundtrip_and_malformed_loads_none() {
+    let path = temp_file("sched", "claude-live-schedule-v1.json");
+    let store = FileScheduleStore {
+        path: Some(path.clone()),
+    };
+    assert!(store.load().is_none(), "missing file loads as None");
+
+    let state = PersistedScheduleState {
+        version: crate::claude_live_lane::SCHEDULE_STATE_VERSION,
+        last_attempt_s: Some(BASE_T),
+        start_times: vec![BASE_T - 10, BASE_T],
+        backoff_level: 2,
+        consecutive_unmoved: 3,
+        unavailable_retry: true,
+    };
+    store.store(&state);
+    assert_eq!(store.load(), Some(state));
+
+    // The file carries scheduling metadata only — no quota values or paths.
+    let raw = std::fs::read_to_string(&path).unwrap();
+    assert!(raw.contains("\"version\":1"));
+    assert!(!raw.contains("used_percent"));
+    assert!(!raw.contains("utilization"));
+
+    std::fs::write(&path, b"not json").unwrap();
+    assert!(store.load().is_none(), "malformed document loads as None");
+    std::fs::write(&path, b"{\"version\":99}").unwrap();
+    assert!(store.load().is_none(), "wrong version loads as None");
+}
+
+#[tokio::test]
+async fn lane_publish_holds_suspicious_drop_until_a_later_true_observation() {
+    let clock = FakeClock::new(BASE_T);
+    let sources = FakeSourceReader::new();
+    let history = Arc::new(QuotaHistoryStore::open_with_clock(
+        temp_file("hist", "quota-history-v1.json"),
+        Box::new({
+            let clock_ms = clock.clone();
+            move || clock_ms.get() * 1000
+        }),
+    ));
+    let reader_calls = Arc::new(AtomicUsize::new(0));
+    let calls_cb = reader_calls.clone();
+    let native_reader: NativeReaderFn = Arc::new(move || {
+        calls_cb.fetch_add(1, Ordering::SeqCst);
+        Err(NativeReadError::Unavailable)
+    });
+    let (core, _) = build_runtime(
+        &clock,
+        sources.clone(),
+        native_reader,
+        vec![],
+        false,
+        Some(history.clone()),
+    );
+
+    let set_cache = |fetched_s: i64, pct: f64, reset_s: i64| {
+        sources.set_cache(Some(CacheReading {
+            fetched_at_ms: fetched_s * 1000,
+            five_hour: Some(CacheWindow {
+                used_percent: pct,
+                resets_at: Some(reset_s),
+            }),
+            seven_day: None,
+        }));
+    };
+
+    // Publish #1: 50% observed at BASE_T - 30 — recorded normally.
+    set_cache(BASE_T - 30, 50.0, BASE_T + 3600);
+    core.run_claude_live_tick(|_| {}).await;
+    assert_eq!(history.history().len(), 1);
+
+    // Publish #2: a 10-point drop with a newer fetch — shown immediately but
+    // HELD from history by the suspicious-drop gate.
+    clock.set(BASE_T + 60);
+    set_cache(BASE_T + 60, 40.0, BASE_T + 3600);
+    core.run_claude_live_tick(|_| {}).await;
+    assert_eq!(
+        limit_percent(claude_entry(&core.snapshot()), "5-hour"),
+        Some(40.0),
+        "users see the current reading"
+    );
+    assert_eq!(
+        history.history().len(),
+        1,
+        "the suspicious drop is held out of history"
+    );
+
+    // A full cycle seeing the SAME fetch must not confirm the hold (echo).
+    core.run_cycle().await;
+    assert_eq!(
+        history.history().len(),
+        1,
+        "lane plus cycle seeing one fetch does not confirm the hold"
+    );
+
+    // A later TRUE observation (newer fetchedAtMs, same lowered value)
+    // confirms the drop: both samples are written.
+    clock.set(BASE_T + 120);
+    set_cache(BASE_T + 120, 40.0, BASE_T + 3600);
+    core.run_claude_live_tick(|_| {}).await;
+    let hist = history.history();
+    assert_eq!(hist.len(), 3, "held drop + confirming sample recorded");
+    assert_eq!(hist.iter().filter(|o| o.used_percent == 40.0).count(), 2);
+
+    // A normal reset (reset moved forward, value restarted low) is not held.
+    clock.set(BASE_T + 3700);
+    set_cache(BASE_T + 3700, 5.0, BASE_T + 7200);
+    core.run_claude_live_tick(|_| {}).await;
+    let hist = history.history();
+    assert_eq!(hist.len(), 4, "a normal reset is recorded immediately");
+    assert_eq!(hist.last().unwrap().used_percent, 5.0);
+
+    assert_eq!(
+        reader_calls.load(Ordering::SeqCst),
+        0,
+        "no native reads interfered with the history assertions"
+    );
+}
+
+#[tokio::test]
+async fn prepare_panic_after_record_start_recovers_and_publishes() {
+    let clock = FakeClock::new(BASE_T);
+    let sources = FakeSourceReader::new();
+    let reader_calls = Arc::new(AtomicUsize::new(0));
+    let calls_cb = reader_calls.clone();
+    let native_reader: NativeReaderFn = Arc::new(move || {
+        calls_cb.fetch_add(1, Ordering::SeqCst);
+        Ok(NativeObservation {
+            five_hour: None,
+            seven_day: None,
+        })
+    });
+    let (core, engine) = build_runtime(
+        &clock,
+        sources.clone(),
+        native_reader,
+        vec![],
+        false,
+        None,
+    );
+    // White-box setup: a due post-reset event plus a malformed far-future
+    // reset whose event arithmetic overflows in debug builds, panicking
+    // inside record_start after read_in_flight was set.
+    {
+        let mut st = engine.state.lock().unwrap();
+        st.lane.pending_resets = vec![BASE_T - 120, i64::MAX];
+    }
+    let mut snapshots = Vec::new();
+    core.run_claude_live_tick(|s| snapshots.push(s)).await;
+
+    assert!(
+        !engine.lane_snapshot().read_in_flight,
+        "in_flight must not stay stuck after a prepare panic"
+    );
+    assert!(
+        snapshots.iter().any(|s| {
+            claude_entry(s)
+                .claude_live
+                .as_ref()
+                .map(|l| l.state)
+                == Some("backoff")
+        }),
+        "the recovery arm must publish the final non-checking state"
+    );
+
+    // Clear the malformed reset (test-only) and verify the lane starts reads
+    // again once the recorded backoff has passed.
+    {
+        let mut st = engine
+            .state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        st.lane.pending_resets.clear();
+        st.lane.fired_resets.clear();
+    }
+    clock.set(BASE_T + 700);
+    core.run_claude_live_tick(|_| {}).await;
+    assert_eq!(
+        reader_calls.load(Ordering::SeqCst),
+        1,
+        "the lane starts reads again after recovery"
+    );
+}
+
+#[tokio::test]
+async fn gated_read_skips_launch_and_rolls_back_when_switch_off() {
+    let clock = FakeClock::new(BASE_T + 400);
+    let sources = FakeSourceReader::new();
+    sources.set_cache(Some(CacheReading {
+        fetched_at_ms: BASE_T * 1000,
+        five_hour: Some(CacheWindow {
+            used_percent: 10.0,
+            resets_at: Some(BASE_T + 3600),
+        }),
+        seven_day: None,
+    }));
+    let store = Arc::new(FakeScheduleStore::default());
+    let reader_calls = Arc::new(AtomicUsize::new(0));
+    let calls_cb = reader_calls.clone();
+    let native_reader: NativeReaderFn = Arc::new(move || {
+        calls_cb.fetch_add(1, Ordering::SeqCst);
+        Ok(NativeObservation {
+            five_hour: None,
+            seven_day: None,
+        })
+    });
+    let engine = ClaudeLiveEngine::new(clock.fn_arc(), Arc::new(sources.clone()), native_reader)
+        .with_schedule_store(store.clone());
+
+    // Drive a real start decision through the prepare pass.
+    let plan = engine.prepare_tick_blocking(true, None);
+    let crate::claude_live_runtime::TickPlan::StartNativeRead {
+        start_s,
+        previous_attempt_s,
+        baseline_fetched_at_ms,
+        cache_age_before_s,
+        ..
+    } = plan
+    else {
+        panic!("expected a start plan");
+    };
+
+    // The switch flips OFF between the async checks and the launch.
+    let result = engine.execute_native_read_blocking_gated(
+        start_s,
+        previous_attempt_s,
+        baseline_fetched_at_ms,
+        cache_age_before_s,
+        &|| false,
+    );
+    assert!(result.is_none());
+    assert_eq!(
+        reader_calls.load(Ordering::SeqCst),
+        0,
+        "claude.exe must not launch when the switch is OFF"
+    );
+    let snap = engine.lane_snapshot();
+    assert!(!snap.read_in_flight);
+    assert!(snap.start_times.is_empty(), "cap slot rolled back");
+    assert_eq!(snap.last_native_attempt_s, previous_attempt_s);
+    assert_ne!(snap.wire_state, ClaudeLiveState::Checking);
+    assert!(
+        !store.writes.lock().unwrap().is_empty(),
+        "the rollback is persisted"
+    );
+
+    // With the switch still ON the same gate launches the read.
+    let plan2 = engine.prepare_tick_blocking(true, None);
+    let crate::claude_live_runtime::TickPlan::StartNativeRead {
+        start_s: s2,
+        previous_attempt_s: p2,
+        baseline_fetched_at_ms: b2,
+        cache_age_before_s: a2,
+        ..
+    } = plan2
+    else {
+        panic!("expected a second start plan");
+    };
+    let result2 = engine.execute_native_read_blocking_gated(s2, p2, b2, a2, &|| true);
+    assert!(result2.is_some());
+    assert_eq!(reader_calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn lane_persistence_runs_off_the_async_worker_thread() {
+    *crate::runtime::LANE_PERSIST_THREAD.lock().unwrap() = None;
+    let driver = std::thread::current().id();
+    let clock = FakeClock::new(BASE_T);
+    let sources = FakeSourceReader::new();
+    sources.set_cache(Some(CacheReading {
+        fetched_at_ms: BASE_T * 1000,
+        five_hour: Some(CacheWindow {
+            used_percent: 10.0,
+            resets_at: Some(BASE_T + 3600),
+        }),
+        seven_day: None,
+    }));
+    let (core, _) = build_runtime(
+        &clock,
+        sources,
+        Arc::new(|| Err(NativeReadError::Unavailable)),
+        vec![],
+        false,
+        None,
+    );
+    // First publish changes limits, so the persistence step runs.
+    core.run_claude_live_tick(|_| {}).await;
+    let probe = crate::runtime::LANE_PERSIST_THREAD.lock().unwrap();
+    assert!(probe.is_some(), "the persistence step ran");
+    assert_ne!(
+        probe.unwrap(),
+        driver,
+        "lane persistence must not run on the async worker thread"
+    );
 }
