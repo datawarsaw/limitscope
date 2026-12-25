@@ -325,3 +325,101 @@ fn fake_secret_content_never_leaks_into_errors_or_debug() {
     assert_eq!(reading.fetched_at_ms, (NOW - 30) * 1000);
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// LIVE CHECK (ignored by default): reads the real `.claude.json` on this
+/// machine and reports only percentages, ages and timings. Run with:
+/// `cargo test --locked live_check_real_cache -- --ignored --nocapture`.
+/// Does NOT start Claude Code and does NOT touch the running LimitScope.
+#[test]
+#[ignore = "live check: reads the real .claude.json; reports only percentages and ages"]
+fn live_check_real_cache_key_shape_and_age() {
+    let now_s = chrono::Utc::now().timestamp();
+    let Some(path) = cache_path() else {
+        println!("live-check: server lane disabled (route override present)");
+        return;
+    };
+    println!("live-check: cache path resolves: {}", path.exists());
+    let started = std::time::Instant::now();
+    let reading = read_cache(&path, now_s);
+    let elapsed = started.elapsed();
+    match reading {
+        Some(r) => {
+            let age_s = now_s - r.fetched_at_ms / 1000;
+            println!("live-check: read took {:?}", elapsed);
+            println!("live-check: fetchedAt age: {}s", age_s);
+            if let Some(w) = r.five_hour {
+                println!("live-check: 5h used={:.1}% reset={:?}", w.used_percent, w.resets_at.map(|r| r - now_s));
+            } else {
+                println!("live-check: 5h absent");
+            }
+            if let Some(w) = r.seven_day {
+                println!("live-check: 7d used={:.1}% reset={:?}", w.used_percent, w.resets_at.map(|r| r - now_s));
+            } else {
+                println!("live-check: 7d absent");
+            }
+        }
+        None => println!("live-check: no reading (missing, malformed or changed shape)"),
+    }
+    // Second read to confirm stability.
+    let started2 = std::time::Instant::now();
+    let reading2 = read_cache(&path, now_s);
+    println!("live-check: second read took {:?}, same={}", started2.elapsed(), reading == reading2);
+}
+
+/// LIVE CHECK (ignored by default): runs the real control-only native read
+/// at most twice against the installed Claude Code, then re-reads the real
+/// `.claude.json` cache key. Reports only percentages, ages, state
+/// transitions and timings. Does NOT install anything and does NOT touch
+/// the running LimitScope. Run with:
+/// `cargo test --locked live_check_native_read -- --ignored --nocapture`.
+#[test]
+#[ignore = "live check: starts the installed Claude Code for at most 2 control-only get_usage reads"]
+fn live_check_native_read_and_cache_refresh() {
+    let now_s = chrono::Utc::now().timestamp();
+    // Read the cache before any read.
+    let before = cache_path().and_then(|p| read_cache(&p, now_s));
+    let before_fetched = before.map(|r| r.fetched_at_ms).unwrap_or(0);
+    println!("live-check: cache fetchedAt before: {}", before_fetched);
+
+    // At most 2 real get_usage reads.
+    for attempt in 1..=2 {
+        let started = std::time::Instant::now();
+        let result = crate::claude_cli::refresh_native_blocking();
+        let elapsed = started.elapsed();
+        match &result {
+            Ok(obs) => {
+                println!("live-check: read {} took {:?}, state=ok", attempt, elapsed);
+                if let Some(ref w) = obs.five_hour {
+                    println!("live-check:   5h used={:.1}%", w.used_percent);
+                }
+                if let Some(ref w) = obs.seven_day {
+                    println!("live-check:   7d used={:.1}%", w.used_percent);
+                }
+            }
+            Err(e) => {
+                println!("live-check: read {} took {:?}, state={:?}", attempt, elapsed, e);
+            }
+        }
+        // Re-read the cache after the read.
+        let after_now = chrono::Utc::now().timestamp();
+        let after = cache_path().and_then(|p| read_cache(&p, after_now));
+        let after_fetched = after.map(|r| r.fetched_at_ms).unwrap_or(0);
+        let moved = after_fetched != before_fetched;
+        println!("live-check: cache fetchedAt after read {}: {} (moved={})", attempt, after_fetched, moved);
+        if let Some(r) = after {
+            let age_s = after_now - r.fetched_at_ms / 1000;
+            println!("live-check:   cache age: {}s", age_s);
+            if let Some(w) = r.five_hour {
+                println!("live-check:   cache 5h used={:.1}%", w.used_percent);
+            }
+            if let Some(w) = r.seven_day {
+                println!("live-check:   cache 7d used={:.1}%", w.used_percent);
+            }
+        }
+        // Stop after the first read if the cache moved (true fetch).
+        if moved {
+            println!("live-check: true fetch confirmed after read {}", attempt);
+            break;
+        }
+    }
+}

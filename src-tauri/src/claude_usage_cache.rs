@@ -58,31 +58,53 @@ pub(crate) struct CacheReading {
     pub seven_day: Option<CacheWindow>,
 }
 
-// ---------- parsing (only the one key is ever looked at) ----------
+// ---------- parsing (PR17: typed root, nothing else materialized) ----------
 //
-// The document is parsed to a transient `serde_json::Value` and only the
-// approved key's approved fields are extracted; the `Value` is dropped
-// immediately and never stored, logged, or reachable from an error or
-// `Debug` output. Each window is extracted and validated independently, so
-// one malformed window never costs the other. The output types derive no
+// The document is deserialized into a typed root struct that carries ONLY
+// the approved key. Every sibling key is skipped by serde's ignored-any
+// behaviour without being materialized. Within the key, each window is
+// held as a `serde_json::Value` so one malformed window never costs the
+// other; only the two approved fields are extracted from each. The byte
+// buffer is zeroed immediately after parsing. The output types derive no
 // `Debug`, `Display` or `Serialize`.
+
+use serde::Deserialize;
+
+/// The typed root: only `cachedUsageUtilization` is ever deserialized.
+/// Every other key in `.claude.json` is skipped without being materialized.
+#[derive(Deserialize)]
+struct CacheFile {
+    #[serde(rename = "cachedUsageUtilization")]
+    cached: Option<CachedUsage>,
+}
+
+#[derive(Deserialize)]
+struct CachedUsage {
+    #[serde(rename = "fetchedAtMs")]
+    fetched_at_ms: Option<i64>,
+    utilization: Option<CachedUtilization>,
+}
+
+/// Within the approved key, windows are held as `Value` so one malformed
+/// window never costs the other. Only `utilization` and `resets_at` are
+/// ever extracted.
+#[derive(Deserialize)]
+struct CachedUtilization {
+    five_hour: Option<serde_json::Value>,
+    seven_day: Option<serde_json::Value>,
+}
 
 /// Extracts one window from its raw JSON value. Every field other than
 /// `utilization` and `resets_at` is ignored. A missing, null or wrongly
 /// typed field yields `None` for this window only.
 fn extract_window(value: Option<&serde_json::Value>, horizon_s: i64, now_s: i64) -> Option<CacheWindow> {
     let object = value?.as_object()?;
-    // JSON numbers only: a string such as "50" is not a percentage, and
-    // null (which is how serde_json renders NaN/Infinity) is not either.
     let percent = object.get("utilization")?.as_f64()?;
     if !percent.is_finite() || !(0.0..=100.0).contains(&percent) {
         return None;
     }
     match object.get("resets_at") {
         None | Some(serde_json::Value::Null) => {
-            // No reset stamp: only a zero-utilization window is the
-            // documented not-started state. Anything else is a changed
-            // shape and yields no reading for this window.
             (percent == 0.0).then_some(CacheWindow {
                 used_percent: 0.0,
                 resets_at: None,
@@ -110,17 +132,24 @@ pub(crate) fn parse_cache(bytes: &[u8], now_s: i64) -> Option<CacheReading> {
     if bytes.len() as u64 > MAX_CACHE_BYTES {
         return None;
     }
-    let root: serde_json::Value = serde_json::from_slice(bytes).ok()?;
-    let cached = root.get("cachedUsageUtilization")?.as_object()?;
-    // The true fetch time must not lie in the future beyond small skew.
-    let fetched_at_ms = cached.get("fetchedAtMs")?.as_i64()?;
+    let mut owned = bytes.to_vec();
+    let result = parse_cache_inner(&owned, now_s);
+    // PR17: zero the byte buffer right after parsing.
+    owned.iter_mut().for_each(|b| *b = 0);
+    result
+}
+
+fn parse_cache_inner(bytes: &[u8], now_s: i64) -> Option<CacheReading> {
+    let file: CacheFile = serde_json::from_slice(bytes).ok()?;
+    let cached = file.cached?;
+    let fetched_at_ms = cached.fetched_at_ms?;
     let fetched_at_s = fetched_at_ms / 1000;
     if fetched_at_s <= 0 || fetched_at_s > now_s + CLOCK_SKEW_S {
         return None;
     }
-    let utilization = cached.get("utilization")?.as_object()?;
-    let five_hour = extract_window(utilization.get("five_hour"), FIVE_HOUR_HORIZON_S, now_s);
-    let seven_day = extract_window(utilization.get("seven_day"), SEVEN_DAY_HORIZON_S, now_s);
+    let utilization = cached.utilization?;
+    let five_hour = extract_window(utilization.five_hour.as_ref(), FIVE_HOUR_HORIZON_S, now_s);
+    let seven_day = extract_window(utilization.seven_day.as_ref(), SEVEN_DAY_HORIZON_S, now_s);
     if five_hour.is_none() && seven_day.is_none() {
         return None;
     }
@@ -170,7 +199,8 @@ pub(crate) fn cache_path() -> Option<PathBuf> {
 /// Reads and validates the cache key from `path`. A file replaced
 /// mid-read, a missing file, a malformed document or a changed shape each
 /// yield `None`; the caller keeps the previous reading and retries on the
-/// next tick. The read is bounded and the content is never logged.
+/// next tick. The read is bounded and the buffer is zeroed after parsing
+/// (PR17).
 pub(crate) fn read_cache(path: &Path, now_s: i64) -> Option<CacheReading> {
     let file = std::fs::File::open(path).ok()?;
     let mut bytes = Vec::new();
@@ -181,9 +211,13 @@ pub(crate) fn read_cache(path: &Path, now_s: i64) -> Option<CacheReading> {
         .is_err()
         || bytes.len() as u64 > MAX_CACHE_BYTES
     {
+        bytes.iter_mut().for_each(|b| *b = 0);
         return None;
     }
-    parse_cache(&bytes, now_s)
+    let result = parse_cache_inner(&bytes, now_s);
+    // PR17: zero the byte buffer right after parsing.
+    bytes.iter_mut().for_each(|b| *b = 0);
+    result
 }
 
 /// Metadata-only comparison input: the tuple the live lane compares every
