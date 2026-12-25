@@ -1,8 +1,8 @@
 import type { LimitWindow, ProviderUsage } from "../types";
 import {
   claudeWindowDisplayLabel,
-  claudeWindowPair,
   isClaudeProviderId,
+  isClaudeWindowNotStarted,
 } from "./claudeLive";
 import { isUsableQuotaWindow } from "./quotaWindow";
 import {
@@ -40,21 +40,19 @@ export { isUsableQuotaWindow } from "./quotaWindow";
  * Windows are never averaged or summed into a number the provider never
  * reported.
  *
- * Claude Code is the one exception: it answers with its own pair rule (see
- * claudeWindowPair) so every single-number surface — the rail, the headline
- * panel, the strip, the attention texts — shows the same window the floating
- * bar shows, under the same 80% takeover rule and the same not-started
- * handling. A 5-hour window that has not started is never a reading.
+ * Claude Code follows the same rule as every other provider. The one
+ * guard it keeps is the not-started one: a 5-hour window at 0% with no
+ * reset time has no session behind it, so it is skipped rather than
+ * presented as a 0% reading (isClaudeWindowNotStarted).
  */
 export function primaryQuotaWindow(
   usage: ProviderUsage,
 ): LimitWindow | undefined {
-  if (isClaudeProviderId(usage.id)) {
-    return claudeWindowPair(usage).primary;
-  }
+  const isClaude = isClaudeProviderId(usage.id);
   let primary: LimitWindow | undefined;
   for (const limit of usage.limits) {
     if (!isUsableQuotaWindow(limit)) continue;
+    if (isClaude && isClaudeWindowNotStarted(limit)) continue;
     if (primary === undefined || limit.usedPercent > primary.usedPercent) {
       primary = limit;
     }

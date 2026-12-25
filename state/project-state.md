@@ -8,6 +8,18 @@
 
 ## Current status
 
+- 0.8.52 candidate — Claude Code back to one Weekly number on the floating
+  bar: the v0.8.51 presentation change (5-hour lead, "5h"/"7d" window tag,
+  second meter, rolling number, checking pulse) is reverted, so the bar leads
+  with the weekly allowance like every other provider (5-hour fallback when no
+  usable weekly window exists; a not-started 5-hour window is never shown as a
+  reading). The live engine, adaptive schedule, merge, freshness labels,
+  detail-card age and next-check lines, and the More Claude options panel are
+  unchanged from 0.8.51; the dashboard rail and headline panel select the
+  window with the shared most-depleted rule again. Version surfaces bumped to
+  0.8.52; automatic updates unchanged. See
+  [release notes](../docs/release-notes-v0.8.52.md).
+
 - 0.8.51 candidate (2026-12-25) — Live Claude Code limits: Rust `RuntimeCore`
   owns one `ClaudeLiveEngine` (injected clock, source reader, native reader)
   that merges the passive statusLine store with the single `cachedUsageUtilization`
@@ -28,9 +40,10 @@
   switch is re-checked inside the blocking call right before launch; Claude
   Code never borrows another window's reset for the countdown; S8 exempts a
   test file only when proven included under `#[cfg(test)]` and requires the
-  single `runtime.rs` mention inside `production_claude_live_engine`. UI leads
+  single `runtime.rs` mention inside `production_claude_live_engine`. UI led
   floating/summary surfaces with the 5-hour window (weekly takeover at >=80%
-  and higher than 5h), displays per-window observation ages and honest
+  and higher than 5h) — reverted in 0.8.52, which leads with the weekly
+  window like every other provider — displays per-window observation ages and honest
   live/backoff notes, and collapses secondary Claude controls under More
   Claude options. S8 enforces exactly one reviewed `refresh_native_blocking`
   call site in `runtime.rs` with recursive audit and updated fingerprints.

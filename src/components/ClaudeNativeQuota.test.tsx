@@ -268,10 +268,10 @@ describe("Claude native quota panel", () => {
     );
 
     // Passive statusLine data is visible before any native quota action.
-    // The headline leads with the same window the floating bar shows (the
-    // 80% rule keeps the 5-hour window ahead of the 41% weekly pool).
-    expect(container.querySelector(".primary-window")?.textContent).toBe("5-hour");
-    expect(container.querySelector(".primary-percent")?.textContent).toBe("24% used");
+    // The headline leads with the most-depleted window under the rule shared
+    // by all providers: the weekly pool (41%) here.
+    expect(container.querySelector(".primary-window")?.textContent).toBe("Weekly");
+    expect(container.querySelector(".primary-percent")?.textContent).toBe("41% used");
     expect(container.querySelector(".primary-source")?.textContent).toContain(
       "Last statusLine event: 1m ago",
     );
@@ -290,7 +290,7 @@ describe("Claude native quota panel", () => {
         claudeNativeQuotaErrorMessage("unsupportedCli"),
       ),
     );
-    expect(container.querySelector(".primary-percent")?.textContent).toBe("24% used");
+    expect(container.querySelector(".primary-percent")?.textContent).toBe("41% used");
     expect(container.querySelector(".primary-source")?.textContent).toContain(
       "Last statusLine event: 1m ago",
     );
@@ -304,7 +304,7 @@ describe("Claude native quota panel", () => {
         claudeNativeQuotaErrorMessage("unavailable"),
       ),
     );
-    expect(container.querySelector(".primary-percent")?.textContent).toBe("24% used");
+    expect(container.querySelector(".primary-percent")?.textContent).toBe("41% used");
     expect(container.querySelector(".primary-source")?.textContent).toContain(
       "5h usage changed: 2m ago",
     );
@@ -321,7 +321,7 @@ describe("Claude native quota panel", () => {
     fireEvent.click(nativeButton);
     expect(await within(nativeDetails).findByText(/^19% used/)).toBeTruthy();
     expect(within(nativeDetails).getByText(/^28% used/)).toBeTruthy();
-    expect(container.querySelector(".primary-percent")?.textContent).toBe("24% used");
+    expect(container.querySelector(".primary-percent")?.textContent).toBe("41% used");
     expect(container.querySelector(".primary-source")?.textContent).toContain(
       "Last statusLine event: 1m ago",
     );
@@ -374,7 +374,7 @@ describe("Claude native quota panel", () => {
     );
 
     expect(container.querySelector(".status-label")?.textContent).toContain("Last known");
-    expect(container.querySelector(".primary-percent")?.textContent).toBe("24% used");
+    expect(container.querySelector(".primary-percent")?.textContent).toBe("41% used");
     expect(container.querySelector(".primary-source")?.textContent).toContain(
       "Last statusLine event: 1m ago",
     );

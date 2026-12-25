@@ -9,7 +9,6 @@ import type {
 import {
   claudeLiveFor,
   claudeWindowDisplayLabel,
-  claudeWindowPair,
   isClaudeProviderId,
   isClaudeWindowNotStarted,
 } from "./claudeLive";
@@ -65,14 +64,6 @@ export type FloatingQuotaReset = {
   resetAt: string;
 };
 
-/** The other one of Claude Code's two windows, for the compact secondary
- * marker. It is always a reading of its own: a 5-hour window that has not
- * started is never summarized as 0%. */
-export type FloatingQuotaSecondary = {
-  label: string;
-  usedPercent: number;
-};
-
 export type FloatingQuotaItem = {
   providerId: string;
   name: string;
@@ -86,17 +77,9 @@ export type FloatingQuotaItem = {
   resetAt: string | null;
   resetText?: string;
   /**
-   * Claude Code only: the window the bar does not lead with (see
-   * floatingPrimaryWindow). The compact segment draws it as its small
-   * secondary marker and the spoken label names it, so both windows stay
-   * readable without opening the card. Absent for every other provider, and
-   * for Claude Code when the other window is not a reading of its own.
-   */
-  secondary?: FloatingQuotaSecondary;
-  /**
    * Claude Code only: the runtime's validated live-check state. Absent on an
-   * older runtime, and then nothing reads as live-checked: no pulse, no
-   * schedule, and the statusLine note stays.
+   * older runtime, and then nothing reads as live-checked: no freshness
+   * label, no schedule, and the statusLine note stays.
    */
   claudeLive?: ClaudeLiveUsage;
   /**
@@ -454,12 +437,8 @@ export function floatingClickAction(item: FloatingQuotaItem): FloatingClickActio
 /**
  * Spoken label for the compact control. Includes stale and error when set.
  * The floating surface always speaks the remaining perspective, matching
- * what the segment shows.
- *
- * A segment with a secondary window speaks that window too, in the same
- * perspective: the marker is drawn for the eye only (aria-hidden), so this
- * label is where assistive tech gets the second reading. It changes only
- * when a reading changes — never on a clock tick or a pulse.
+ * what the segment shows. It changes only when a reading changes — never on
+ * a clock tick.
  */
 export function floatingItemLabel(item: FloatingQuotaItem): string {
   const presentation = quotaPresentation(
@@ -475,15 +454,6 @@ export function floatingItemLabel(item: FloatingQuotaItem): string {
   if (item.accountAlias) parts.push(item.accountAlias);
   parts.push(value);
   if (item.windowLabel) parts.push(item.windowLabel);
-  if (item.secondary) {
-    const secondary = quotaPresentation(
-      item.secondary.usedPercent,
-      FLOATING_QUOTA_PERSPECTIVE,
-    );
-    parts.push(
-      `${floatingDetailRowLabel(item.providerId, item.secondary.label)} ${secondary.label}`,
-    );
-  }
   if (item.state === "error") parts.push("error");
   if (item.stale) parts.push("stale");
   else if (item.statusLabel !== "Live" && item.state !== "unavailable") {
@@ -530,9 +500,10 @@ export function primaryResetWindow(
  * "how much long-term quota do I have left?" with — not whichever window
  * happens to be most depleted right now.
  *
- * Claude Code is deliberately absent: its two windows follow their own rule
- * (claudeWindowPair), which leads with the 5-hour session window instead of
- * a designated long-term one.
+ * Claude Code's weekly allowance (the runtime's raw "7-day" label) is its
+ * designated long-term window like every other provider's; when no usable
+ * 7-day window exists, the shared fallback below hands the segment to the
+ * 5-hour session window.
  */
 const FLOATING_PRIMARY_LABELS: Readonly<Record<string, readonly string[]>> = {
   "openai-codex": ["Weekly"],
@@ -546,6 +517,7 @@ const FLOATING_PRIMARY_LABELS: Readonly<Record<string, readonly string[]>> = {
   // user acts on, and the API budget stays its independent sibling.
   mistral: ["Vibe Budget"],
   opendesign: ["7-day"],
+  "claude-code": ["7-day"],
 };
 
 const MINUTE_SECONDS = 60;
@@ -600,19 +572,13 @@ function hasUsableResetAt(limit: LimitWindow): boolean {
 /**
  * The floating bar's primary quota window, deterministic per snapshot:
  *
- * 0. Claude Code is the one exception to the long-term rule: its 5-hour
- *    session window leads, and the weekly window takes over only when it is
- *    at least 80% used and more used than the 5-hour window, or when there
- *    is no usable 5-hour window (none reported, or one that has not
- *    started). See claudeWindowPair. Its weekly pool barely moves, so
- *    leading with it left the segment looking frozen; the session window is
- *    the one a working session spends. Should Claude Code report neither of
- *    its two windows, it falls through to the rules below like any other
- *    provider.
  * 1. The provider's designated long-term window (FLOATING_PRIMARY_LABELS),
  *    first match in provider order. Antigravity's families stay separate
  *    here: "Gemini Weekly" is the primary even when the Claude family's
- *    windows report heavier usage — never a max across families.
+ *    windows report heavier usage — never a max across families. Claude
+ *    Code follows the same rule as every other provider: its weekly
+ *    allowance (raw "7-day") leads, and the 5-hour session window is the
+ *    fallback when no usable 7-day window exists.
  * 2. Otherwise the usable window whose declared period is longest. Ties
  *    keep provider order, except that the first tied window with a usable
  *    (parseable) resetAt wins (MIC-310): the headline number, its identity,
@@ -620,7 +586,9 @@ function hasUsableResetAt(limit: LimitWindow): boolean {
  *    down. When no tied window has a usable resetAt, the first tied window
  *    stays.
  * 3. Malformed windows are ignored throughout (isUsableQuotaWindow), and
- *    percentages are never averaged or combined across windows.
+ *    percentages are never averaged or combined across windows. A Claude
+ *    Code 5-hour window that has not started (0%, no reset) is not a
+ *    reading either: it is skipped here rather than presented as 0%.
  *
  * Deliberately scoped to the floating window: the dashboard keeps its own
  * most-depleted primary (primaryQuotaWindow), which intentionally highlights
@@ -633,16 +601,16 @@ export function floatingPrimaryWindow(
   // base provider: both accounts answer the same Codex quota contract, so
   // the designated long-term window is the provider's, not the account's.
   const baseId = baseProviderId(usage.id);
-  const claudePrimary =
-    baseId === CLAUDE_CODE_PROVIDER_ID
-      ? claudeWindowPair(usage).primary
-      : undefined;
-  if (claudePrimary) return claudePrimary;
+  const isClaude = baseId === CLAUDE_CODE_PROVIDER_ID;
   const preferred = FLOATING_PRIMARY_LABELS[baseId];
   let fallback: LimitWindow | undefined;
   let fallbackPeriod = -1;
   for (const limit of usage.limits) {
     if (!isUsableQuotaWindow(limit)) continue;
+    // A not-started Claude Code 5-hour window (0%, no reset) is not a
+    // reading: no session is running, so it must never be presented as a
+    // 0% number on the bar.
+    if (isClaude && isClaudeWindowNotStarted(limit)) continue;
     const label = limit.label.trim();
     if (isPreferredLabel(label, preferred)) return limit;
     const period = declaredPeriodSeconds(label);
@@ -711,14 +679,13 @@ function stateFor(
 /**
  * Compact rows for the floating bar, in registry order.
  *
- * The number comes from floatingPrimaryWindow: Claude Code's 5-hour session
- * window (or its weekly window when that one takes over), every other
- * provider's designated long-term window, or the longest declared period
- * when that window is unavailable — malformed windows ignored, never an
- * average or a sum. The countdown target follows the same window
- * (primaryResetTarget), falling back to the longest meaningful reset only
- * when it carries no reset time. Claude Code's other window rides along as
- * `secondary` for the compact marker. Simulated providers are omitted. A
+ * The number comes from floatingPrimaryWindow: every provider's designated
+ * long-term window (Claude Code's weekly allowance included), or the longest
+ * declared period when that window is unavailable — malformed windows
+ * ignored, never an average or a sum, and a not-started Claude Code 5-hour
+ * window never presented as a reading. The countdown target follows the same
+ * window (primaryResetTarget), falling back to the longest meaningful reset
+ * only when it carries no reset time. Simulated providers are omitted. A
  * repeated id keeps the first real usage. A production provider with no
  * usable window stays on the bar as unavailable.
  */
@@ -760,7 +727,6 @@ export function floatingQuotaItems(
           : {}),
       });
     }
-    const secondary = isClaude ? claudeWindowPair(usage).secondary : undefined;
     items.push({
       providerId: usage.id,
       name: usage.name,
@@ -770,14 +736,6 @@ export function floatingQuotaItems(
       windowLabel: hasWindow ? primary.label.trim() : null,
       resetAt: hasWindow && primary.resetAt ? primary.resetAt : null,
       ...(primary?.resetText ? { resetText: primary.resetText } : {}),
-      ...(secondary
-        ? {
-            secondary: {
-              label: secondary.label.trim(),
-              usedPercent: secondary.usedPercent,
-            },
-          }
-        : {}),
       ...(claudeLive ? { claudeLive } : {}),
       windows,
       primaryReset: primaryResetTarget(usage),

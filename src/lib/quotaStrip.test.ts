@@ -257,29 +257,28 @@ describe("quotaStripItems", () => {
 });
 
 describe("primaryQuotaWindow for Claude Code", () => {
-  it("leads with the 5-hour window while the weekly pool is under the takeover threshold", () => {
+  it("follows the shared highest-percent rule like every other provider", () => {
     const u = usage("claude-code", [limit("5-hour", 23.5), limit("7-day", 41.2)]);
-    expect(primaryQuotaWindow(u)?.label).toBe("5-hour");
+    expect(primaryQuotaWindow(u)?.label).toBe("7-day");
   });
 
-  it("lets the weekly window take over at 80% used and more used than the 5-hour window", () => {
+  it("keeps the highest-percent window leading whatever the pair reads", () => {
     const u = usage("claude-code", [limit("5-hour", 77), limit("7-day", 80)]);
     expect(primaryQuotaWindow(u)?.label).toBe("7-day");
+    const v = usage("claude-code", [limit("5-hour", 90), limit("7-day", 85)]);
+    expect(primaryQuotaWindow(v)?.label).toBe("5-hour");
   });
 
-  it("keeps the 5-hour window leading when the weekly window is not more used", () => {
-    const u = usage("claude-code", [limit("5-hour", 90), limit("7-day", 85)]);
-    expect(primaryQuotaWindow(u)?.label).toBe("5-hour");
-  });
-
-  it("lets the weekly window lead when the 5-hour window has not started", () => {
+  it("still ignores a not-started 5-hour window", () => {
     const u = usage("claude-code", [limit("5-hour", 0), limit("7-day", 12)]);
     expect(primaryQuotaWindow(u)?.label).toBe("7-day");
+    const only = usage("claude-code", [limit("5-hour", 0)]);
+    expect(primaryQuotaWindow(only)).toBeUndefined();
   });
 
   it("matches account-scoped ids too", () => {
     const u = usage("claude-code:secondary", [limit("5-hour", 23.5), limit("7-day", 41.2)]);
-    expect(primaryQuotaWindow(u)?.label).toBe("5-hour");
+    expect(primaryQuotaWindow(u)?.label).toBe("7-day");
   });
 
   it("leaves every other provider on the highest-percent rule", () => {
@@ -289,13 +288,13 @@ describe("primaryQuotaWindow for Claude Code", () => {
 });
 
 describe("quotaStripItems for Claude Code", () => {
-  it("shows the same window and wording as the floating bar", () => {
+  it("shows the highest-percent window with the shared wording", () => {
     const items = quotaStripItems([
       usage("claude-code", [limit("5-hour", 23.5), limit("7-day", 41.2)]),
     ]);
     expect(items).toHaveLength(1);
-    expect(items[0].percent).toBe(24);
-    expect(items[0].windowLabel).toBe("5-hour");
+    expect(items[0].percent).toBe(41);
+    expect(items[0].windowLabel).toBe("Weekly");
   });
 
   it("words a leading weekly window Weekly", () => {

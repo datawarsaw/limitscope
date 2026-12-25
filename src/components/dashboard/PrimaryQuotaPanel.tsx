@@ -6,7 +6,7 @@ import { formatResetLine } from "../../lib/format";
 import {
   claudeAgePresentation,
   claudeLiveFor,
-  claudeWindowPair,
+  claudeNotStartedWindow,
   formatReadingAge,
 } from "../../lib/claudeLive";
 import { formatResetCredits } from "../../lib/resetCredits";
@@ -81,7 +81,7 @@ export function PrimaryQuotaPanel({
   // opening anything, instead of hiding inside the collapsed options.
   const setupOutstanding = isClaudeLive && !usage.claudeStatuslineTimes?.receiptAt;
   const claudeNotStarted =
-    primary === undefined ? claudeWindowPair(usage).notStarted : undefined;
+    primary === undefined ? claudeNotStartedWindow(usage) : undefined;
   // Ages follow the shared rule (claudeAgePresentation): per-window ages only
   // when the two windows were observed more than a minute apart; when they
   // were observed together, one bottom line in the window list carries the

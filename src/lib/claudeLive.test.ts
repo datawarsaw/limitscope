@@ -5,7 +5,6 @@ import {
   CLAUDE_LAST_KNOWN_AGE_MS,
   CLAUDE_LIVE_MAX_AGE_MS,
   CLAUDE_RECENT_MAX_AGE_MS,
-  CLAUDE_WEEKLY_LEADS_AT_PERCENT,
   claudeAgePresentation,
   claudeHasReading,
   claudeLiveFor,
@@ -13,11 +12,11 @@ import {
   claudeLiveNote,
   claudeLiveNoteLines,
   claudeLiveNoteText,
+  claudeNotStartedWindow,
   claudeShownObservedAt,
+  claudeShownWindow,
   claudeWindowDisplayLabel,
   claudeWindowKind,
-  claudeWindowPair,
-  claudeWindowTag,
   formatNextCheckIn,
   formatReadingAge,
   isClaudeProviderId,
@@ -98,25 +97,22 @@ describe("claudeLiveFor", () => {
   });
 });
 
-describe("claudeWindowKind and claudeWindowTag", () => {
-  it("names the 5-hour window and its short tag", () => {
+describe("claudeWindowKind", () => {
+  it("names the 5-hour window", () => {
     for (const label of ["5-hour", "5 hours", "5h", "5-Hour"]) {
       expect(claudeWindowKind(label), label).toBe("five-hour");
-      expect(claudeWindowTag(label), label).toBe("5h");
     }
   });
 
-  it("names the weekly window and its short tag", () => {
+  it("names the weekly window", () => {
     for (const label of ["7-day", "7 days", "7d", "weekly", "Weekly"]) {
       expect(claudeWindowKind(label), label).toBe("weekly");
-      expect(claudeWindowTag(label), label).toBe("7d");
     }
   });
 
   it("names neither window for any other label", () => {
     expect(claudeWindowKind("30-day")).toBeNull();
     expect(claudeWindowKind("Tokens")).toBeNull();
-    expect(claudeWindowTag("Tokens")).toBeNull();
   });
 });
 
@@ -130,57 +126,37 @@ describe("isClaudeWindowNotStarted", () => {
   });
 });
 
-describe("claudeWindowPair", () => {
-  it("leads with the 5-hour window while the weekly window is under the takeover threshold", () => {
-    const pair = claudeWindowPair(usage([fiveHour(23.5), weekly(41.2)]));
-    expect(pair.primary?.label).toBe("5-hour");
-    expect(pair.secondary?.label).toBe("7-day");
-    expect(pair.notStarted).toBeUndefined();
+describe("claudeShownWindow and claudeNotStartedWindow", () => {
+  it("shows the weekly window first, whatever the 5-hour window reads", () => {
+    expect(claudeShownWindow(usage([fiveHour(23.5), weekly(41.2)]))?.label).toBe("7-day");
+    expect(claudeShownWindow(usage([fiveHour(90), weekly(86.3)]))?.label).toBe("7-day");
+    expect(claudeShownWindow(usage([fiveHour(10), weekly(79.9)]))?.label).toBe("7-day");
+    expect(claudeShownWindow(usage([fiveHour(46), weekly(86.3)]))?.label).toBe("7-day");
   });
 
-  it("lets the weekly window take over at 80% used and more used than the 5-hour window", () => {
-    expect(CLAUDE_WEEKLY_LEADS_AT_PERCENT).toBe(80);
-    const pair = claudeWindowPair(usage([fiveHour(46), weekly(86.3)]));
-    expect(pair.primary?.label).toBe("7-day");
-    expect(pair.secondary?.label).toBe("5-hour");
-  });
-
-  it("keeps the 5-hour window leading when the weekly window is not more used", () => {
-    const pair = claudeWindowPair(usage([fiveHour(90), weekly(86.3)]));
-    expect(pair.primary?.label).toBe("5-hour");
-  });
-
-  it("keeps the 5-hour window leading just under the threshold", () => {
-    const pair = claudeWindowPair(usage([fiveHour(10), weekly(79.9)]));
-    expect(pair.primary?.label).toBe("5-hour");
-  });
-
-  it("lets the weekly window lead when no 5-hour window was reported", () => {
-    const pair = claudeWindowPair(usage([weekly(38)]));
-    expect(pair.primary?.label).toBe("7-day");
-    expect(pair.secondary).toBeUndefined();
+  it("falls back to the 5-hour window when no weekly window was reported", () => {
+    expect(claudeShownWindow(usage([fiveHour(38)]))?.label).toBe("5-hour");
+    expect(claudeShownWindow(usage([]))).toBeUndefined();
   });
 
   it("treats a not-started 5-hour window as no reading, never as 0%", () => {
     const notStarted = limit("5-hour", 0);
-    const pair = claudeWindowPair(usage([notStarted, weekly(38)]));
-    expect(pair.primary?.label).toBe("7-day");
-    expect(pair.secondary).toBeUndefined();
-    expect(pair.notStarted).toBe(notStarted);
+    expect(claudeShownWindow(usage([notStarted, weekly(38)]))?.label).toBe("7-day");
+    expect(claudeShownWindow(usage([notStarted]))).toBeUndefined();
+    expect(claudeNotStartedWindow(usage([notStarted, weekly(38)]))).toBe(notStarted);
+    expect(claudeNotStartedWindow(usage([fiveHour(23.5), weekly(38)]))).toBeUndefined();
   });
 
   it("reads a 0% 5-hour window with a reset time as a started session", () => {
-    const pair = claudeWindowPair(usage([fiveHour(0), weekly(38)]));
-    expect(pair.primary?.label).toBe("5-hour");
-    expect(pair.secondary?.label).toBe("7-day");
-    expect(pair.notStarted).toBeUndefined();
+    expect(claudeShownWindow(usage([fiveHour(0)]))?.label).toBe("5-hour");
+    expect(claudeShownWindow(usage([fiveHour(0), weekly(38)]))?.label).toBe("7-day");
+    expect(claudeNotStartedWindow(usage([fiveHour(0)]))).toBeUndefined();
   });
 
   it("ignores malformed windows", () => {
-    const pair = claudeWindowPair(
-      usage([limit("5-hour", 150), limit("", 10), weekly(38)]),
-    );
-    expect(pair.primary?.label).toBe("7-day");
+    expect(
+      claudeShownWindow(usage([limit("5-hour", 150), limit("", 10), weekly(38)]))?.label,
+    ).toBe("7-day");
   });
 });
 
@@ -200,11 +176,12 @@ describe("claudeShownObservedAt and claudeLiveFreshness", () => {
   });
 
   it("prefers the shown window's own observation time over the live block's", () => {
+    // The weekly window is the shown one, so its stamp wins.
     const entry = usage(
       [fiveHour(23.5, { observedAt: iso(-3 * MIN) }), weekly(41.2, { observedAt: iso(-30 * MIN) })],
       { claudeLive: live({ observedAt: iso(-2 * MIN) }) },
     );
-    expect(claudeShownObservedAt(entry)).toBe(iso(-3 * MIN));
+    expect(claudeShownObservedAt(entry)).toBe(iso(-30 * MIN));
   });
 
   it("falls back to the live block's observation time when the window is undated", () => {

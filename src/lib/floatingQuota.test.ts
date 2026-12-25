@@ -683,7 +683,7 @@ describe("floating primary quota selection", () => {
     }
   });
 
-  it("leads Claude Code with the 5-hour window and marks the weekly window secondary", () => {
+  it("leads Claude Code with the weekly window like every other provider's long-term window", () => {
     const items = floatingQuotaItems([
       usage(
         "claude-code",
@@ -691,36 +691,34 @@ describe("floating primary quota selection", () => {
         { name: "Claude Code" },
       ),
     ]);
-    expect(items[0].windowLabel).toBe("5-hour");
-    expect(items[0].usedPercent).toBe(23.5);
-    expect(items[0].secondary).toEqual({ label: "7-day", usedPercent: 41.2 });
+    expect(items[0].windowLabel).toBe("7-day");
+    expect(items[0].usedPercent).toBe(41.2);
     // Percent, label and countdown all describe the leading window.
-    expect(items[0].primaryReset).toEqual({ label: "5-hour", resetAt: RESET_AT });
+    expect(items[0].primaryReset).toEqual({ label: "7-day", resetAt: RESET_AT });
   });
 
-  it("lets Claude Code's weekly window take over at 80% used and above the 5-hour window", () => {
+  it("keeps the weekly window leading whatever the 5-hour window reads", () => {
     const items = floatingQuotaItems([
       usage(
         "claude-code",
-        [limit("5-hour", 46, RESET_AT), limit("7-day", 86.3, RESET_AT)],
+        [limit("5-hour", 90, RESET_AT), limit("7-day", 41.2, RESET_AT)],
         { name: "Claude Code" },
       ),
     ]);
     expect(items[0].windowLabel).toBe("7-day");
-    expect(items[0].usedPercent).toBe(86.3);
-    expect(items[0].secondary).toEqual({ label: "5-hour", usedPercent: 46 });
-    expect(items[0].primaryReset).toEqual({ label: "7-day", resetAt: RESET_AT });
+    expect(items[0].usedPercent).toBe(41.2);
   });
 
-  it("keeps the 5-hour window leading while the weekly window is under 80%", () => {
+  it("falls back to the 5-hour window when no usable 7-day window exists", () => {
     const items = floatingQuotaItems([
       usage(
         "claude-code",
-        [limit("5-hour", 10, RESET_AT), limit("7-day", 79.9, RESET_AT)],
+        [limit("5-hour", 23.5, RESET_AT)],
         { name: "Claude Code" },
       ),
     ]);
     expect(items[0].windowLabel).toBe("5-hour");
+    expect(items[0].usedPercent).toBe(23.5);
   });
 
   it("lets Claude Code's weekly window lead when the 5-hour window has not started", () => {
@@ -733,11 +731,27 @@ describe("floating primary quota selection", () => {
     ]);
     expect(items[0].windowLabel).toBe("7-day");
     // A 5-hour window that has not started is never summarized as a 0%
-    // reading: no secondary marker, and the row says so instead.
-    expect(items[0].secondary).toBeUndefined();
+    // reading: the row says so instead.
     expect(items[0].windows).toEqual([
       expect.objectContaining({ label: "5-hour", usedPercent: 0, notStarted: true }),
       expect.objectContaining({ label: "7-day", usedPercent: 38 }),
+    ]);
+  });
+
+  it("never presents a not-started 5-hour window as the bar's reading", () => {
+    const items = floatingQuotaItems([
+      usage(
+        "claude-code",
+        [limit("5-hour", 0)],
+        { name: "Claude Code" },
+      ),
+    ]);
+    // No usable reading exists: the segment stays unavailable rather than
+    // showing a fabricated 0%.
+    expect(items[0].windowLabel).toBeNull();
+    expect(items[0].percent).toBeNull();
+    expect(items[0].windows).toEqual([
+      expect.objectContaining({ label: "5-hour", usedPercent: 0, notStarted: true }),
     ]);
   });
 
@@ -1609,19 +1623,19 @@ describe("floating detail row label", () => {
 
 describe("primaryResetTarget Claude Code countdown", () => {
   it("never borrows another window's reset for Claude Code", () => {
-    // The 5-hour window leads at 24% but carries no reset of its own; the
-    // weekly window has one. The countdown must not silently switch to the
-    // weekly reset while the number and label describe the 5-hour window.
+    // The weekly window leads at 41.2% but carries no reset of its own; the
+    // 5-hour window has one. The countdown must not silently switch to the
+    // 5-hour reset while the number and label describe the weekly window.
     const claude = usage(
       "claude-code",
-      [limit("5-hour", 24), limit("7-day", 41.2, "2026-11-20T00:00:00.000Z")],
+      [limit("5-hour", 24, "2026-11-17T15:00:00.000Z"), limit("7-day", 41.2)],
       { name: "Claude Code" },
     );
-    expect(floatingPrimaryWindow(claude)?.label).toBe("5-hour");
+    expect(floatingPrimaryWindow(claude)?.label).toBe("7-day");
     expect(primaryResetTarget(claude)).toBeNull();
     // The item carries no countdown either.
     const [item] = floatingQuotaItems([claude]);
-    expect(item.windowLabel).toBe("5-hour");
+    expect(item.windowLabel).toBe("7-day");
     expect(item.primaryReset).toBeNull();
   });
 
@@ -1635,8 +1649,8 @@ describe("primaryResetTarget Claude Code countdown", () => {
       { name: "Claude Code" },
     );
     expect(primaryResetTarget(claude)).toEqual({
-      label: "5-hour",
-      resetAt: "2026-11-17T15:00:00.000Z",
+      label: "7-day",
+      resetAt: "2026-11-20T00:00:00.000Z",
     });
   });
 

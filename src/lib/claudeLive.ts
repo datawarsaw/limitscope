@@ -16,7 +16,8 @@ import { isUsableQuotaWindow } from "./quotaWindow";
  * is specific to that pair, so the floating bar, its detail card, the main
  * dashboard and the status label all read the same windows the same way:
  *
- * - which of the two windows a surface leads with (claudeWindowPair),
+ * - which window a freshness label ages (claudeShownWindow): the weekly
+ *   allowance first, the same window the bar leads with,
  * - how old the shown reading is (claudeLiveFreshness), and
  * - what the runtime's live check is doing, in plain words
  *   (claudeLiveNote).
@@ -52,7 +53,7 @@ function validTime(value: unknown): string | undefined {
  * sent none — or sent one that does not match the wire contract.
  *
  * A malformed block is treated as absent: an unreadable state must never
- * pulse the mark, print a schedule or relabel a reading. Only the Claude
+ * print a schedule or relabel a reading. Only the Claude
  * Code entry can carry one, whatever another provider's payload contains.
  */
 export function claudeLiveFor(usage: ProviderUsage): ClaudeLiveUsage | null {
@@ -89,18 +90,6 @@ export function claudeWindowKind(rawLabel: string): ClaudeWindowKind | null {
 }
 
 /**
- * The bar's short window tag ("5h" / "7d"), so the compact segment can name
- * its window without spending the width a full label needs. Null for a label
- * that names neither Claude window.
- */
-export function claudeWindowTag(rawLabel: string): string | null {
-  const label = rawLabel.trim().toLowerCase().replace(/\s+/g, " ");
-  const sized = /^(\d+)\s*-?\s*(hours?|h|days?|d)$/.exec(label);
-  if (sized) return `${sized[1]}${sized[2].startsWith("d") ? "d" : "h"}`;
-  return label === "weekly" ? "7d" : null;
-}
-
-/**
  * The 5-hour window "has not started" when the runtime reports it at 0% with
  * no reset time: no session is running, so there is no reading to show for
  * it and nothing to count down to. A 0% window that does carry a reset time
@@ -129,68 +118,43 @@ export function claudeWindowDisplayLabel(rawLabel: string): string {
   return trimmed;
 }
 
-/** Claude Code's two windows, paired the way the floating bar shows them. */
-export type ClaudeWindowPair = {
-  /** The window the bar leads with; undefined when neither is a reading. */
-  primary: LimitWindow | undefined;
-  /** The other window, when it carries a reading of its own. */
-  secondary: LimitWindow | undefined;
-  /** The 5-hour window while it has not started (no reading to show). */
-  notStarted: LimitWindow | undefined;
-};
-
 /**
- * How used the weekly window must be before it leads the bar over the
- * 5-hour window.
- */
-export const CLAUDE_WEEKLY_LEADS_AT_PERCENT = 80;
-
-/**
- * The floating bar's Claude Code windows:
+ * The window the bar shows for Claude Code, which is the window a freshness
+ * label ages: the weekly allowance first — the designated long-term window
+ * every surface leads with — and the 5-hour session window only when no
+ * usable weekly window exists. A 5-hour window that has not started is not
+ * a reading, so it never becomes the shown window.
  *
- * - The 5-hour window leads. It is the window a working session spends, so
- *   it is the one that moves and the one to watch.
- * - The weekly window takes over once it is at least
- *   CLAUDE_WEEKLY_LEADS_AT_PERCENT used AND more used than the 5-hour
- *   window: a weekly allowance that close to its cap matters more than a
- *   session window that is still fine.
- * - The weekly window also leads when there is no usable 5-hour window:
- *   none was reported, or the one reported has not started.
- *
- * Malformed windows are ignored throughout. The other window is returned as
- * `secondary` only when it is a reading of its own; a 5-hour window that has
- * not started is returned as `notStarted` instead, never as a 0% reading.
+ * Malformed windows are ignored throughout.
  */
-export function claudeWindowPair(usage: ProviderUsage): ClaudeWindowPair {
+export function claudeShownWindow(
+  usage: ProviderUsage,
+): LimitWindow | undefined {
   let fiveHour: LimitWindow | undefined;
   let weekly: LimitWindow | undefined;
-  let notStarted: LimitWindow | undefined;
   for (const limit of usage.limits) {
     if (!isUsableQuotaWindow(limit)) continue;
     const kind = claudeWindowKind(limit.label);
-    if (kind === "five-hour") {
-      if (isClaudeWindowNotStarted(limit)) notStarted ??= limit;
-      else fiveHour ??= limit;
-    } else if (kind === "weekly") {
+    if (kind === "weekly") {
       weekly ??= limit;
+    } else if (kind === "five-hour" && !isClaudeWindowNotStarted(limit)) {
+      fiveHour ??= limit;
     }
   }
-  const weeklyLeads =
-    weekly !== undefined &&
-    fiveHour !== undefined &&
-    weekly.usedPercent >= CLAUDE_WEEKLY_LEADS_AT_PERCENT &&
-    weekly.usedPercent > fiveHour.usedPercent;
-  const primary = weeklyLeads ? weekly : (fiveHour ?? weekly);
-  return {
-    primary,
-    secondary:
-      primary === fiveHour
-        ? weekly
-        : primary === weekly
-          ? fiveHour
-          : undefined,
-    notStarted,
-  };
+  return weekly ?? fiveHour;
+}
+
+/**
+ * The 5-hour window while it has not started (0%, no reset): no reading to
+ * show, so a surface whose primary window is absent can say "Not started"
+ * instead of presenting 0%. Undefined when no such window exists.
+ */
+export function claudeNotStartedWindow(
+  usage: ProviderUsage,
+): LimitWindow | undefined {
+  return usage.limits.find(
+    (limit) => isUsableQuotaWindow(limit) && isClaudeWindowNotStarted(limit),
+  );
 }
 
 /** Whether the entry holds at least one real window reading. */
@@ -240,7 +204,7 @@ export function claudeShownObservedAt(
 ): string | undefined {
   const live = claudeLiveFor(usage);
   if (!live) return undefined;
-  const shown = claudeWindowPair(usage).primary;
+  const shown = claudeShownWindow(usage);
   return validTime(shown?.observedAt) ?? validTime(live.observedAt);
 }
 
