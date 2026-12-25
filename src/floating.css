@@ -278,6 +278,41 @@ html[data-window="floating"] body {
   font-variant-numeric: tabular-nums;
 }
 
+/* The "use first" flame: a 12px violet marker after the percentage. It sits
+   inside .fq-readout's flex row, so it never shifts the centred number or
+   the meter. In the narrow stacked layout (<= 62px slot) it may shrink but
+   must not collide. No animation, no glow. */
+.fq-use-first-flame {
+  width: 12px;
+  height: 12px;
+  flex: none;
+  display: block;
+  color: var(--use-first);
+}
+
+/* The detail-card note line: flame inline with ONE text block that wraps
+   normally, flame aligned to the first line. Not a flex row — a flex row
+   of separate spans splits long text into columns. */
+.fq-use-first-note {
+  display: block;
+}
+
+.fq-use-first-note .fq-use-first-flame {
+  display: inline-block;
+  vertical-align: -2px;
+  margin-right: 6px;
+  width: 12px;
+  height: 12px;
+}
+
+.fq-use-first-text {
+  color: var(--text);
+}
+
+.fq-use-first-dim {
+  color: var(--text-dim);
+}
+
 .fq-item.is-stale {
   opacity: 0.72;
 }
@@ -452,6 +487,18 @@ html[data-window="floating"] body {
   .fq-percent { font-size: 11px; }
   .fq-meter { bottom: 4px; width: 70%; }
   .fq-warn { width: 11px; height: 11px; font-size: 9px; }
+  /* The flame takes no flow space in the narrow slot: it sits absolute,
+     right of the centred number, so .fq-percent, .fq-meter and .fq-mark
+     have identical boxes with and without it — also at "100%". */
+  .fq-use-first-flame {
+    position: absolute;
+    left: 100%;
+    top: 50%;
+    transform: translateY(-50%);
+    margin-left: 2px;
+    width: 9px;
+    height: 9px;
+  }
 }
 
 .fq-meter-fill {

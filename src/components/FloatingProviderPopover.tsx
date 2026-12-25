@@ -21,7 +21,8 @@ import {
   quotaColorLevel,
   resetCountdownLabel,
 } from "../lib/quotaPresentation";
-import { ProviderMark } from "./FloatingProviderItem";
+import type { UseFirstResult } from "../lib/useFirst";
+import { ProviderMark, UseFirstFlame } from "./FloatingProviderItem";
 import { GrokBotSection } from "./GrokBotSection";
 import { MistralBudgetSection } from "./MistralBudgetSection";
 import { OpenDesignRefreshControl } from "./OpenDesignRefreshControl";
@@ -193,6 +194,7 @@ export function FloatingProviderPopover({
   note,
   align,
   exiting,
+  useFirst = null,
   onMouseEnter,
   onMouseLeave,
   onFocus,
@@ -204,6 +206,8 @@ export function FloatingProviderPopover({
   note: string | null;
   align: number;
   exiting: boolean;
+  /** The use-first result when this card's account is the winner. */
+  useFirst?: UseFirstResult | null;
   onMouseEnter: () => void;
   onMouseLeave: () => void;
   onFocus: (event: FocusEvent<HTMLDivElement>) => void;
@@ -398,6 +402,25 @@ export function FloatingProviderPopover({
             </span>
             <p className="fq-popover-account">account: {item.accountLabel}</p>
           </footer>
+        ) : null}
+
+        {/* The "use first" note: one line as the last note on the winner's
+            card only. Flame inline with ONE text block that wraps normally.
+            Names the pool for Antigravity's two families. */}
+        {useFirst ? (
+          <p className="fq-popover-note fq-use-first-note">
+            <UseFirstFlame />
+            <span className="fq-use-first-text">
+              {useFirst.familyName
+                ? `Use first with ${useFirst.familyName} models.`
+                : "Use first."}
+              <span className="fq-use-first-dim">
+                {useFirst.usableWeekly < 15
+                  ? ` Finish the last ${Math.max(1, Math.round(useFirst.usableWeekly))}% before it resets.`
+                  : " Resets soonest with plenty left."}
+              </span>
+            </span>
+          </p>
         ) : null}
 
       </div>

@@ -737,6 +737,7 @@ function buildFixtures(): Record<string, DevFixture> {
     },
   });
   Object.assign(byName, claudeLiveFixtures(floatingNow, floatingReset, e, e7));
+  Object.assign(byName, useFirstFixtures(floatingNow, e, e7));
 
   const built: Record<string, DevFixture> = {};
   for (const [name, fixture] of Object.entries(byName)) {
@@ -1416,6 +1417,158 @@ export function readDevFixture(search: string): DevFixture | null {
   if (!name) return null;
   fixtures ??= buildFixtures();
   return fixtures[name] ?? null;
+}
+
+/* ----------------------------------------------------------------- */
+/* Use-first flame fixtures (floating bar).                          */
+/* ----------------------------------------------------------------- */
+
+/**
+ * The "use first" fixtures, one per state the rule can produce. Each is a
+ * small bar focused on the accounts the rule considers.
+ *
+ *   bar: `?surface=floating&fixture=use-first[&overlay=<providerId>]`
+ */
+function useFirstFixtures(
+  now: number,
+  empty24: UsageAnalytics,
+  empty7: UsageAnalytics,
+): Record<
+  string,
+  { usages: ProviderUsage[]; byRange: Record<"24h" | "7d", UsageAnalytics> }
+> {
+  const entry = (usages: ProviderUsage[]) => ({
+    usages,
+    byRange: { "24h": empty24, "7d": empty7 },
+  });
+  const H = 60 * 60 * 1000;
+
+  // A fresh claudeLive block so Claude entries show their intended state
+  // (not stale). Without it, the statusLine fallback can mark them stale.
+  const freshClaudeLive = (): ClaudeLiveUsage => ({
+    state: "ok",
+    source: "server",
+    observedAt: iso(now - 2 * MINUTE),
+    nextCheckAt: iso(now + 4 * MINUTE),
+  });
+
+  // use-first: the secondary Codex account wins — 48% left on its Weekly,
+  // reset in 1d 4h (28h). The main account has more usable but a later
+  // reset, so it loses on earliest-reset.
+  const useFirst: ProviderUsage[] = [
+    barUsage("openai-codex", "OpenAI / Codex", [
+      { label: "Weekly", usedPercent: 70, resetAt: iso(now + 48 * H) },
+      { label: "5-hour", usedPercent: 30, resetAt: iso(now + 3 * H) },
+    ]),
+    barUsage(
+      "openai-codex:secondary",
+      "OpenAI / Codex",
+      [
+        { label: "Weekly", usedPercent: 52, resetAt: iso(now + 28 * H) },
+        { label: "5-hour", usedPercent: 20, resetAt: iso(now + 2 * H) },
+      ],
+      { accountAlias: "Work" },
+    ),
+    barUsage("claude-code", "Claude Code", [
+      { label: "7-day", usedPercent: 80, resetAt: iso(now + 50 * H) },
+      { label: "5-hour", usedPercent: 40, resetAt: iso(now + 4 * H) },
+    ], { claudeLive: freshClaudeLive() }),
+  ];
+
+  // use-first-5h-out: the secondary's 5-hour is exhausted (100% used,
+  // reset still in the future), which only pauses it. Claude wins instead.
+  const useFirst5hOut: ProviderUsage[] = [
+    barUsage("openai-codex", "OpenAI / Codex", [
+      { label: "Weekly", usedPercent: 70, resetAt: iso(now + 48 * H) },
+      { label: "5-hour", usedPercent: 30, resetAt: iso(now + 3 * H) },
+    ]),
+    barUsage(
+      "openai-codex:secondary",
+      "OpenAI / Codex",
+      [
+        { label: "Weekly", usedPercent: 52, resetAt: iso(now + 28 * H) },
+        { label: "5-hour", usedPercent: 100, resetAt: iso(now + 2 * H) },
+      ],
+      { accountAlias: "Work" },
+    ),
+    barUsage("claude-code", "Claude Code", [
+      { label: "7-day", usedPercent: 60, resetAt: iso(now + 30 * H) },
+      { label: "5-hour", usedPercent: 40, resetAt: iso(now + 4 * H) },
+    ], { claudeLive: freshClaudeLive() }),
+  ];
+
+  // use-first-reserve: the main Codex account is at 5% left after the 5pt
+  // reserve (95% used → usable 0), below the sticky floor. No winner.
+  const useFirstReserve: ProviderUsage[] = [
+    barUsage("openai-codex", "OpenAI / Codex", [
+      { label: "Weekly", usedPercent: 95, resetAt: iso(now + 24 * H) },
+      { label: "5-hour", usedPercent: 50, resetAt: iso(now + 3 * H) },
+    ]),
+    barUsage("claude-code", "Claude Code", [
+      { label: "7-day", usedPercent: 90, resetAt: iso(now + 96 * H) },
+      { label: "5-hour", usedPercent: 40, resetAt: iso(now + 4 * H) },
+    ], { claudeLive: freshClaudeLive() }),
+  ];
+
+  // use-first-none: every weekly reset is beyond 72h. No winner.
+  const useFirstNone: ProviderUsage[] = [
+    barUsage("openai-codex", "OpenAI / Codex", [
+      { label: "Weekly", usedPercent: 50, resetAt: iso(now + 96 * H) },
+      { label: "5-hour", usedPercent: 30, resetAt: iso(now + 3 * H) },
+    ]),
+    barUsage("claude-code", "Claude Code", [
+      { label: "7-day", usedPercent: 40, resetAt: iso(now + 120 * H) },
+      { label: "5-hour", usedPercent: 20, resetAt: iso(now + 4 * H) },
+    ], { claudeLive: freshClaudeLive() }),
+  ];
+
+  // use-first-antigravity: Antigravity's Gemini pool wins — Gemini Weekly
+  // at 50% used (50% left), reset in 24h. The Claude family resets later.
+  const useFirstAntigravity: ProviderUsage[] = [
+    barUsage("openai-codex", "OpenAI / Codex", [
+      { label: "Weekly", usedPercent: 80, resetAt: iso(now + 48 * H) },
+      { label: "5-hour", usedPercent: 30, resetAt: iso(now + 3 * H) },
+    ]),
+    barUsage("antigravity", "Google Antigravity", [
+      { label: "Gemini Weekly", usedPercent: 50, resetAt: iso(now + 24 * H) },
+      { label: "Gemini", usedPercent: 30, resetAt: iso(now + 3 * H) },
+      { label: "Claude Weekly", usedPercent: 60, resetAt: iso(now + 48 * H) },
+      { label: "Claude", usedPercent: 20, resetAt: iso(now + 5 * H) },
+    ]),
+  ];
+
+  // use-first-nine: nine providers on the bar (the squeezed layout), with
+  // the secondary Codex account as the winner.
+  const useFirstNine: ProviderUsage[] = [
+    ...useFirst,
+    barUsage("zai", "Z.ai", [
+      { label: "Weekly", usedPercent: 58, resetAt: iso(now + 72 * H) },
+    ]),
+    barUsage("opencode-go", "OpenCode Go", [
+      { label: "30-day", usedPercent: 6, resetAt: iso(now + 720 * H) },
+    ]),
+    barUsage("grok", "Grok (xAI)", [
+      { label: "Weekly credits", usedPercent: 29, resetAt: iso(now + 96 * H) },
+    ]),
+    barUsage("mistral", "Mistral", [
+      { label: "Vibe Budget", usedPercent: 4, resetAt: iso(now + 720 * H) },
+    ]),
+    barUsage("minimax-token-plan", "MiniMax Token Plan", [
+      { label: "Weekly", usedPercent: 18, resetAt: iso(now + 96 * H) },
+    ]),
+    barUsage("qwen-token-plan", "Qwen Token Plan", [
+      { label: "Monthly", usedPercent: 15, resetAt: iso(now + 720 * H) },
+    ]),
+  ];
+
+  return {
+    "use-first": entry(useFirst),
+    "use-first-5h-out": entry(useFirst5hOut),
+    "use-first-reserve": entry(useFirstReserve),
+    "use-first-none": entry(useFirstNone),
+    "use-first-antigravity": entry(useFirstAntigravity),
+    "use-first-nine": entry(useFirstNine),
+  };
 }
 
 /**

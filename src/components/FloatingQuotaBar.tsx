@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { ReactNode } from "react";
 import type { FloatingQuotaItem, FloatingWalletItem } from "../lib/floatingQuota";
+import type { UseFirstResult } from "../lib/useFirst";
 import type { SmartDockGesture } from "../lib/smartDocking";
 import {
   API_WALLETS_DETAIL_ID,
@@ -32,6 +33,7 @@ export function FloatingQuotaBar({
   loading,
   allToolsOff = false,
   now,
+  useFirst = null,
   detailId,
   pinned,
   menuOpen,
@@ -66,6 +68,8 @@ export function FloatingQuotaBar({
   loading: boolean;
   allToolsOff?: boolean;
   now: Date;
+  /** The current "use first" winner, or null when no pool qualifies. */
+  useFirst?: UseFirstResult | null;
   detailId: string | null;
   pinned: boolean;
   menuOpen: boolean;
@@ -271,6 +275,7 @@ export function FloatingQuotaBar({
             key={item.providerId}
             item={item}
             expanded={detailId === item.providerId}
+            useFirst={useFirst?.accountId === item.providerId}
             onHover={onHover}
             onHoverEnd={onHoverEnd}
             onOpen={() => onOpen(floatingClickAction(item).providerId)}
@@ -297,6 +302,7 @@ export function FloatingQuotaBar({
           note={note}
           align={align}
           exiting={exiting}
+          useFirst={useFirst?.accountId === active.providerId ? useFirst : null}
           onMouseEnter={onHoverCancel}
           onMouseLeave={onHoverEnd}
           // Keyboard parity with the pointer: focus entering the card holds
