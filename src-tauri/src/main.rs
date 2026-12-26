@@ -34,6 +34,7 @@ mod mistral;
 mod notifications;
 mod opencode_go;
 mod opendesign;
+mod pace;
 mod provider_error;
 mod provider_prefs;
 mod qwen_token_plan;

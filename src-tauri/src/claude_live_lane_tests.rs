@@ -6,64 +6,21 @@ fn lane() -> ClaudeLiveLane {
     ClaudeLiveLane::new()
 }
 
-// ---------- idleness derived from last_activity + clock ----------
+// ---------- next_start_at_s formula (safety limits only) ----------
 
 #[test]
-fn active_within_15_min_gives_five_minute_interval() {
-    let mut l = lane();
-    l.last_activity_s = Some(NOW - 60);
-    assert_eq!(base_interval_s(&l, NOW), INTERVAL_ACTIVE_S);
-    l.last_activity_s = Some(NOW - ACTIVE_WINDOW_S + 1);
-    assert_eq!(base_interval_s(&l, NOW), INTERVAL_ACTIVE_S);
-}
-
-#[test]
-fn first_idle_hour_gives_fifteen_minutes() {
-    let mut l = lane();
-    l.last_activity_s = Some(NOW - ACTIVE_WINDOW_S - 1);
-    assert_eq!(base_interval_s(&l, NOW), INTERVAL_IDLE_FIRST_HOUR_S);
-    l.last_activity_s = Some(NOW - ACTIVE_WINDOW_S - FIRST_IDLE_HOUR_S + 1);
-    assert_eq!(base_interval_s(&l, NOW), INTERVAL_IDLE_FIRST_HOUR_S);
-}
-
-#[test]
-fn after_first_idle_hour_gives_thirty_minutes() {
-    let mut l = lane();
-    l.last_activity_s = Some(NOW - ACTIVE_WINDOW_S - FIRST_IDLE_HOUR_S - 1);
-    assert_eq!(base_interval_s(&l, NOW), INTERVAL_IDLE_LATER_S);
-    l.last_activity_s = Some(NOW - 4 * 3600);
-    assert_eq!(base_interval_s(&l, NOW), INTERVAL_IDLE_LATER_S);
-}
-
-#[test]
-fn no_activity_yet_starts_at_fifteen_then_thirty_after_first_hour() {
-    let mut l = lane();
-    assert_eq!(base_interval_s(&l, NOW), INTERVAL_IDLE_FIRST_HOUR_S);
-    l.idle_origin_s = Some(NOW - 100);
-    assert_eq!(base_interval_s(&l, NOW), INTERVAL_IDLE_FIRST_HOUR_S);
-    l.idle_origin_s = Some(NOW - FIRST_IDLE_HOUR_S);
-    assert_eq!(base_interval_s(&l, NOW), INTERVAL_IDLE_LATER_S);
-}
-
-// ---------- next_start_at_s formula ----------
-
-#[test]
-fn high_usage_caps_regular_interval_at_ten_minutes() {
-    let mut l = lane();
-    l.last_activity_s = Some(NOW - 4 * 3600); // 30m idle
-    l.last_server_fetch_s = Some(NOW);
-    // The fetch anchor carries FETCH_ANCHOR_MARGIN_S on top of the interval.
+fn no_constraints_means_due_at_next_slot() {
+    let l = lane();
+    // No attempt, no one-shot, no cap: eligibility is 0 (due at the next
+    // slot), and the decision outside a slot waits for one.
+    assert_eq!(next_start_at_s(&l, NOW), 0);
     assert_eq!(
-        next_start_at_s(&l, NOW, 79.9),
-        NOW + FETCH_ANCHOR_MARGIN_S + INTERVAL_IDLE_LATER_S
+        native_read_decision(&l, NOW, false),
+        NativeReadDecision::Wait(0)
     );
     assert_eq!(
-        next_start_at_s(&l, NOW, 80.0),
-        NOW + FETCH_ANCHOR_MARGIN_S + INTERVAL_HIGH_USAGE_S
-    );
-    assert_eq!(
-        next_start_at_s(&l, NOW, 95.0),
-        NOW + FETCH_ANCHOR_MARGIN_S + INTERVAL_HIGH_USAGE_S
+        native_read_decision(&l, NOW, true),
+        NativeReadDecision::Start
     );
 }
 
@@ -82,7 +39,7 @@ fn backoff_measured_from_last_attempt_even_with_old_or_missing_cache() {
     ] {
         l.backoff_level = level;
         assert_eq!(
-            next_start_at_s(&l, NOW, 0.0),
+            next_start_at_s(&l, NOW),
             NOW + expected,
             "no cache level {level}"
         );
@@ -90,11 +47,10 @@ fn backoff_measured_from_last_attempt_even_with_old_or_missing_cache() {
 
     // Stale cache reading from 2 hours ago: backoff still applies from last_attempt.
     l.last_server_fetch_s = Some(NOW - 7200);
-    l.last_activity_s = Some(NOW - 10);
     for (level, expected) in [(1u32, 10 * 60), (2, 20 * 60), (3, 40 * 60), (4, 60 * 60)] {
         l.backoff_level = level;
         assert_eq!(
-            next_start_at_s(&l, NOW, 90.0),
+            next_start_at_s(&l, NOW),
             NOW + expected,
             "stale cache level {level}"
         );
@@ -102,31 +58,30 @@ fn backoff_measured_from_last_attempt_even_with_old_or_missing_cache() {
 }
 
 #[test]
-fn replay_never_retries_sooner_than_interval_from_that_attempt() {
-    let mut l = lane();
-    l.last_activity_s = Some(NOW - 4 * 3600); // 30m idle
-    l.last_server_fetch_s = Some(NOW - 7200);
-    record_start(&mut l, NOW);
-    // First replay (no throttle backoff yet): must still wait 30m from attempt.
-    record_read_outcome(&mut l, NOW, true, false, 7200);
-    assert_eq!(l.backoff_level, 0);
-    assert_eq!(next_start_at_s(&l, NOW, 20.0), NOW + INTERVAL_IDLE_LATER_S);
-    assert_eq!(
-        native_read_decision(&l, NOW + INTERVAL_FLOOR_S, 20.0),
-        NativeReadDecision::Wait(INTERVAL_IDLE_LATER_S - INTERVAL_FLOOR_S)
-    );
-}
-
-#[test]
 fn unavailable_retry_gives_sixty_minutes_from_last_attempt() {
     let mut l = lane();
-    l.last_activity_s = Some(NOW - 10); // active
     record_start(&mut l, NOW);
     record_read_failure(&mut l, ReadFailureKind::Unavailable);
     assert!(l.unavailable_retry);
     assert_eq!(l.wire_state, ClaudeLiveState::Unavailable);
     assert_eq!(l.backoff_level, 0);
-    assert_eq!(next_start_at_s(&l, NOW, 90.0), NOW + UNAVAILABLE_RETRY_S);
+    assert_eq!(next_start_at_s(&l, NOW), NOW + UNAVAILABLE_RETRY_S);
+}
+
+#[test]
+fn five_minute_floor_since_last_attempt_holds() {
+    let mut l = lane();
+    l.last_native_attempt_s = Some(NOW - 60);
+    assert_eq!(next_start_at_s(&l, NOW), NOW - 60 + INTERVAL_FLOOR_S);
+    assert_eq!(
+        native_read_decision(&l, NOW, true),
+        NativeReadDecision::Wait(INTERVAL_FLOOR_S - 60)
+    );
+    l.last_native_attempt_s = Some(NOW - INTERVAL_FLOOR_S);
+    assert_eq!(
+        native_read_decision(&l, NOW, true),
+        NativeReadDecision::Start
+    );
 }
 
 // ---------- start cap ----------
@@ -154,46 +109,116 @@ fn prune_drops_starts_older_than_an_hour() {
     assert_eq!(l.start_times.len(), 2);
 }
 
-// ---------- native_read_decision matches next_check_at_s ----------
+// ---------- the read slot ----------
 
 #[test]
-fn read_in_flight_disables_and_clears_next_check_at() {
+fn regular_read_starts_only_inside_a_slot() {
     let mut l = lane();
-    l.read_in_flight = true;
-    assert_eq!(native_read_decision(&l, NOW, 0.0), NativeReadDecision::Disabled);
-    assert_eq!(next_check_at_s(&l, NOW, 0.0), None);
-}
-
-#[test]
-fn fresh_server_reading_defers_and_matches_next_check_at() {
-    let mut l = lane();
-    l.last_activity_s = Some(NOW - 10);
-    l.last_server_fetch_s = Some(NOW - 120);
-    // The fetch anchor carries FETCH_ANCHOR_MARGIN_S past the nominal interval.
-    let expected_at = NOW - 120 + INTERVAL_ACTIVE_S + FETCH_ANCHOR_MARGIN_S;
-    assert_eq!(next_check_at_s(&l, NOW, 0.0), Some(expected_at));
+    l.last_native_attempt_s = Some(NOW - INTERVAL_FLOOR_S); // floor satisfied
+    // Eligible, but no slot open: no start.
     assert_eq!(
-        native_read_decision(&l, NOW, 0.0),
-        NativeReadDecision::Wait(expected_at - NOW)
+        native_read_decision(&l, NOW, false),
+        NativeReadDecision::Wait(0)
     );
+    // The same instant inside a slot: start.
     assert_eq!(
-        native_read_decision(&l, expected_at, 0.0),
+        native_read_decision(&l, NOW, true),
         NativeReadDecision::Start
     );
 }
 
 #[test]
-fn five_minute_floor_since_last_attempt_holds() {
+fn slot_opening_plans_start_now_due_at_or_no_read() {
+    // Due now -> StartNow.
     let mut l = lane();
-    l.last_activity_s = Some(NOW - 10);
-    l.last_server_fetch_s = Some(NOW - 3600);
-    l.last_native_attempt_s = Some(NOW - 60);
+    assert_eq!(open_read_slot(&mut l, NOW), SlotPlan::StartNow);
+    assert_eq!(l.slot_opened_at_s, Some(NOW));
+
+    // Due in 10 s (floor expires mid-slot) -> DueAt, precisely waited.
+    let mut l2 = lane();
+    l2.last_native_attempt_s = Some(NOW - (INTERVAL_FLOOR_S - 10));
+    assert_eq!(open_read_slot(&mut l2, NOW), SlotPlan::DueAt(NOW + 10));
+
+    // Due in 60 s (beyond the slot) -> NoRead; the next cycle's slot gets it.
+    let mut l3 = lane();
+    l3.last_native_attempt_s = Some(NOW - (INTERVAL_FLOOR_S - 60));
+    assert_eq!(open_read_slot(&mut l3, NOW), SlotPlan::NoRead);
+
+    // Backoff beyond the slot -> NoRead.
+    let mut l4 = lane();
+    l4.last_native_attempt_s = Some(NOW);
+    l4.backoff_level = 1;
+    assert_eq!(open_read_slot(&mut l4, NOW), SlotPlan::NoRead);
+}
+
+#[test]
+fn in_read_slot_bounds_are_exact() {
+    let mut l = lane();
+    l.slot_opened_at_s = Some(NOW);
+    assert!(in_read_slot(&l, NOW));
+    assert!(in_read_slot(&l, NOW + READ_SLOT_S - 1));
+    assert!(!in_read_slot(&l, NOW + READ_SLOT_S));
+    assert!(!in_read_slot(&l, NOW - 1));
+    // A slot dated far in the future (clock jumped back) is not open.
+    l.slot_opened_at_s = Some(NOW + 7200);
+    assert!(!in_read_slot(&l, NOW));
+}
+
+#[test]
+fn read_in_flight_disables_and_clears_next_check_at() {
+    let mut l = lane();
+    l.read_in_flight = true;
     assert_eq!(
-        native_read_decision(&l, NOW, 0.0),
-        NativeReadDecision::Wait(INTERVAL_FLOOR_S - 60)
+        native_read_decision(&l, NOW, true),
+        NativeReadDecision::Disabled
     );
+    assert_eq!(next_check_at_s(&l, NOW, Some((NOW + 300, 300))), None);
+}
+
+// ---------- next_check_at_s: truthful shared-tick projection ----------
+
+#[test]
+fn next_check_at_is_first_tick_at_or_after_eligibility() {
+    let mut l = lane();
+    // Floor expires at NOW + 240; ticks every 300 s with the next at NOW + 100.
+    l.last_native_attempt_s = Some(NOW - 60);
+    // Eligibility NOW + 240; first tick at/after it: NOW + 100 + 300 = NOW + 400.
+    assert_eq!(
+        next_check_at_s(&l, NOW, Some((NOW + 100, 300))),
+        Some(NOW + 400)
+    );
+    // Eligibility before the next tick: the next tick itself.
     l.last_native_attempt_s = Some(NOW - INTERVAL_FLOOR_S);
-    assert_eq!(native_read_decision(&l, NOW, 0.0), NativeReadDecision::Start);
+    assert_eq!(
+        next_check_at_s(&l, NOW, Some((NOW + 100, 300))),
+        Some(NOW + 100)
+    );
+}
+
+#[test]
+fn next_check_at_is_null_when_schedule_unknown() {
+    let l = lane();
+    assert_eq!(next_check_at_s(&l, NOW, None), None);
+}
+
+#[test]
+fn next_check_at_prefers_open_slot_covering_eligibility() {
+    let mut l = lane();
+    l.slot_opened_at_s = Some(NOW - 10); // slot opened 10 s ago
+    l.last_native_attempt_s = Some(NOW - (INTERVAL_FLOOR_S - 5)); // due in 5 s
+    // The open slot covers NOW + 5: the read starts there, not at the tick.
+    assert_eq!(
+        next_check_at_s(&l, NOW, Some((NOW + 300, 300))),
+        Some(NOW + 5)
+    );
+}
+
+#[test]
+fn next_check_at_one_shot_event_starts_outside_slot() {
+    let mut l = lane();
+    note_resume(&mut l, NOW - 120); // resume + 60 already passed... due at NOW - 60
+    // One-shot binding: the event instant itself is the expected start.
+    assert_eq!(next_check_at_s(&l, NOW, Some((NOW + 300, 300))), Some(NOW - 60));
 }
 
 // ---------- post-event one-shot reads ----------
@@ -201,32 +226,52 @@ fn five_minute_floor_since_last_attempt_holds() {
 #[test]
 fn post_reset_read_fires_sixty_seconds_after_and_only_once() {
     let mut l = lane();
-    l.last_activity_s = Some(NOW - 4 * 3600); // 30m idle
-    l.last_server_fetch_s = Some(NOW - 120);
     let reset = NOW;
     note_known_reset(&mut l, reset, NOW - 10);
-    // Before reset+60: waits until reset+60.
-    assert_eq!(next_check_at_s(&l, reset + 30, 0.0), Some(reset + POST_EVENT_DELAY_S));
+    // The one-shot never gates regular reads: eligibility is unconstrained.
+    assert_eq!(next_start_at_s(&l, reset + 30), 0);
+    // Before reset+60 the one-shot is not due: no start outside a slot, and
+    // nextCheckAt points at the one-shot instant (earlier than the next tick).
     assert_eq!(
-        native_read_decision(&l, reset + 30, 0.0),
-        NativeReadDecision::Wait(30)
+        native_read_decision(&l, reset + 30, false),
+        NativeReadDecision::Wait(0)
     );
-    // At reset+60: starts and consumes the reset.
     assert_eq!(
-        native_read_decision(&l, reset + POST_EVENT_DELAY_S, 0.0),
+        next_check_at_s(&l, reset + 30, Some((reset + 300, 300))),
+        Some(reset + POST_EVENT_DELAY_S)
+    );
+    // At reset+60: starts even with no slot open, and consumes the reset.
+    assert_eq!(
+        native_read_decision(&l, reset + POST_EVENT_DELAY_S, false),
         NativeReadDecision::Start
     );
     record_start(&mut l, reset + POST_EVENT_DELAY_S);
-    record_read_outcome(&mut l, reset + POST_EVENT_DELAY_S, true, true, 180);
+    record_read_outcome(&mut l, true, true, 180);
     l.last_server_fetch_s = Some(reset + POST_EVENT_DELAY_S);
     // Re-noting the same reset (or within tolerance) must not fire again.
     note_known_reset(&mut l, reset + 5, reset + POST_EVENT_DELAY_S + 5);
     assert_ne!(
-        native_read_decision(&l, reset + POST_EVENT_DELAY_S + 5, 0.0),
+        native_read_decision(&l, reset + POST_EVENT_DELAY_S + 5, false),
         NativeReadDecision::Start
     );
 }
 
+#[test]
+fn pending_reset_never_delays_a_regular_slotted_read() {
+    let mut l = lane();
+    l.last_native_attempt_s = Some(NOW - INTERVAL_FLOOR_S); // floor satisfied
+    note_known_reset(&mut l, NOW + 600, NOW); // reset+60 far in the future
+    // A regular read in a slot is not delayed by the pending one-shot.
+    assert_eq!(
+        native_read_decision(&l, NOW, true),
+        NativeReadDecision::Start
+    );
+    // Outside a slot the one-shot is not due yet: no start.
+    assert_eq!(
+        native_read_decision(&l, NOW, false),
+        NativeReadDecision::Wait(0)
+    );
+}
 #[test]
 fn post_event_read_never_bypasses_floor_backoff_or_cap() {
     // Floor blocks post-resume.
@@ -234,7 +279,7 @@ fn post_event_read_never_bypasses_floor_backoff_or_cap() {
     l.last_native_attempt_s = Some(NOW - 60); // 4 min left on floor
     note_resume(&mut l, NOW - 120); // resume + 60 already passed
     assert_eq!(
-        native_read_decision(&l, NOW, 0.0),
+        native_read_decision(&l, NOW, false),
         NativeReadDecision::Wait(INTERVAL_FLOOR_S - 60)
     );
 
@@ -244,7 +289,7 @@ fn post_event_read_never_bypasses_floor_backoff_or_cap() {
     l2.backoff_level = 2; // 20 min backoff
     note_known_reset(&mut l2, NOW - 120, NOW - 200);
     assert_eq!(
-        native_read_decision(&l2, NOW, 0.0),
+        native_read_decision(&l2, NOW, false),
         NativeReadDecision::Wait(20 * 60 - 60)
     );
 
@@ -255,7 +300,7 @@ fn post_event_read_never_bypasses_floor_backoff_or_cap() {
         l3.start_times.push(NOW - 100 - i as i64);
     }
     assert!(matches!(
-        native_read_decision(&l3, NOW, 0.0),
+        native_read_decision(&l3, NOW, false),
         NativeReadDecision::Wait(wait) if wait > 0
     ));
 }
@@ -265,26 +310,18 @@ fn resume_waits_sixty_seconds_even_after_long_sleep() {
     let mut l = lane();
     l.last_server_fetch_s = Some(NOW - 8 * 3600); // slept 8h
     note_resume(&mut l, NOW);
-    assert_eq!(next_start_at_s(&l, NOW, 0.0), NOW + POST_EVENT_DELAY_S);
+    assert_eq!(next_start_at_s(&l, NOW), NOW + POST_EVENT_DELAY_S);
     assert_eq!(
-        native_read_decision(&l, NOW + 30, 0.0),
+        native_read_decision(&l, NOW + 30, false),
         NativeReadDecision::Wait(30)
     );
     assert_eq!(
-        native_read_decision(&l, NOW + POST_EVENT_DELAY_S, 0.0),
+        native_read_decision(&l, NOW + POST_EVENT_DELAY_S, false),
         NativeReadDecision::Start
     );
 }
 
-// ---------- activity, failure classification & throttle ----------
-
-#[test]
-fn successful_read_does_not_set_activity() {
-    let mut l = lane();
-    l.last_activity_s = Some(NOW - 3600);
-    record_read_outcome(&mut l, NOW, true, true, 0);
-    assert_eq!(l.last_activity_s, Some(NOW - 3600));
-}
+// ---------- failure classification & throttle ----------
 
 #[test]
 fn cooldown_and_busy_are_neutral_and_preserve_backoff() {
@@ -307,13 +344,13 @@ fn cooldown_and_busy_are_neutral_and_preserve_backoff() {
 fn throttle_detection_uses_cache_age_before_read() {
     let mut l = lane();
     record_start(&mut l, NOW);
-    record_read_outcome(&mut l, NOW, true, false, THROTTLE_AGE_S + 60);
+    record_read_outcome(&mut l, true, false, THROTTLE_AGE_S + 60);
     assert_eq!(l.consecutive_unmoved, 1);
     assert_eq!(l.backoff_level, 0);
     assert_eq!(l.wire_state, ClaudeLiveState::Ok);
 
     record_start(&mut l, NOW + 300);
-    record_read_outcome(&mut l, NOW + 300, true, false, THROTTLE_AGE_S + 60);
+    record_read_outcome(&mut l, true, false, THROTTLE_AGE_S + 60);
     assert_eq!(l.consecutive_unmoved, 2);
     assert_eq!(l.backoff_level, 1);
     assert_eq!(l.wire_state, ClaudeLiveState::Backoff);
@@ -322,8 +359,8 @@ fn throttle_detection_uses_cache_age_before_read() {
 #[test]
 fn fresh_cache_before_read_does_not_trigger_throttle() {
     let mut l = lane();
-    record_read_outcome(&mut l, NOW, true, false, 60);
-    record_read_outcome(&mut l, NOW + 300, true, false, 60);
+    record_read_outcome(&mut l, true, false, 60);
+    record_read_outcome(&mut l, true, false, 60);
     assert_eq!(l.consecutive_unmoved, 2);
     assert_eq!(l.backoff_level, 0);
 }
@@ -334,14 +371,12 @@ fn external_true_fetch_resets_backoff_and_unavailable() {
     l.backoff_level = 3;
     l.consecutive_unmoved = 4;
     l.unavailable_retry = true;
-    l.last_replay_attempt_s = Some(NOW - 300);
     l.wire_state = ClaudeLiveState::Backoff;
 
     note_external_server_fetch(&mut l, NOW);
     assert_eq!(l.backoff_level, 0);
     assert_eq!(l.consecutive_unmoved, 0);
     assert!(!l.unavailable_retry);
-    assert_eq!(l.last_replay_attempt_s, None);
     assert_eq!(l.last_server_fetch_s, Some(NOW));
     assert_eq!(l.wire_state, ClaudeLiveState::Ok);
 }
@@ -363,16 +398,19 @@ fn clock_jump_back_does_not_block_checks_for_hours() {
     // scheduling timestamp is now far in the future.
     l.last_native_attempt_s = Some(NOW + 7200);
     l.last_server_fetch_s = Some(NOW + 7200);
-    l.last_replay_attempt_s = Some(NOW + 7200);
     l.resume_at_s = Some(NOW + 7200);
     l.pending_resets = vec![NOW + 7200];
+    l.slot_opened_at_s = Some(NOW + 7200);
     for _ in 0..MAX_STARTS_PER_HOUR {
         l.start_times.push(NOW + 7200);
     }
     l.backoff_level = 4;
     // A wrong clock must not block checks for hours: future-dated inputs are
-    // ignored, so the next start is due now rather than hours away.
-    assert_eq!(native_read_decision(&l, NOW, 0.0), NativeReadDecision::Start);
+    // ignored, so the next start is due at the next slot rather than hours away.
+    assert_eq!(
+        native_read_decision(&l, NOW, true),
+        NativeReadDecision::Start
+    );
 }
 
 #[test]
@@ -421,7 +459,7 @@ fn seed_ignores_future_dated_values_and_wrong_version() {
     assert_eq!(l3.consecutive_unmoved, 1);
     assert_eq!(l3.wire_state, ClaudeLiveState::Backoff);
     // The seeded floor and backoff hold from the persisted attempt.
-    let next = next_start_at_s(&l3, NOW, 0.0);
+    let next = next_start_at_s(&l3, NOW);
     assert!(next >= NOW - 60 + 20 * 60, "backoff from seeded attempt: {next}");
 }
 

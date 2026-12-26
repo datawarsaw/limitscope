@@ -8,6 +8,50 @@
 
 ## Current status
 
+- 0.8.57 candidate — One shared tick, fast tick while limits move, reading
+  age on every floating card. (1) Claude's native CLI read now starts only
+  inside a ~30 s read slot opened by every shared cycle (scheduled, manual,
+  wake, reset wake, reconnect); the idle slowdown (15/30 min) and the
+  high-usage interval are deleted — the shared tick is the cadence. Hard
+  limits unchanged: 5-min floor since last attempt, 12 starts/rolling hour,
+  backoff steps, unavailable retry, persisted schedule state, switch-off
+  checks, never a second concurrent read. One-shot events (reset+60 s,
+  resume+60 s) may still start outside a slot. `claude_live_lane.rs`
+  (`open_read_slot`/`SlotPlan`, `native_read_decision`, `next_start_at_s`
+  without a cadence term, `next_check_at_s` = first expected shared tick at
+  or after eligibility) + `claude_live_runtime.rs` + `runtime.rs`
+  (`open_claude_read_slot` at the top of every `run_cycle`, precise DueAt
+  wakeup via the snapshot emitter). (2) New `src-tauri/src/pace.rs`: resting
+  pace = the Auto-refresh setting; when it is 5 min and any monitored
+  window's usedPercent rises vs the previous reading of the same account,
+  window and reset period, the shared tick runs every 2 min until 10 min
+  quiet; settings 1/15/30 never change; any 429/cooldown answer blocks the
+  fast tick for 30 min; mid-interval movement pulls the deadline forward to
+  2 min after the last cycle start, never sooner. History cap per window
+  raised 500 -> 800 (`QUOTA_HISTORY_MAX_PER_WINDOW`) so 24 h of 2-min ticks
+  fit; worst-case history file ~1.4 MB -> ~2 MB; docs/history-contract.md
+  and docs/local-data-controls-v0.7.md updated. Usage-intelligence scan
+  stays incremental (cursor-based). (3) `FloatingProviderPopover` only: the
+  LAST line of every card is "Updated N min ago" (`.fq-popover-note`,
+  `formatReadingAge`, amber `.is-degraded` when statusClass is stale, no
+  line when no valid time, plain text not a live region, keeps counting via
+  the parent clock). Claude uses the OLDER of the shown windows'
+  `observedAt` (`cardReadingObservedAt` in `src/lib/floatingQuota.ts`);
+  per-row ages dropped on this card. Replaces "Checked <time>" and Claude's
+  next-check lines here; `popoverCardNote` (`src/lib/v03Integration.ts`)
+  keeps reason-only notes (no times) so no age is stated twice. Dashboard,
+  wallets popover and bar unchanged. Simulation tests (fake clock, real
+  decision functions): 24 h at 5-min ticks with jitter — Claude reads on
+  every cycle, min gap 300 s, max 12/rolling hour; 6 h at 2-min ticks —
+  every third tick; pace 5->2->5 with the 30-min rate-limit block;
+  backoff/unavailable win over the slot. S8 fingerprints in
+  `scripts/verify-release-integrity.mjs` updated for the reviewed
+  `claude_live_lane.rs` / `claude_live_runtime.rs` changes (the documented
+  reviewed-graph update; the minisign trust root is untouched). Version
+  surfaces bumped to 0.8.57 (package.json, package-lock.json,
+  tauri.conf.json, Cargo.toml, Cargo.lock). See
+  [release notes](../docs/release-notes-v0.8.57.md).
+
 - 0.8.56 candidate — Startup race fix. Owner report on 0.8.55 (Settings):
   "state not managed for field `handle` on command `set_refresh_interval`.
   You must call `.manage()` before using this command." Cause (confirmed in

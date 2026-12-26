@@ -138,6 +138,14 @@ export type FloatingQuotaItem = {
   statusClass: ProviderStatusPresentation["className"];
   error?: string;
   claudeStatuslineTimes?: ProviderUsage["claudeStatuslineTimes"];
+  /**
+   * When the shown values were really observed (RFC-3339), when the runtime
+   * dated them: the source's own update stamp when it carries one, else the
+   * entry's check stamp. A retained entry keeps its original time. Absent
+   * when nothing dates the reading — the card then states no age rather than
+   * inventing one.
+   */
+  observedAt?: string;
 };
 
 export type FloatingClickAction = {
@@ -827,6 +835,19 @@ export function floatingQuotaItems(
       ...(usage.id === "claude-code" ? { claudeStatuslineTimes: usage.claudeStatuslineTimes } : {}),
       statusClass: status.className,
       ...(usage.error ? { error: usage.error } : {}),
+      // When the shown values were really observed: the source's own update
+      // stamp when it carries one, else the entry's check stamp (a retained
+      // entry keeps its original time on both).
+      ...(() => {
+        const observed =
+          (usage.sourceUpdatedAt && !Number.isNaN(Date.parse(usage.sourceUpdatedAt))
+            ? usage.sourceUpdatedAt
+            : undefined) ??
+          (usage.checkedAt && !Number.isNaN(Date.parse(usage.checkedAt))
+            ? usage.checkedAt
+            : undefined);
+        return observed ? { observedAt: observed } : {};
+      })(),
     });
   }
   return items;
@@ -849,6 +870,37 @@ export function floatingDetailRowLabel(
 ): string {
   if (baseProviderId(providerId) !== CLAUDE_CODE_PROVIDER_ID) return rawLabel;
   return claudeWindowDisplayLabel(rawLabel);
+}
+
+/**
+ * The single observation time the floating detail card's "Updated … ago"
+ * line ages (v0.8.57). For Claude Code with a live block: the OLDER of the
+ * shown windows' observation times, so one age describes the whole card (a
+ * not-started window is not a reading and never contributes). For every
+ * other entry: the entry's own observation stamp. Null when no shown window
+ * carries a valid time — the card then states no age rather than inventing
+ * one. A retained entry keeps its original time on both paths.
+ */
+export function cardReadingObservedAt(item: FloatingQuotaItem): string | null {
+  const valid = (value: string | undefined): string | undefined =>
+    value && !Number.isNaN(Date.parse(value)) ? value : undefined;
+  if (item.claudeLive) {
+    let oldest: string | null = null;
+    let oldestMs = Number.POSITIVE_INFINITY;
+    for (const window of item.windows) {
+      if (window.notStarted === true) continue;
+      const stamp = valid(window.observedAt);
+      if (!stamp) continue;
+      const ms = Date.parse(stamp);
+      if (ms < oldestMs) {
+        oldestMs = ms;
+        oldest = stamp;
+      }
+    }
+    return oldest;
+  }
+  if (item.windows.length === 0) return null;
+  return valid(item.observedAt) ?? null;
 }
 
 // ---------- API wallets ----------

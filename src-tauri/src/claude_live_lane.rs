@@ -9,14 +9,23 @@
 //!   (mtime, size) of the statusLine store, its receipt and `.claude.json`
 //!   on a blocking thread. On change it re-reads, recomputes the merged
 //!   Claude entry and publishes it when the visible entry or `claudeLive`
-//!   changed — without running other providers.
-//! * **Native read scheduling.** One function, [`next_start_at_s`], computes
-//!   the next eligible start instant and drives both [`native_read_decision`]
-//!   and `claudeLive.nextCheckAt`:
-//!   `next = max(first_term, last_attempt + 5 min floor, last_attempt + backoff/unavailable step, rolling cap of 12/hr)`
-//!   where `first_term` is the cadence time from the last true server fetch
-//!   (or replay attempt), optionally replaced by a one-shot event
-//!   (`known reset + 60 s` or `resume + 60 s`).
+//!   changed — without running other providers. These free local updates
+//!   stay immediate.
+//! * **Native read scheduling.** Since v0.8.57 the shared runtime cycle is
+//!   the cadence: every shared cycle (scheduled, manual, wake, reset wake,
+//!   reconnect) opens a short read slot ([`READ_SLOT_S`]) for this lane, and
+//!   a regular native read may start only inside a slot. One function,
+//!   [`next_start_at_s`], computes the lane's own eligibility instant and
+//!   drives both [`native_read_decision`] and `claudeLive.nextCheckAt`:
+//!   `next = max(one-shot event, last_attempt + 5 min floor, last_attempt +
+//!   backoff/unavailable step, rolling cap of 12/hr)`. One-shot events
+//!   (`known reset + 60 s`, `resume + 60 s`) keep working and may start
+//!   outside a slot; they never bypass the floor, backoff, unavailable
+//!   retry or rolling cap.
+//!
+//! Hard safety limits, unchanged: the 5-minute floor since the last attempt,
+//! 12 starts per rolling hour, backoff steps, unavailable retry, persisted
+//! schedule state, switch-off checks, and never a second concurrent read.
 //!
 //! All scheduling decisions are pure functions of the lane state and the
 //! clock, so the whole policy is unit-tested with a fake clock. The lane
@@ -29,19 +38,6 @@ use crate::claude_usage_cache::{CacheReading, FileStamp};
 
 /// Metadata comparison tick.
 pub(crate) const TICK_S: i64 = 5;
-/// Active window: external activity within this span means the 5-minute
-/// interval applies.
-pub(crate) const ACTIVE_WINDOW_S: i64 = 15 * 60;
-/// The first idle hour uses the 15-minute interval; after it, 30 minutes.
-pub(crate) const FIRST_IDLE_HOUR_S: i64 = 3600;
-/// Regular intervals.
-pub(crate) const INTERVAL_ACTIVE_S: i64 = 5 * 60;
-pub(crate) const INTERVAL_IDLE_FIRST_HOUR_S: i64 = 15 * 60;
-pub(crate) const INTERVAL_IDLE_LATER_S: i64 = 30 * 60;
-/// At or above this used percentage the regular interval is never slower
-/// than 10 minutes.
-pub(crate) const HIGH_USAGE_PERCENT: f64 = 80.0;
-pub(crate) const INTERVAL_HIGH_USAGE_S: i64 = 10 * 60;
 /// The floor since the last native attempt that always holds.
 pub(crate) const INTERVAL_FLOOR_S: i64 = 5 * 60;
 /// Hard cap on native read starts per rolling hour.
@@ -56,6 +52,12 @@ pub(crate) const BACKOFF_STEPS_S: [i64; 4] = [10 * 60, 20 * 60, 40 * 60, 60 * 60
 pub(crate) const THROTTLE_AGE_S: i64 = 10 * 60;
 /// UnsupportedCli / UnsupportedRoute retry every 60 minutes.
 pub(crate) const UNAVAILABLE_RETRY_S: i64 = 60 * 60;
+/// The read slot a shared cycle opens for this lane: a regular native read
+/// may start only inside `[slot_opened_at_s, slot_opened_at_s + READ_SLOT_S)`.
+/// 30 seconds absorbs the jitter between the shared tick and the lane's own
+/// eligibility (the 5-minute floor measured from the last attempt start), so
+/// a read that becomes due mid-slot still starts in the same cycle.
+pub(crate) const READ_SLOT_S: i64 = 30;
 
 /// A scheduling timestamp more than this far in the future is ignored, both
 /// when seeding from the persisted state file and in memory after a clock
@@ -186,10 +188,6 @@ pub(crate) struct ClaudeLiveLane {
     /// `fetchedAtMs / 1000`, or from a value-changing native fallback when
     /// the cache key is missing.
     pub last_server_fetch_s: Option<i64>,
-    /// Timestamp of the last native attempt that ended in a replay
-    /// (`fetchedAtMs` unmoved). Ensures a replay never retries sooner than
-    /// the regular interval from that attempt. Cleared on any true fetch.
-    pub last_replay_attempt_s: Option<i64>,
     /// Last merged windows (stable reset identity, rounding baseline).
     pub merged_five_hour: Option<MergedWindow>,
     pub merged_seven_day: Option<MergedWindow>,
@@ -200,16 +198,15 @@ pub(crate) struct ClaudeLiveLane {
     pub start_times: Vec<i64>,
     /// Reads in a row that left `fetchedAtMs` unmoved.
     pub consecutive_unmoved: u32,
-    /// Activity tracking: the last time a shown percentage changed, the
-    /// statusLine receipt moved, or `fetchedAtMs` moved outside our own read.
-    pub last_activity_s: Option<i64>,
-    /// First observation instant when `last_activity_s` is `None`, so an
-    /// idle startup still transitions from 15 min to 30 min after one hour.
-    pub idle_origin_s: Option<i64>,
     /// Wire state.
     pub wire_state: ClaudeLiveState,
     /// True while a native read is in flight.
     pub read_in_flight: bool,
+    /// When the current read slot opened (a shared cycle started). Regular
+    /// native reads may start only inside
+    /// `[slot_opened_at_s, slot_opened_at_s + READ_SLOT_S)`. Ephemeral:
+    /// never persisted — a slot that outlives a restart is meaningless.
+    pub slot_opened_at_s: Option<i64>,
     /// One-shot post-resume target instant (`resume_detected_s + 60`).
     pub resume_at_s: Option<i64>,
     /// Known window reset stamps whose one-shot post-reset read (`r + 60`)
@@ -239,15 +236,13 @@ impl std::fmt::Debug for ClaudeLiveLane {
         f.debug_struct("ClaudeLiveLane")
             .field("last_receipt_s", &self.last_receipt_s)
             .field("last_server_fetch_s", &self.last_server_fetch_s)
-            .field("last_replay_attempt_s", &self.last_replay_attempt_s)
             .field("last_native_attempt_s", &self.last_native_attempt_s)
             .field("backoff_level", &self.backoff_level)
             .field("start_times", &self.start_times)
             .field("consecutive_unmoved", &self.consecutive_unmoved)
-            .field("last_activity_s", &self.last_activity_s)
-            .field("idle_origin_s", &self.idle_origin_s)
             .field("wire_state", &self.wire_state)
             .field("read_in_flight", &self.read_in_flight)
+            .field("slot_opened_at_s", &self.slot_opened_at_s)
             .field("resume_at_s", &self.resume_at_s)
             .field("pending_resets", &self.pending_resets)
             .field("unavailable_retry", &self.unavailable_retry)
@@ -284,95 +279,37 @@ pub(crate) fn backoff_step_s(backoff_level: u32) -> Option<i64> {
     Some(BACKOFF_STEPS_S[idx])
 }
 
-/// Applies the >=80% high-usage cap and 5-minute floor to a regular interval.
-fn capped_regular_interval_s(base_s: i64, max_used_percent: f64) -> i64 {
-    let capped = if max_used_percent >= HIGH_USAGE_PERCENT {
-        base_s.min(INTERVAL_HIGH_USAGE_S)
-    } else {
-        base_s
-    };
-    capped.max(INTERVAL_FLOOR_S)
+/// True when `now_s` falls inside the lane's open read slot. Pure.
+pub(crate) fn in_read_slot(lane: &ClaudeLiveLane, now_s: i64) -> bool {
+    lane.slot_opened_at_s.is_some_and(|opened| {
+        schedule_time_valid(opened, now_s) && now_s >= opened && now_s - opened < READ_SLOT_S
+    })
 }
 
-/// The base interval for the current activity level at `now_s`. Pure.
-pub(crate) fn base_interval_s(lane: &ClaudeLiveLane, now_s: i64) -> i64 {
-    if let Some(activity) = lane.last_activity_s {
-        let since_activity = now_s - activity;
-        if since_activity < ACTIVE_WINDOW_S {
-            return INTERVAL_ACTIVE_S;
-        }
-        if since_activity < ACTIVE_WINDOW_S + FIRST_IDLE_HOUR_S {
-            return INTERVAL_IDLE_FIRST_HOUR_S;
-        }
-        return INTERVAL_IDLE_LATER_S;
-    }
-    if let Some(origin) = lane.idle_origin_s {
-        if now_s - origin >= FIRST_IDLE_HOUR_S {
-            return INTERVAL_IDLE_LATER_S;
-        }
-    }
-    INTERVAL_IDLE_FIRST_HOUR_S
+/// The plan for starting a native read inside a freshly opened slot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SlotPlan {
+    /// A read is due now: run the lane tick at once.
+    StartNow,
+    /// A read becomes due at this instant, still inside the slot: wake
+    /// precisely then instead of relying on the 5 s metadata tick (which
+    /// would drift the start later every cycle until a tick is missed).
+    DueAt(i64),
+    /// No read can start in this slot.
+    NoRead,
 }
 
-/// The earliest regular-cadence instant `t` at which `t >= anchor + interval(t)`,
-/// where `anchor = max(last_server_fetch_s, last_replay_attempt_s)`.
-///
-/// Computing the fixed point over the 3-step piecewise-constant interval makes
-/// Extra seconds added to the server-fetch anchor only, in
-/// [`regular_cadence_at_s`]. Measured live on 2026-12-25 with eight
-/// control-only reads against the real CLI: the CLI's cache lifetime is
-/// jittered above the nominal 300 s — true fetches were observed at cache
-/// ages 301.0 s and 332.6 s while replays occurred up to 334.5 s — so a
-/// check scheduled at exactly fetch + interval can replay and cost an extra
-/// interval. The margin lands the regular check past every observed replay
-/// age. The replay anchor is deliberately not margined: a replay already
-/// proves the cache was still fresh at that attempt.
-pub(crate) const FETCH_ANCHOR_MARGIN_S: i64 = 60;
-
-/// the result independent of `now_s`: `nextCheckAt` does not drift on idle
-/// ticks and predicts the exact instant the next read will actually start.
-/// Returns `None` when neither a server fetch nor a replay attempt exists yet
-/// (meaning an initial read is due immediately). Anchors more than
-/// [`FUTURE_SKEW_S`] ahead of `now_s` are ignored: after a clock jump back
-/// they would otherwise push the cadence hours into the future. The server
-/// fetch anchor carries [`FETCH_ANCHOR_MARGIN_S`]; the replay anchor does not.
-fn regular_cadence_at_s(lane: &ClaudeLiveLane, now_s: i64, max_used_percent: f64) -> Option<i64> {
-    let fetch = lane.last_server_fetch_s.filter(|t| schedule_time_valid(*t, now_s));
-    let replay = lane
-        .last_replay_attempt_s
-        .filter(|t| schedule_time_valid(*t, now_s));
-    let anchor = match (fetch, replay) {
-        (Some(fetch), Some(replay)) => (fetch + FETCH_ANCHOR_MARGIN_S).max(replay),
-        (Some(fetch), None) => fetch + FETCH_ANCHOR_MARGIN_S,
-        (None, Some(replay)) => replay,
-        (None, None) => return None,
-    };
-
-    let active_step = capped_regular_interval_s(INTERVAL_ACTIVE_S, max_used_percent);
-    let idle1_step = capped_regular_interval_s(INTERVAL_IDLE_FIRST_HOUR_S, max_used_percent);
-    let idle2_step = capped_regular_interval_s(INTERVAL_IDLE_LATER_S, max_used_percent);
-
-    if let Some(activity) = lane.last_activity_s {
-        let t_active = anchor + active_step;
-        if t_active < activity + ACTIVE_WINDOW_S {
-            return Some(t_active);
+/// Opens a read slot at `now_s` (a shared cycle started) and plans the read
+/// start inside it. Pure over the lane state; the caller spawns the wakeup.
+pub(crate) fn open_read_slot(lane: &mut ClaudeLiveLane, now_s: i64) -> SlotPlan {
+    lane.slot_opened_at_s = Some(now_s);
+    match native_read_decision(lane, now_s, true) {
+        NativeReadDecision::Start => SlotPlan::StartNow,
+        NativeReadDecision::Wait(secs) if secs > 0 && secs < READ_SLOT_S => {
+            SlotPlan::DueAt(now_s + secs)
         }
-        let t_idle1 = anchor + idle1_step;
-        if t_idle1 < activity + ACTIVE_WINDOW_S + FIRST_IDLE_HOUR_S {
-            return Some(t_idle1);
-        }
-        return Some(anchor + idle2_step);
+        _ => SlotPlan::NoRead,
     }
-
-    if let Some(origin) = lane.idle_origin_s {
-        let t_idle1 = anchor + idle1_step;
-        if t_idle1 < origin + FIRST_IDLE_HOUR_S {
-            return Some(t_idle1);
-        }
-        return Some(anchor + idle2_step);
-    }
-
-    Some(anchor + idle1_step)
 }
 
 /// Earliest instant at which the rolling-hour start cap (12 per hour) allows
@@ -417,50 +354,52 @@ fn earliest_pending_reset_event_s(lane: &ClaudeLiveLane, now_s: i64) -> Option<i
         .map(|r| r + POST_EVENT_DELAY_S)
 }
 
-/// The ONE function that computes the next eligible native read start time,
-/// used by BOTH [`native_read_decision`] and [`next_check_at_s`].
+/// The pending one-shot event instant: the post-resume target, else the
+/// earliest pending post-reset event (`reset + 60 s`). One-shot events never
+/// gate regular slotted reads — they only allow a start OUTSIDE a slot at
+/// their own instant (subject to the safety limits). Pure.
+fn one_shot_event_at_s(lane: &ClaudeLiveLane, now_s: i64) -> Option<i64> {
+    if let Some(at) = lane
+        .resume_at_s
+        .filter(|t| schedule_time_valid(*t, now_s))
+    {
+        return Some(at);
+    }
+    earliest_pending_reset_event_s(lane, now_s)
+}
+
+/// True when a one-shot event (post-resume or post-reset) is due at `now_s`
+/// and may start a read outside any slot. Pure.
+fn due_one_shot_event_s(lane: &ClaudeLiveLane, now_s: i64) -> bool {
+    one_shot_event_at_s(lane, now_s).is_some_and(|at| now_s >= at)
+}
+
+/// The ONE function that computes the lane's own eligibility instant for the
+/// next native read start, used by BOTH [`native_read_decision`] and
+/// [`next_check_at_s`].
 ///
 /// Formula:
 /// ```text
 /// next = max(
-///     first_term,                          // regular cadence, or one-shot event
-///     last_attempt + 5 min floor,          // always holds once an attempt ran
+///     resume_at,                       // post-resume gate: waits 60 s after wake
+///     last_attempt + 5 min floor,      // always holds once an attempt ran
 ///     last_attempt + backoff/unavailable,  // 10/20/40/60m backoff or 60m unavailable
-///     rolling_cap_ready_at,                // 12 starts per rolling hour
+///     rolling_cap_ready_at,            // 12 starts per rolling hour
 /// )
 /// ```
 ///
-/// One-shot events (`known reset + 60 s`, `resume + 60 s`) may replace ONLY
-/// the first term — they never bypass the floor, backoff, unavailable retry
-/// or rolling cap.
-///
-/// Returns `0` when an initial read is due immediately (no prior fetch, no
-/// replay, no attempt, no pending event).
-pub(crate) fn next_start_at_s(
-    lane: &ClaudeLiveLane,
-    now_s: i64,
-    max_used_percent: f64,
-) -> i64 {
-    let regular_at = regular_cadence_at_s(lane, now_s, max_used_percent);
-    let first_term = if let Some(resume_at) = lane
+/// There is no regular-cadence term: since v0.8.57 the shared runtime cycle
+/// is the cadence, and a regular read starts in the cycle's read slot when
+/// this eligibility allows it. Post-reset one-shot events do NOT gate regular
+/// reads (they may only start a read outside a slot at `reset + 60 s`, subject
+/// to these same limits). Returns `0` when no constraint exists (an initial
+/// read is due at the next slot).
+pub(crate) fn next_start_at_s(lane: &ClaudeLiveLane, now_s: i64) -> i64 {
+    // The post-resume gate: after a wake, reads wait until resume + 60 s.
+    let mut next = lane
         .resume_at_s
         .filter(|t| schedule_time_valid(*t, now_s))
-    {
-        // Post-resume one-shot event replaces the first term: waits 60 s
-        // after wake before running a read, and runs earlier than idle cadence.
-        resume_at
-    } else if let Some(reset_event_at) = earliest_pending_reset_event_s(lane, now_s) {
-        // Post-reset one-shot event replaces the first term when it arrives
-        // earlier than regular cadence (never delays an earlier regular check).
-        match regular_at {
-            Some(reg) => reg.min(reset_event_at),
-            None => reset_event_at,
-        }
-    } else {
-        regular_at.unwrap_or(0)
-    };
-
-    let mut next = first_term;
+        .unwrap_or(0);
 
     if let Some(last_attempt) = lane
         .last_native_attempt_s
@@ -481,19 +420,85 @@ pub(crate) fn next_start_at_s(
     next
 }
 
-/// Computes the next check instant for the wire (`claudeLive.nextCheckAt`),
-/// directly from [`next_start_at_s`]. Returns `None` while a read is in
-/// flight (`Checking`) or before any schedule anchor exists (`next == 0`).
+/// The shared-tick schedule the lane reads for a truthful
+/// `claudeLive.nextCheckAt`: the next expected shared cycle instant (epoch
+/// seconds) and the effective tick interval (seconds).
+pub(crate) type TickSchedule = (i64, i64);
+
+/// Shared cell between the runtime scheduler and the Claude live engine: the
+/// scheduler publishes its current plan here on every wait pass, and the
+/// lane reads it when projecting `claudeLive.nextCheckAt`.
+#[derive(Default)]
+pub(crate) struct TickScheduleCell {
+    next: std::sync::Mutex<Option<TickSchedule>>,
+}
+
+impl TickScheduleCell {
+    pub(crate) fn set(&self, schedule: Option<TickSchedule>) {
+        *self.next.lock().unwrap_or_else(|p| p.into_inner()) = schedule;
+    }
+
+    pub(crate) fn get(&self) -> Option<TickSchedule> {
+        *self.next.lock().unwrap_or_else(|p| p.into_inner())
+    }
+}
+
+/// Computes the next check instant for the wire (`claudeLive.nextCheckAt`).
+///
+/// The earliest expected start: the pending one-shot event instant (pushed
+/// out by the safety limits — one-shots fire outside a slot at the first
+/// metadata tick at/after it), or the first expected shared tick at or after
+/// the lane's own eligibility (an open slot that still covers the eligibility
+/// instant starts the read there). Returns `None` while a read is in flight
+/// (`Checking`) and `None` when nothing is pending and the tick schedule is
+/// unknown.
 pub(crate) fn next_check_at_s(
     lane: &ClaudeLiveLane,
     now_s: i64,
-    max_used_percent: f64,
+    schedule: Option<TickSchedule>,
 ) -> Option<i64> {
     if lane.read_in_flight || lane.wire_state == ClaudeLiveState::Checking {
         return None;
     }
-    let next = next_start_at_s(lane, now_s, max_used_percent);
-    (next > 0).then_some(next)
+    let safety_at = next_start_at_s(lane, now_s);
+    let eligible_at = safety_at.max(now_s);
+
+    // One-shot start: the pending event instant pushed out by the safety
+    // limits (it fires outside a slot at the first metadata tick there).
+    let one_shot_at = one_shot_event_at_s(lane, now_s).map(|event| event.max(safety_at));
+
+    // Regular start: an open slot covering the eligibility instant, else the
+    // first expected shared tick at or after it.
+    let regular_at = {
+        let in_covering_slot = lane
+            .slot_opened_at_s
+            .filter(|t| schedule_time_valid(*t, now_s))
+            .is_some_and(|opened| now_s >= opened && eligible_at <= opened + READ_SLOT_S);
+        if in_covering_slot {
+            Some(eligible_at)
+        } else {
+            match schedule {
+                Some((next_tick_s, interval_s)) => {
+                    if next_tick_s >= eligible_at {
+                        Some(next_tick_s)
+                    } else if interval_s <= 0 {
+                        Some(eligible_at)
+                    } else {
+                        let steps = (eligible_at - next_tick_s + interval_s - 1) / interval_s;
+                        Some(next_tick_s + steps * interval_s)
+                    }
+                }
+                None => None,
+            }
+        }
+    };
+
+    match (one_shot_at, regular_at) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    }
 }
 
 /// The scheduling decision for one tick. Pure over the lane state and the
@@ -502,27 +507,39 @@ pub(crate) fn next_check_at_s(
 pub(crate) enum NativeReadDecision {
     /// Start a native read now.
     Start,
-    /// Not due; the next eligible instant is this many seconds away.
+    /// Not starting now. When the lane is eligible but no slot is open and
+    /// no one-shot event is due, this is `Wait(0)`: the next shared cycle's
+    /// slot starts the read. Otherwise the lane's own eligibility is this
+    /// many seconds away.
     Wait(i64),
     /// The lane is disabled (read in flight).
     Disabled,
 }
 
-/// Decides whether a native read is due right now. Pure.
+/// Decides whether a native read is due right now. Pure. A regular read
+/// starts only inside a read slot and only when [`next_start_at_s`] allows
+/// it; one-shot events (known reset + 60 s, resume + 60 s) may start outside
+/// a slot but never bypass the safety limits.
 pub(crate) fn native_read_decision(
     lane: &ClaudeLiveLane,
     now_s: i64,
-    max_used_percent: f64,
+    in_slot: bool,
 ) -> NativeReadDecision {
     if lane.read_in_flight {
         return NativeReadDecision::Disabled;
     }
-    let next_at = next_start_at_s(lane, now_s, max_used_percent);
-    if now_s >= next_at {
-        NativeReadDecision::Start
-    } else {
-        NativeReadDecision::Wait(next_at - now_s)
+    let next_at = next_start_at_s(lane, now_s);
+    if now_s < next_at {
+        return NativeReadDecision::Wait(next_at - now_s);
     }
+    // Eligible now. One-shot events may start outside a slot.
+    if due_one_shot_event_s(lane, now_s) {
+        return NativeReadDecision::Start;
+    }
+    if in_slot {
+        return NativeReadDecision::Start;
+    }
+    NativeReadDecision::Wait(0)
 }
 
 /// Records a native read start. Consumes any due one-shot events whose target
@@ -584,12 +601,8 @@ pub(crate) enum ReadFailureKind {
 ///   after the read (true fetch) or stayed (replay).
 /// * `cache_age_before_read_s` — the age of the server reading BEFORE the
 ///   read (throttle detection requires >10 min old).
-///
-/// Our own reads never set `last_activity_s` here; the caller notes activity
-/// only if a shown percentage or statusLine receipt changed.
 pub(crate) fn record_read_outcome(
     lane: &mut ClaudeLiveLane,
-    now_s: i64,
     read_succeeded: bool,
     fetched_at_moved: bool,
     cache_age_before_read_s: i64,
@@ -600,13 +613,10 @@ pub(crate) fn record_read_outcome(
         lane.backoff_level = 0;
         lane.consecutive_unmoved = 0;
         lane.unavailable_retry = false;
-        lane.last_replay_attempt_s = None;
         lane.wire_state = ClaudeLiveState::Ok;
         return;
     }
     if read_succeeded && !fetched_at_moved {
-        let attempt_s = lane.last_native_attempt_s.unwrap_or(now_s);
-        lane.last_replay_attempt_s = Some(attempt_s);
         lane.consecutive_unmoved += 1;
         if lane.consecutive_unmoved >= 2 && cache_age_before_read_s > THROTTLE_AGE_S {
             lane.backoff_level = (lane.backoff_level + 1).min(BACKOFF_STEPS_S.len() as u32);
@@ -644,11 +654,10 @@ pub(crate) fn record_read_failure(lane: &mut ClaudeLiveLane, kind: ReadFailureKi
 }
 
 /// Records an external true server fetch (another Claude Code process updated
-/// `.claude.json` with a newer `fetchedAtMs`). Resets backoff, throttle state,
-/// replay anchor and unavailable retry mode.
+/// `.claude.json` with a newer `fetchedAtMs`). Resets backoff, throttle state
+/// and unavailable retry mode.
 pub(crate) fn note_external_server_fetch(lane: &mut ClaudeLiveLane, fetched_at_s: i64) {
     lane.last_server_fetch_s = Some(fetched_at_s);
-    lane.last_replay_attempt_s = None;
     lane.backoff_level = 0;
     lane.consecutive_unmoved = 0;
     lane.unavailable_retry = false;
@@ -667,12 +676,6 @@ pub(crate) fn note_external_server_fetch(lane: &mut ClaudeLiveLane, fetched_at_s
     for reset in satisfied {
         mark_reset_fired(lane, reset);
     }
-}
-
-/// Notes external activity (shown percentage changed, statusLine receipt
-/// moved, or `fetchedAtMs` moved outside our own read). Mutates the lane.
-pub(crate) fn note_activity(lane: &mut ClaudeLiveLane, now_s: i64) {
-    lane.last_activity_s = Some(now_s);
 }
 
 /// Notes a resume from sleep: the post-resume read fires 60 s later.
@@ -714,3 +717,7 @@ pub(crate) fn mark_reset_fired(lane: &mut ClaudeLiveLane, reset_s: i64) {
 #[cfg(test)]
 #[path = "claude_live_lane_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "claude_live_lane_sim_tests.rs"]
+mod sim_tests;

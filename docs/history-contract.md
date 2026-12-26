@@ -25,7 +25,7 @@ To support multi-day trend charts without unbounded storage growth, history is p
 ### Tier 1: Recent Detailed Tier (0 to 24 hours)
 - **Horizon:** Observations where now - observedAt <= 24 hours.
 - **Resolution:** Full sampling resolution (every unique refresh cycle retained).
-- **Cap:** At most 500 samples per logical window (QUOTA_HISTORY_MAX_PER_WINDOW).
+- **Cap:** At most 800 samples per logical window (QUOTA_HISTORY_MAX_PER_WINDOW).
 - **Deduplication:** Observations of the same window with identical millisecond timestamps collapse with newest input winning.
 
 ### Tier 2: Compacted Tier (24 hours to 7 days)
@@ -113,15 +113,15 @@ Exported from src/lib/historyClient.ts:
 ## 7. Storage Bounds & Performance
 
 ### Hard Bounds
-- Recent tier: 500 samples / window.
+- Recent tier: 800 samples / window.
 - Compacted tier: 350 samples / window.
-- Max points per window: 850 samples.
+- Max points per window: 1,150 samples.
 - Single observation wire size: ~150–180 bytes JSON.
 
 ### Storage Estimate
 For a heavy multi-provider workload (5 providers, 2 windows each = 10 windows):
-- Max total points: 10 * 850 = 8,500 points.
-- Worst-case file size: ~1.4 MB.
+- Max total points: 10 * 1,150 = 11,500 points.
+- Worst-case file size: ~2 MB.
 - Realistic 7-day continuous ingestion (5-minute refresh cadence, 20,160 raw incoming samples):
   - Persisted file size: ~627 KB.
   - Total retained points: 5,940 points (~594 points / window).

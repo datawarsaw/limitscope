@@ -26,7 +26,7 @@ import {
   setFloatingDock,
   setFloatingPinned,
 } from "../lib/floatingWindowChrome";
-import { providerSourceNote } from "../lib/v03Integration";
+import { popoverCardNote } from "../lib/v03Integration";
 import {
   loadFloatingQuotaPrefs,
   type FloatingDockMode,
@@ -458,9 +458,11 @@ export function FloatingQuotaWindow() {
   const activeUsage = usages.find((usage) => usage.id === cardDetail?.id);
   // The popover carries the account identity on its own muted bottom line,
   // so the source note must not repeat it. The same note feeds hover
-  // previews and pinned cards — there is only one card.
+  // previews and pinned cards — there is only one card. Since v0.8.57 the
+  // card's own "Updated … ago" line carries every observation time, so the
+  // note keeps only reasons that say something else (popoverCardNote).
   const note = activeUsage
-    ? providerSourceNote(activeUsage, now, { includeAccount: false })
+    ? popoverCardNote(activeUsage, now)
     : null;
 
   return (

@@ -29,10 +29,11 @@ use crate::claude_live::{
     merge_pair, MergeOutcome, MergeSource, MergedWindow, SAME_WINDOW_TOLERANCE_S,
 };
 use crate::claude_live_lane::{
-    cancel_unstarted_read, native_read_decision, next_check_at_s, note_activity,
-    note_external_server_fetch, note_known_reset, note_resume, record_read_failure,
+    cancel_unstarted_read, in_read_slot, native_read_decision, next_check_at_s,
+    note_external_server_fetch, note_known_reset, note_resume, open_read_slot, record_read_failure,
     record_read_outcome, record_start, seed_lane_from_persisted, snapshot_schedule_state,
     ClaudeLiveLane, ClaudeLiveState, NativeReadDecision, PersistedScheduleState, ReadFailureKind,
+    SlotPlan, TickSchedule, TickScheduleCell,
 };
 use crate::claude_usage_cache::{
     cache_path, file_stamp, read_cache, CacheReading, CacheWindow, FileStamp,
@@ -219,7 +220,6 @@ pub(crate) struct ClaudeEntry {
     pub statusline_five_observed_at: Option<i64>,
     pub statusline_seven_observed_at: Option<i64>,
     pub newest_observed_at_s: i64,
-    pub max_used_percent: f64,
     pub source: MergeSource,
 }
 
@@ -260,7 +260,6 @@ pub(crate) fn build_claude_entry(
         now_s,
     );
     let mut newest_observed_at_s = 0i64;
-    let mut max_used_percent = 0.0f64;
     let mut source = MergeSource::Statusline;
     for outcome in [&pair.five_hour, &pair.seven_day] {
         if let MergeOutcome::Reading(reading) = outcome {
@@ -268,7 +267,6 @@ pub(crate) fn build_claude_entry(
                 newest_observed_at_s = reading.observed_at;
                 source = reading.source;
             }
-            max_used_percent = max_used_percent.max(reading.used_percent);
         }
     }
     ClaudeEntry {
@@ -279,7 +277,6 @@ pub(crate) fn build_claude_entry(
         statusline_five_observed_at,
         statusline_seven_observed_at,
         newest_observed_at_s,
-        max_used_percent,
         source,
     }
 }
@@ -322,12 +319,18 @@ pub(crate) fn claude_live_dto(
 
 /// The ONE function that projects the Claude Code [`ProviderUsageDto`] for
 /// startup, periodic cycles, manual refreshes and live-lane ticks.
+///
+/// `schedule` is the shared-tick plan the scheduler published (see
+/// [`TickScheduleCell`]); the lane reads it for a truthful
+/// `claudeLive.nextCheckAt` — the first expected shared tick at or after the
+/// lane's own eligibility, or None when unknown.
 pub(crate) fn project_claude_dto(
     sources: &ClaudeSources,
     entry: &ClaudeEntry,
     lane: &ClaudeLiveLane,
     lane_active: bool,
     now: DateTime<Utc>,
+    schedule: Option<TickSchedule>,
 ) -> ProviderUsageDto {
     let now_s = now.timestamp();
     let now_iso = now.to_rfc3339_opts(SecondsFormat::Millis, true);
@@ -378,7 +381,7 @@ pub(crate) fn project_claude_dto(
         five_hour_confirmed_at,
     };
 
-    let next_check = next_check_at_s(lane, now_s, entry.max_used_percent);
+    let next_check = next_check_at_s(lane, now_s, schedule);
     let live_dto = claude_live_dto(
         lane.wire_state,
         entry.source,
@@ -439,45 +442,10 @@ pub(crate) fn build_production_one_shot_entry(now: DateTime<Utc>) -> ProviderUsa
     let sources = reader.read_sources(now);
     let lane = ClaudeLiveLane::new();
     let entry = build_claude_entry(&sources, sources.cache, None, None, now.timestamp());
-    project_claude_dto(&sources, &entry, &lane, lane_active, now)
+    project_claude_dto(&sources, &entry, &lane, lane_active, now, None)
 }
 
-// ---------- activity and fallback helpers ----------
-
-fn shown_percent_changed(prev: Option<MergedWindow>, next: Option<MergedWindow>) -> bool {
-    match (prev, next) {
-        (Some(a), Some(b)) => (a.used_percent - b.used_percent).abs() > f64::EPSILON,
-        (None, Some(_)) => true,
-        // Dropping an expired window to None is time passing, not user activity.
-        (Some(_), None) | (None, None) => false,
-    }
-}
-
-/// Detects external activity from comparing previous and current observed
-/// state: shown percentage changed, statusLine receipt moved, or `fetchedAtMs`
-/// moved outside our own read.
-pub(crate) fn detect_external_activity(
-    previous_fetched_at_ms: Option<i64>,
-    current_fetched_at_ms: Option<i64>,
-    previous_receipt: Option<i64>,
-    current_receipt: Option<i64>,
-    previous_five: Option<MergedWindow>,
-    current_five: Option<MergedWindow>,
-    previous_seven: Option<MergedWindow>,
-    current_seven: Option<MergedWindow>,
-    from_own_read: bool,
-) -> bool {
-    let receipt_moved = current_receipt.is_some() && current_receipt != previous_receipt;
-    let percent_moved = shown_percent_changed(previous_five, current_five)
-        || shown_percent_changed(previous_seven, current_seven);
-    let external_cache_moved = !from_own_read
-        && match (previous_fetched_at_ms, current_fetched_at_ms) {
-            (Some(old), Some(new)) => new > old,
-            (None, Some(_)) => true,
-            _ => false,
-        };
-    receipt_moved || percent_moved || external_cache_moved
-}
+// ---------- fallback helpers ----------
 
 fn native_window_changed(prev: Option<MergedWindow>, incoming: Option<NativeWindow>) -> bool {
     match (prev, incoming) {
@@ -610,6 +578,9 @@ pub(crate) struct ClaudeLiveEngine {
     sources: Arc<dyn ClaudeSourceReader>,
     native_reader: NativeReaderFn,
     schedule_store: Arc<dyn ScheduleStateStore>,
+    /// The shared-tick plan the runtime scheduler publishes; read when
+    /// projecting `claudeLive.nextCheckAt`.
+    tick_schedule: Arc<TickScheduleCell>,
     state: Mutex<EngineState>,
     generation: AtomicU64,
 }
@@ -625,6 +596,7 @@ impl ClaudeLiveEngine {
             sources,
             native_reader,
             schedule_store: Arc::new(NullScheduleStore),
+            tick_schedule: Arc::new(TickScheduleCell::default()),
             state: Mutex::new(EngineState {
                 lane: ClaudeLiveLane::new(),
                 initialized: false,
@@ -638,6 +610,13 @@ impl ClaudeLiveEngine {
     /// [`NullScheduleStore`], so only production wiring persists state.
     pub(crate) fn with_schedule_store(mut self, store: Arc<dyn ScheduleStateStore>) -> Self {
         self.schedule_store = store;
+        self
+    }
+
+    /// Attaches the shared tick-schedule cell the runtime scheduler
+    /// publishes into. Default is an empty cell (nextCheckAt unknown).
+    pub(crate) fn with_tick_schedule(mut self, cell: Arc<TickScheduleCell>) -> Self {
+        self.tick_schedule = cell;
         self
     }
 
@@ -717,6 +696,7 @@ impl ClaudeLiveEngine {
         now: DateTime<Utc>,
         from_own_read: bool,
         seed: Option<PersistedScheduleState>,
+        schedule: Option<TickSchedule>,
     ) -> ProviderUsageDto {
         let now_s = now.timestamp();
         if let Some(stamps) = stamps {
@@ -732,26 +712,11 @@ impl ClaudeLiveEngine {
             if let Some(persisted) = seed {
                 seed_lane_from_persisted(&mut state.lane, &persisted, now_s);
             }
-            state.lane.idle_origin_s = Some(now_s);
             state.lane.last_receipt_s = sources.receipt;
             if let Some(cache) = sources.cache {
                 state.lane.last_cache_reading = Some(cache);
                 state.lane.last_server_fetch_s = Some(cache.fetched_at_ms / 1000);
                 state.lane.native_fallback = None;
-            }
-            // Seed initial activity from the newest existing external timestamp
-            // (receipt or cache fetch) so an idle startup starts idle and an
-            // active startup starts active.
-            let initial_activity = [
-                sources.receipt,
-                sources.cache.map(|c| c.fetched_at_ms / 1000),
-            ]
-            .into_iter()
-            .flatten()
-            .filter(|t| *t > 0 && *t <= now_s + 300)
-            .max();
-            if let Some(ts) = initial_activity {
-                state.lane.last_activity_s = Some(ts);
             }
             let effective_cache = Self::effective_cache(&state.lane, sources.cache);
             let entry = build_claude_entry(&sources, effective_cache, None, None, now_s);
@@ -766,12 +731,11 @@ impl ClaudeLiveEngine {
             );
             state.lane.merged_five_hour = new_five;
             state.lane.merged_seven_day = new_seven;
-            let dto = project_claude_dto(&sources, &entry, &state.lane, lane_active, now);
+            let dto = project_claude_dto(&sources, &entry, &state.lane, lane_active, now, schedule);
             state.last_sources = Some(sources);
             return dto;
         }
 
-        let prev_receipt = state.lane.last_receipt_s;
         let prev_fetched_at_ms = state.lane.last_cache_reading.map(|c| c.fetched_at_ms);
         let prev_five = state.lane.merged_five_hour;
         let prev_seven = state.lane.merged_seven_day;
@@ -801,20 +765,6 @@ impl ClaudeLiveEngine {
         let entry = build_claude_entry(&sources, effective_cache, prev_five, prev_seven, now_s);
         let (new_five, new_seven) = entry_merged_windows(&entry);
 
-        if detect_external_activity(
-            prev_fetched_at_ms,
-            sources.cache.map(|c| c.fetched_at_ms),
-            prev_receipt,
-            sources.receipt,
-            prev_five,
-            new_five,
-            prev_seven,
-            new_seven,
-            from_own_read || state.lane.read_in_flight,
-        ) {
-            note_activity(&mut state.lane, now_s);
-        }
-
         record_open_resets(
             &mut state.lane,
             &sources,
@@ -826,7 +776,7 @@ impl ClaudeLiveEngine {
         state.lane.merged_five_hour = new_five;
         state.lane.merged_seven_day = new_seven;
 
-        let dto = project_claude_dto(&sources, &entry, &state.lane, lane_active, now);
+        let dto = project_claude_dto(&sources, &entry, &state.lane, lane_active, now, schedule);
         state.last_sources = Some(sources);
         dto
     }
@@ -837,6 +787,7 @@ impl ClaudeLiveEngine {
         state: &mut EngineState,
         lane_active: bool,
         now: DateTime<Utc>,
+        schedule: Option<TickSchedule>,
     ) -> ProviderUsageDto {
         let now_s = now.timestamp();
         let sources = state.last_sources.clone().unwrap_or(ClaudeSources {
@@ -860,11 +811,11 @@ impl ClaudeLiveEngine {
         );
         state.lane.merged_five_hour = new_five;
         state.lane.merged_seven_day = new_seven;
-        project_claude_dto(&sources, &entry, &state.lane, lane_active, now)
+        project_claude_dto(&sources, &entry, &state.lane, lane_active, now, schedule)
     }
 
     /// Called on a blocking thread by `RuntimeCore::run_provider_job` for
-    /// startup, periodic 5-minute cycles and manual refreshes. Uses the ONE
+    /// startup, periodic cycles and manual refreshes. Uses the ONE
     /// entry builder and never starts a native read.
     pub(crate) fn refresh_for_cycle_blocking(&self, switch_on: bool) -> (u64, ProviderUsageDto) {
         let read_gen = self.generation();
@@ -873,12 +824,13 @@ impl ClaudeLiveEngine {
         let sources = self.sources.read_sources(now);
         // Seed load runs outside the engine lock; applied on first use.
         let seed = self.load_seed_if_uninitialized();
+        let schedule = self.tick_schedule.get();
         let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
         // Do not advance `last_*_stamp` here: the cycle has not committed yet
         // (it may still wait on sibling providers), so an uncommitted cycle
         // read must never suppress the 5-second lane from publishing an update
         // immediately.
-        let dto = Self::apply_sources_locked(&mut state, sources, None, lane_active, now, false, seed);
+        let dto = Self::apply_sources_locked(&mut state, sources, None, lane_active, now, false, seed, schedule);
         (read_gen, dto)
     }
 
@@ -914,11 +866,9 @@ impl ClaudeLiveEngine {
 
         // Seed load runs outside the engine lock; applied on first use.
         let seed = self.load_seed_if_uninitialized();
+        let schedule = self.tick_schedule.get();
 
         let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-        if state.lane.idle_origin_s.is_none() {
-            state.lane.idle_origin_s = Some(now_s);
-        }
 
         let mut candidate_dto: Option<ProviderUsageDto> = None;
 
@@ -931,6 +881,7 @@ impl ClaudeLiveEngine {
                 now,
                 false,
                 seed,
+                schedule,
             ));
         } else {
             // Check whether a displayed window expired or aged past the 15-min
@@ -963,27 +914,17 @@ impl ClaudeLiveEngine {
             });
             if window_expired || freshness_changed {
                 candidate_dto = Some(Self::rebuild_from_cached_sources_locked(
-                    &mut state, true, now,
+                    &mut state, true, now, schedule,
                 ));
             }
         }
 
-        let max_used = state
-            .lane
-            .merged_five_hour
-            .map(|w| w.used_percent)
-            .unwrap_or(0.0)
-            .max(
-                state
-                    .lane
-                    .merged_seven_day
-                    .map(|w| w.used_percent)
-                    .unwrap_or(0.0),
-            );
-
         // Check whether a native read is due right now (using the ONE
-        // next_start_at_s function).
-        if native_read_decision(&state.lane, now_s, max_used) == NativeReadDecision::Start {
+        // next_start_at_s function). A regular read starts only inside the
+        // read slot a shared cycle opened; one-shot events may start outside
+        // a slot.
+        let slot_open = in_read_slot(&state.lane, now_s);
+        if native_read_decision(&state.lane, now_s, slot_open) == NativeReadDecision::Start {
             let previous_attempt_s = state.lane.last_native_attempt_s;
             let baseline_fetched_at_ms = state
                 .lane
@@ -999,7 +940,7 @@ impl ClaudeLiveEngine {
             // Captured at record_start so the runtime can persist the start
             // BEFORE the reader launches claude.exe.
             let schedule_snapshot = snapshot_schedule_state(&state.lane, now_s);
-            let checking_dto = Self::rebuild_from_cached_sources_locked(&mut state, true, now);
+            let checking_dto = Self::rebuild_from_cached_sources_locked(&mut state, true, now, schedule);
             return TickPlan::StartNativeRead {
                 checking_dto,
                 start_s: now_s,
@@ -1061,7 +1002,6 @@ impl ClaudeLiveEngine {
 
         let prev_five = state.lane.merged_five_hour;
         let prev_seven = state.lane.merged_seven_day;
-        let prev_receipt = state.lane.last_receipt_s;
 
         match native_result {
             Ok(obs) => {
@@ -1072,7 +1012,6 @@ impl ClaudeLiveEngine {
                     state.lane.native_fallback = None;
                     record_read_outcome(
                         &mut state.lane,
-                        now_s,
                         true,
                         fetched_at_moved,
                         cache_age_before_s,
@@ -1109,7 +1048,6 @@ impl ClaudeLiveEngine {
                     }
                     record_read_outcome(
                         &mut state.lane,
-                        now_s,
                         true,
                         value_changed,
                         cache_age_before_s,
@@ -1135,22 +1073,6 @@ impl ClaudeLiveEngine {
         let entry = build_claude_entry(&sources, effective_cache, prev_five, prev_seven, now_s);
         let (new_five, new_seven) = entry_merged_windows(&entry);
 
-        // Our own read moving `fetchedAtMs` is NOT activity; a changed shown
-        // percentage or moved statusLine receipt IS activity.
-        if detect_external_activity(
-            None,
-            None,
-            prev_receipt,
-            sources.receipt,
-            prev_five,
-            new_five,
-            prev_seven,
-            new_seven,
-            true,
-        ) {
-            note_activity(&mut state.lane, now_s);
-        }
-
         record_open_resets(
             &mut state.lane,
             &sources,
@@ -1162,7 +1084,7 @@ impl ClaudeLiveEngine {
         state.lane.merged_five_hour = new_five;
         state.lane.merged_seven_day = new_seven;
 
-        let dto = project_claude_dto(&sources, &entry, &state.lane, true, now);
+        let dto = project_claude_dto(&sources, &entry, &state.lane, true, now, self.tick_schedule.get());
         state.last_sources = Some(sources);
         let schedule_snapshot = snapshot_schedule_state(&state.lane, now_s);
         drop(state);
@@ -1199,15 +1121,25 @@ impl ClaudeLiveEngine {
     pub(crate) fn recover_from_join_error(&self) -> ProviderUsageDto {
         let now = self.now();
         let now_s = now.timestamp();
+        let schedule = self.tick_schedule.get();
         let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
         if state.lane.read_in_flight {
             record_read_failure(&mut state.lane, ReadFailureKind::Failure);
         }
-        let dto = Self::rebuild_from_cached_sources_locked(&mut state, true, now);
+        let dto = Self::rebuild_from_cached_sources_locked(&mut state, true, now, schedule);
         let schedule_snapshot = snapshot_schedule_state(&state.lane, now_s);
         drop(state);
         self.persist_schedule_snapshot(schedule_snapshot);
         dto
+    }
+
+    /// Opens a read slot for the lane (a shared cycle started) and returns
+    /// the plan for starting a read inside it. The caller spawns the precise
+    /// wakeup; the actual start goes through the ordinary tick path, which
+    /// re-checks the switch and the decision.
+    pub(crate) fn open_read_slot(&self, now_s: i64) -> SlotPlan {
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        open_read_slot(&mut state.lane, now_s)
     }
 
     /// Test-only snapshot of scheduling metadata (never cache content).
