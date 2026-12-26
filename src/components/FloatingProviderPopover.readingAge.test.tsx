@@ -92,6 +92,18 @@ const claudeUndated: ProviderUsage = {
   ],
 };
 
+/** Undated windows, but the live block carries its own observation stamp. */
+const claudeLiveStamped: ProviderUsage = {
+  ...claudeUndated,
+  claudeLive: { state: "ok", source: "server", observedAt: iso(9) },
+};
+
+/** Nothing dated anywhere: no window time, no live stamp, no entry stamp. */
+const claudeFullyUndated: ProviderUsage = {
+  ...claudeUndated,
+  checkedAt: "not-a-time",
+};
+
 /** Antigravity with its four family windows, observed 3 minutes ago. */
 const antigravity: ProviderUsage = {
   id: "antigravity",
@@ -253,12 +265,24 @@ describe("reading age line on the floating detail card (v0.8.57)", () => {
     expect(view.container.textContent).not.toContain("Next check in");
   });
 
-  it("states no age when a live Claude card's windows carry no time", () => {
-    const [item] = floatingQuotaItems([claudeUndated], NOW);
-    const view = render(card(item));
+  it("falls back to the live block's stamp, then the entry's, when no window carries a time", () => {
+    // No window time, but the live block is stamped: the live stamp wins.
+    const [liveStamped] = floatingQuotaItems([claudeLiveStamped], NOW);
+    const liveView = render(card(liveStamped));
+    expect(ageText(liveView)).toBe("Updated 9 min ago");
+    cleanup();
 
-    expect(ageText(view)).toBeNull();
-    expect(view.container.textContent).not.toContain("Updated ");
+    // No window time and no live stamp: the entry's own stamp is the fallback.
+    const [entryStamped] = floatingQuotaItems([claudeUndated], NOW);
+    const entryView = render(card(entryStamped));
+    expect(ageText(entryView)).toBe("Updated 2 min ago");
+    cleanup();
+
+    // Nothing dated anywhere: no line, never an invented one.
+    const [fullyUndated] = floatingQuotaItems([claudeFullyUndated], NOW);
+    const noneView = render(card(fullyUndated));
+    expect(ageText(noneView)).toBeNull();
+    expect(noneView.container.textContent).not.toContain("Updated ");
   });
 
   it("keeps the Antigravity card wide (344px) with the age line on one bottom line", () => {

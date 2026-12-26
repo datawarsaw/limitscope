@@ -876,10 +876,11 @@ export function floatingDetailRowLabel(
  * The single observation time the floating detail card's "Updated … ago"
  * line ages (v0.8.57). For Claude Code with a live block: the OLDER of the
  * shown windows' observation times, so one age describes the whole card (a
- * not-started window is not a reading and never contributes). For every
- * other entry: the entry's own observation stamp. Null when no shown window
- * carries a valid time — the card then states no age rather than inventing
- * one. A retained entry keeps its original time on both paths.
+ * not-started window is not a reading and never contributes); when no shown
+ * window carries a time, the live block's own observation stamp, then the
+ * entry's — only when none of the three exists does the card state no age
+ * rather than inventing one. For every other entry: the entry's own
+ * observation stamp. A retained entry keeps its original time on both paths.
  */
 export function cardReadingObservedAt(item: FloatingQuotaItem): string | null {
   const valid = (value: string | undefined): string | undefined =>
@@ -897,7 +898,7 @@ export function cardReadingObservedAt(item: FloatingQuotaItem): string | null {
         oldest = stamp;
       }
     }
-    return oldest;
+    return oldest ?? valid(item.claudeLive.observedAt) ?? valid(item.observedAt) ?? null;
   }
   if (item.windows.length === 0) return null;
   return valid(item.observedAt) ?? null;

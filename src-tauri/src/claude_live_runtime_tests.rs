@@ -1728,10 +1728,12 @@ async fn simulated_24h_day_normal_work_idle_sleep_resume_and_resets() {
         "rolling 12/hr cap violated: max/hr={}",
         report.max_starts_in_any_hour
     );
-    // Slotted reads track the 5-minute cycles through the 18 awake hours
-    // (216 cycles); one-shots and the floor shift a few.
+    // Slotted reads track every SECOND 5-minute cycle through the 18 awake
+    // hours (216 cycles -> ~108 reads): the CLI cache-lifetime gate anchors
+    // 340 s past each true fetch, so the tick right after a read would only
+    // replay the cache. One-shots (resume, post-reset) add a few more.
     assert!(
-        (150..=230).contains(&report.start_times.len()),
+        (100..=125).contains(&report.start_times.len()),
         "normal 24h day starts out of expected range: count={}, min_gap={}s, max/hr={}",
         report.start_times.len(),
         report.min_gap_s,

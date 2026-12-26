@@ -71,8 +71,12 @@
 //! Shared tick and fast pace (v0.8.57): every shared cycle (scheduled,
 //! manual, wake, reset wake, reconnect) opens a short read slot for the
 //! Claude lane ([`crate::claude_live_lane`]); a regular native Claude read
-//! starts only inside a slot, so Claude reads on the same cadence as every
-//! other provider instead of its own schedule. The user's Auto-refresh
+//! starts only inside a slot, once the lane's safety limits allow it and
+//! the CLI cache-lifetime gate (last server fetch + 340 s) has opened — a
+//! read inside the gate would only replay the CLI's cache. Claude therefore
+//! reads every SECOND tick (10 min) at the resting 5 min pace and every
+//! THIRD tick (6 min) at the 2 min fast pace, instead of on its own
+//! schedule. The user's Auto-refresh
 //! setting is the resting pace; when it is 5 minutes and any monitored
 //! window's usedPercent rises against the previous reading of the same
 //! account, window and reset period, the shared tick runs every 2 minutes

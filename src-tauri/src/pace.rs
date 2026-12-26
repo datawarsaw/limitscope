@@ -20,7 +20,8 @@
 
 use std::collections::HashMap;
 
-use crate::history::QuotaObservation;
+use crate::claude_statusline::SAME_WINDOW_TOLERANCE_S;
+use crate::history::{parse_epoch_ms, QuotaObservation};
 
 /// The fast shared-tick interval, in minutes.
 pub(crate) const FAST_TICK_MINUTES: u64 = 2;
@@ -112,15 +113,35 @@ fn newest_by_window(stored: &[QuotaObservation]) -> HashMap<MovementKey, &QuotaO
     by_window
 }
 
+/// True when two `reset_at` stamps describe the SAME reset period, using the
+/// project's shared same-window tolerance ([`SAME_WINDOW_TOLERANCE_S`], the
+/// server-side rounding between responses — one shared rule, no variant
+/// local to the pace): both missing, or both present, parseable and within
+/// the tolerance. One missing, an unparseable stamp, or a stamp shifted
+/// beyond the tolerance reads as a DIFFERENT period (a real reset or a
+/// correction), so a rise across it never starts the fast tick. Pure.
+fn same_reset_period(a: &Option<String>, b: &Option<String>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(x), Some(y)) => match (parse_epoch_ms(x), parse_epoch_ms(y)) {
+            (Some(x_ms), Some(y_ms)) => {
+                (x_ms - y_ms).abs() <= SAME_WINDOW_TOLERANCE_S * 1000
+            }
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
 /// True when any accepted observation's usedPercent rose compared with the
 /// newest stored reading of the SAME account, window and reset period.
 ///
-/// Only rises count: resets (a moved `reset_at` reads as a different reset
-/// period), drops, first readings (no stored baseline) never count. The
-/// inputs are already gated — `stored` is the history the runtime recorded
-/// and `accepted` is the post-confirmation batch of genuine current
-/// observations — so retained, stale, error and unknown entries and wallets
-/// never reach this function. Pure.
+/// Only rises count: resets (a `reset_at` shifted beyond the same-window
+/// tolerance reads as a different reset period), drops, first readings (no
+/// stored baseline) never count. The inputs are already gated — `stored` is
+/// the history the runtime recorded and `accepted` is the post-confirmation
+/// batch of genuine current observations — so retained, stale, error and
+/// unknown entries and wallets never reach this function. Pure.
 pub(crate) fn detect_limit_movement(
     stored: &[QuotaObservation],
     accepted: &[QuotaObservation],
@@ -134,7 +155,7 @@ pub(crate) fn detect_limit_movement(
         );
         match baselines.get(&key) {
             Some(baseline) => {
-                baseline.reset_at == candidate.reset_at
+                same_reset_period(&baseline.reset_at, &candidate.reset_at)
                     && candidate.used_percent > baseline.used_percent
             }
             None => false,

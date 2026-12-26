@@ -133,6 +133,94 @@ fn drops_resets_first_readings_and_other_accounts_never_count() {
 }
 
 #[test]
+fn rise_with_reset_restated_within_the_shared_tolerance_counts() {
+    // Providers may restate the same reset with a shift of seconds (server-side
+    // rounding). Within the project's shared same-window tolerance
+    // (SAME_WINDOW_TOLERANCE_S = 300 s) the period is the SAME, so the rise
+    // counts and the fast tick starts.
+    for shift_s in [1i64, 30, 90, 299, 300] {
+        let stored = vec![obs(
+            "openai-codex",
+            Some("acct-1"),
+            "Weekly",
+            30.0,
+            Some("2027-01-20T00:00:00Z"),
+        )];
+        let shifted = format!("2027-01-20T00:{:02}:{:02}Z", shift_s / 60, shift_s % 60);
+        let accepted = vec![obs(
+            "openai-codex",
+            Some("acct-1"),
+            "Weekly",
+            45.0,
+            Some(&shifted),
+        )];
+        assert!(
+            detect_limit_movement(&stored, &accepted),
+            "a rise with reset_at shifted by {shift_s}s must count (same period)"
+        );
+    }
+    // Both missing: same period, the rise counts.
+    let stored = vec![obs("openai-codex", Some("acct-1"), "Weekly", 30.0, None)];
+    let accepted = vec![obs("openai-codex", Some("acct-1"), "Weekly", 45.0, None)];
+    assert!(detect_limit_movement(&stored, &accepted));
+}
+
+#[test]
+fn rise_across_a_real_reset_or_a_correction_never_counts() {
+    let stored = vec![obs(
+        "openai-codex",
+        Some("acct-1"),
+        "Weekly",
+        30.0,
+        Some("2027-01-20T00:00:00Z"),
+    )];
+    // A real reset: the reset stamp moves hours forward — a different period.
+    let accepted = vec![obs(
+        "openai-codex",
+        Some("acct-1"),
+        "Weekly",
+        50.0,
+        Some("2027-01-20T05:00:00Z"),
+    )];
+    assert!(!detect_limit_movement(&stored, &accepted));
+    // Beyond the tolerance (301 s) is a different period too.
+    let accepted = vec![obs(
+        "openai-codex",
+        Some("acct-1"),
+        "Weekly",
+        50.0,
+        Some("2027-01-20T00:05:01Z"),
+    )];
+    assert!(!detect_limit_movement(&stored, &accepted));
+    // A reset stamp appearing (correction, not the same period).
+    let stored = vec![obs("openai-codex", Some("acct-1"), "Weekly", 30.0, None)];
+    let accepted = vec![obs(
+        "openai-codex",
+        Some("acct-1"),
+        "Weekly",
+        50.0,
+        Some("2027-01-20T00:00:00Z"),
+    )];
+    assert!(!detect_limit_movement(&stored, &accepted));
+    // An unparseable stamp is not the same period.
+    let stored = vec![obs(
+        "openai-codex",
+        Some("acct-1"),
+        "Weekly",
+        30.0,
+        Some("not-a-time"),
+    )];
+    let accepted = vec![obs(
+        "openai-codex",
+        Some("acct-1"),
+        "Weekly",
+        50.0,
+        Some("not-a-time"),
+    )];
+    assert!(!detect_limit_movement(&stored, &accepted));
+}
+
+#[test]
 fn any_window_rising_counts() {
     let reset = Some("2027-01-20T00:00:00Z");
     let stored = vec![

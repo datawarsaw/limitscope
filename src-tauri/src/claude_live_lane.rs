@@ -14,14 +14,18 @@
 //! * **Native read scheduling.** Since v0.8.57 the shared runtime cycle is
 //!   the cadence: every shared cycle (scheduled, manual, wake, reset wake,
 //!   reconnect) opens a short read slot ([`READ_SLOT_S`]) for this lane, and
-//!   a regular native read may start only inside a slot. One function,
-//!   [`next_start_at_s`], computes the lane's own eligibility instant and
-//!   drives both [`native_read_decision`] and `claudeLive.nextCheckAt`:
-//!   `next = max(one-shot event, last_attempt + 5 min floor, last_attempt +
-//!   backoff/unavailable step, rolling cap of 12/hr)`. One-shot events
-//!   (`known reset + 60 s`, `resume + 60 s`) keep working and may start
-//!   outside a slot; they never bypass the floor, backoff, unavailable
-//!   retry or rolling cap.
+//!   a regular native read may start only inside a slot, once the safety
+//!   limits ([`next_start_at_s`]: 5 min floor since the last attempt,
+//!   backoff/unavailable step, rolling cap of 12/hr, post-resume gate)
+//!   allow it AND the CLI cache-lifetime gate ([`regular_cache_gate_at_s`]:
+//!   last server fetch + [`CLI_CACHE_LIFETIME_S`]) has opened — a read
+//!   inside the gate would only replay the cache and waste a launch. One-shot
+//!   events (`known reset + 60 s`, `resume + 60 s`) keep working and may
+//!   start outside a slot on the safety limits alone; they never wait for
+//!   the cache-lifetime gate and never bypass the floor, backoff,
+//!   unavailable retry or rolling cap. Because a true fetch anchors the gate
+//!   340 s out, Claude reads every SECOND tick (10 min) at the resting 5 min
+//!   pace and every THIRD tick (6 min) at the 2 min fast pace.
 //!
 //! Hard safety limits, unchanged: the 5-minute floor since the last attempt,
 //! 12 starts per rolling hour, backoff steps, unavailable retry, persisted
@@ -58,6 +62,19 @@ pub(crate) const UNAVAILABLE_RETRY_S: i64 = 60 * 60;
 /// eligibility (the 5-minute floor measured from the last attempt start), so
 /// a read that becomes due mid-slot still starts in the same cycle.
 pub(crate) const READ_SLOT_S: i64 = 30;
+
+/// The CLI cache-lifetime gate for REGULAR reads: a regular native read may
+/// start only once the CLI's cache can no longer replay. Measured live on
+/// 2026-12-25 with eight control-only reads against the real CLI: the cache
+/// lifetime is jittered above the nominal 300 s — true fetches were observed
+/// at cache ages 301.0 s and 332.6 s while replays occurred up to 334.5 s —
+/// so a read at exactly fetch + 300 s usually replays: it launches
+/// claude.exe and returns the old number. 340 s lands past every observed
+/// replay age. One-shot events (known reset + 60 s, resume + 60 s) do not
+/// wait for this gate, and a replay keeps only the normal 5 min floor — it
+/// never moves the fetch anchor, which only a true fetch (or an external
+/// server fetch) moves.
+pub(crate) const CLI_CACHE_LIFETIME_S: i64 = 340;
 
 /// A scheduling timestamp more than this far in the future is ignored, both
 /// when seeding from the persisted state file and in memory after a clock
@@ -390,10 +407,12 @@ fn due_one_shot_event_s(lane: &ClaudeLiveLane, now_s: i64) -> bool {
 ///
 /// There is no regular-cadence term: since v0.8.57 the shared runtime cycle
 /// is the cadence, and a regular read starts in the cycle's read slot when
-/// this eligibility allows it. Post-reset one-shot events do NOT gate regular
-/// reads (they may only start a read outside a slot at `reset + 60 s`, subject
-/// to these same limits). Returns `0` when no constraint exists (an initial
-/// read is due at the next slot).
+/// this eligibility allows it. Regular reads additionally wait for the CLI
+/// cache-lifetime gate ([`regular_cache_gate_at_s`]), which is applied on the
+/// regular path only — one-shot events never wait for it. Post-reset one-shot
+/// events do NOT gate regular reads (they may only start a read outside a
+/// slot at `reset + 60 s`, subject to these same limits). Returns `0` when no
+/// constraint exists (an initial read is due at the next slot).
 pub(crate) fn next_start_at_s(lane: &ClaudeLiveLane, now_s: i64) -> i64 {
     // The post-resume gate: after a wake, reads wait until resume + 60 s.
     let mut next = lane
@@ -418,6 +437,19 @@ pub(crate) fn next_start_at_s(lane: &ClaudeLiveLane, now_s: i64) -> i64 {
     }
 
     next
+}
+
+/// The instant the CLI cache-lifetime gate opens for REGULAR reads:
+/// `last_server_fetch_s + CLI_CACHE_LIFETIME_S`, or 0 when no server fetch
+/// is anchored yet (an initial read is due at the next slot). A fetch anchor
+/// more than [`FUTURE_SKEW_S`] ahead of `now_s` (a clock that jumped back)
+/// is ignored so it cannot hold the gate closed for hours. One-shot events
+/// never wait for this gate. Pure.
+pub(crate) fn regular_cache_gate_at_s(lane: &ClaudeLiveLane, now_s: i64) -> i64 {
+    lane.last_server_fetch_s
+        .filter(|t| schedule_time_valid(*t, now_s))
+        .map(|fetch| fetch + CLI_CACHE_LIFETIME_S)
+        .unwrap_or(0)
 }
 
 /// The shared-tick schedule the lane reads for a truthful
@@ -461,7 +493,11 @@ pub(crate) fn next_check_at_s(
         return None;
     }
     let safety_at = next_start_at_s(lane, now_s);
-    let eligible_at = safety_at.max(now_s);
+    // Regular eligibility also waits for the CLI cache-lifetime gate; the
+    // one-shot projection below deliberately does not.
+    let eligible_at = safety_at
+        .max(regular_cache_gate_at_s(lane, now_s))
+        .max(now_s);
 
     // One-shot start: the pending event instant pushed out by the safety
     // limits (it fires outside a slot at the first metadata tick there).
@@ -517,9 +553,12 @@ pub(crate) enum NativeReadDecision {
 }
 
 /// Decides whether a native read is due right now. Pure. A regular read
-/// starts only inside a read slot and only when [`next_start_at_s`] allows
-/// it; one-shot events (known reset + 60 s, resume + 60 s) may start outside
-/// a slot but never bypass the safety limits.
+/// starts only inside a read slot, only when [`next_start_at_s`] allows it,
+/// and only once the CLI cache-lifetime gate ([`regular_cache_gate_at_s`])
+/// has opened — a read inside the gate would just replay the cache.
+/// One-shot events (known reset + 60 s, resume + 60 s) may start outside a
+/// slot and keep their own eligibility: the safety limits only, never the
+/// cache-lifetime gate.
 pub(crate) fn native_read_decision(
     lane: &ClaudeLiveLane,
     now_s: i64,
@@ -528,13 +567,19 @@ pub(crate) fn native_read_decision(
     if lane.read_in_flight {
         return NativeReadDecision::Disabled;
     }
-    let next_at = next_start_at_s(lane, now_s);
-    if now_s < next_at {
-        return NativeReadDecision::Wait(next_at - now_s);
-    }
-    // Eligible now. One-shot events may start outside a slot.
+    let safety_at = next_start_at_s(lane, now_s);
+    // One-shot events keep their own eligibility: safety limits only.
     if due_one_shot_event_s(lane, now_s) {
-        return NativeReadDecision::Start;
+        return if now_s >= safety_at {
+            NativeReadDecision::Start
+        } else {
+            NativeReadDecision::Wait(safety_at - now_s)
+        };
+    }
+    // Regular path: safety limits AND the CLI cache-lifetime gate.
+    let regular_at = safety_at.max(regular_cache_gate_at_s(lane, now_s));
+    if now_s < regular_at {
+        return NativeReadDecision::Wait(regular_at - now_s);
     }
     if in_slot {
         return NativeReadDecision::Start;
