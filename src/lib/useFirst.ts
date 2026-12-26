@@ -29,24 +29,34 @@ import { providerStatusPresentation } from "./v03Integration";
  * exhausted 5-hour window pauses the pool; the flame hops on and returns
  * after the reset).
  *
- * Still excluded: monitoringPaused, health error/unavailable, usage.error,
- * switched-off/hidden accounts (filtered upstream), non-finite values, and
- * a weekly reset already in the past.
+ * Excluded entirely: monitoringPaused and health "unavailable". Everything
+ * else — including health "error", health "cooldown", usage.error, and
+ * stale readings, which can all carry retained last-good windows — stays in
+ * the running as a fallback tier. Accounts without usable windows drop out
+ * naturally (they cannot meet usable >= 1).
  *
  * Tiers (first difference decides):
  *   Tier 0 — fresh reading.
  *   Tier 1 — Antigravity's Claude pool when that account's "Gemini Weekly"
  *            has usable < 1 (the bar's number is Gemini Weekly, so the flame
  *            would sit beside 0%; other accounts go first).
- *   Tier 2 — stale reading (computeStaleFlag true) or health "cooldown".
- *            An unused account goes stale precisely because it has quota
- *            left, so it is a fallback, not excluded.
+ *   Tier 2 — stale reading (computeStaleFlag true), health "cooldown",
+ *            health "error", or usage.error set. Retained last-good data is
+ *            a fallback, not excluded: an unused account goes stale precisely
+ *            because it has quota left.
  *
  * Within a tier: earliest weekly reset wins; no reset time sorts last.
- * Resets within 10 min of the earliest in that tier tie: SMALLER usable wins
- * (finish the one already started; this also prevents flapping between two
- * accounts as one burns), then fixed account order. The two-pass approach is
- * transitive.
+ * Resets within 10 min of the earliest in that tier tie on a FIXED account
+ * order (no usable comparison — a fixed order cannot flap):
+ *   1. openai-codex:secondary
+ *   2. claude-code
+ *   3. antigravity Gemini
+ *   4. antigravity Claude
+ *   5. openai-codex main (LAST — the owner keeps a reserve on it, so the
+ *      subaccount must burn first; the two GPT accounts really reset ~8
+ *      minutes apart).
+ * The same fixed order applies when no reset times exist. The two-pass
+ * approach is transitive.
  *
  * Null only when no candidate exists.
  */
@@ -75,32 +85,28 @@ type UseFirstPoolDef = {
   shortLabel: string;
   /** Reserve in percentage points, subtracted in both windows. */
   reserve: number;
-  /** Fixed account order for tie-breaking (lower wins). */
+  /**
+   * Fixed account order for tie-breaking (lower wins). The order is:
+   * secondary, claude-code, antigravity Gemini, antigravity Claude,
+   * openai-codex main LAST.
+   */
   accountOrder: number;
   /** Family name for the detail-card line (Antigravity only). */
   familyName?: string;
 };
 
 /**
- * The five pools, in fixed account order. The order is the final
- * tie-breaker when two resets are within 10 min and usable is equal.
+ * The five pools. The accountOrder values encode the fixed tie-break order:
+ * secondary first, main Codex last.
  */
 const POOLS: readonly UseFirstPoolDef[] = [
-  {
-    poolKey: "openai-codex:main",
-    accountId: "openai-codex",
-    weeklyLabel: "Weekly",
-    shortLabel: "5-hour",
-    reserve: USE_FIRST_CODEX_MAIN_RESERVE,
-    accountOrder: 0,
-  },
   {
     poolKey: "openai-codex:secondary",
     accountId: "openai-codex:secondary",
     weeklyLabel: "Weekly",
     shortLabel: "5-hour",
     reserve: 0,
-    accountOrder: 1,
+    accountOrder: 0,
   },
   {
     poolKey: "claude-code:main",
@@ -108,7 +114,7 @@ const POOLS: readonly UseFirstPoolDef[] = [
     weeklyLabel: "7-day",
     shortLabel: "5-hour",
     reserve: 0,
-    accountOrder: 2,
+    accountOrder: 1,
   },
   {
     poolKey: "antigravity:gemini",
@@ -116,7 +122,7 @@ const POOLS: readonly UseFirstPoolDef[] = [
     weeklyLabel: "Gemini Weekly",
     shortLabel: "Gemini",
     reserve: 0,
-    accountOrder: 3,
+    accountOrder: 2,
     familyName: "Gemini",
   },
   {
@@ -125,8 +131,16 @@ const POOLS: readonly UseFirstPoolDef[] = [
     weeklyLabel: "Claude Weekly",
     shortLabel: "Claude",
     reserve: 0,
-    accountOrder: 4,
+    accountOrder: 3,
     familyName: "Claude",
+  },
+  {
+    poolKey: "openai-codex:main",
+    accountId: "openai-codex",
+    weeklyLabel: "Weekly",
+    shortLabel: "5-hour",
+    reserve: USE_FIRST_CODEX_MAIN_RESERVE,
+    accountOrder: 4,
   },
 ];
 
@@ -138,7 +152,11 @@ export type UseFirstResult = {
   poolKey: string;
   /** Usable weekly percentage points (after reserve). */
   usableWeekly: number;
-  /** The weekly window's reset time (RFC-3339), or null when none exists. */
+  /**
+   * The weekly window's reset time (RFC-3339), or null when the reset is
+   * absent or unparseable — so "before it resets" text never appears
+   * without a real reset.
+   */
   weeklyResetAt: string | null;
   /** Family name for Antigravity pools, undefined otherwise. */
   familyName?: string;
@@ -173,15 +191,14 @@ function computeStaleFlag(usage: ProviderUsage, now: Date): boolean {
 }
 
 /**
- * Whether an account is excluded entirely. Excludes monitoring-paused,
- * error, unavailable, and usage.error accounts. Stale and cooldown accounts
- * are NOT excluded here — they fall to Tier 2 as a fallback.
+ * Whether an account is excluded entirely. Only monitoring-paused and
+ * health "unavailable" are excluded. Health "error", health "cooldown",
+ * usage.error, and stale readings all carry retained last-good windows and
+ * fall to Tier 2 instead of being excluded.
  */
 function isAccountExcluded(usage: ProviderUsage): boolean {
   if (usage.monitoringPaused === true) return true;
-  if (usage.health === "error") return true;
   if (usage.health === "unavailable") return true;
-  if (usage.error) return true;
   return false;
 }
 
@@ -319,9 +336,15 @@ export function computeUseFirst(
 
     if (!available) continue;
 
-    // Assign tier.
+    // Assign tier. Tier 2 covers stale readings, cooldown, error health,
+    // and usage.error — all of which can carry retained last-good windows.
     let tier = 0;
-    if (computeStaleFlag(usage, now) || usage.health === "cooldown") {
+    if (
+      computeStaleFlag(usage, now) ||
+      usage.health === "cooldown" ||
+      usage.health === "error" ||
+      usage.error
+    ) {
       tier = 2;
     } else if (
       pool.poolKey === "antigravity:claude" &&
@@ -335,7 +358,9 @@ export function computeUseFirst(
       pool,
       weeklyResetMs,
       usableWeekly,
-      weeklyResetAt: weekly.resetAt ?? null,
+      // weeklyResetAt is null whenever the reset is absent or unparseable,
+      // so "before it resets" text never appears without a real reset.
+      weeklyResetAt: weeklyResetMs !== null ? weekly.resetAt! : null,
       tier,
     });
   }
@@ -357,13 +382,9 @@ export function computeUseFirst(
     const tied = withReset.filter(
       (c) => c.weeklyResetMs! - earliestResetMs <= USE_FIRST_TIE_TOLERANCE_MS,
     );
-    // Pass 3: among tied, SMALLER usable wins, then fixed account order.
-    tied.sort((a, b) => {
-      if (a.usableWeekly !== b.usableWeekly) {
-        return a.usableWeekly - b.usableWeekly;
-      }
-      return a.pool.accountOrder - b.pool.accountOrder;
-    });
+    // Pass 3: among tied, FIXED account order only (no usable comparison —
+    // a fixed order cannot flap).
+    tied.sort((a, b) => a.pool.accountOrder - b.pool.accountOrder);
     winner = tied[0];
   } else {
     // All candidates in the tier have no reset time: fixed account order.

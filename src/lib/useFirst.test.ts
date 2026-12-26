@@ -171,7 +171,6 @@ describe("computeUseFirst — account scope", () => {
 
 describe("computeUseFirst — reserve", () => {
   it("applies 5pt reserve on main codex only", () => {
-    // Main at 80% used → usable = 100 - 80 - 5 = 15.
     const result = computeUseFirst(
       [codexMain(80, NOW_MS + 24 * HOUR, 20, NOW_MS + 2 * HOUR)],
       NOW,
@@ -182,7 +181,6 @@ describe("computeUseFirst — reserve", () => {
   });
 
   it("main codex at 5% left (95% used) has usable 0 after reserve — not a candidate", () => {
-    // 100 - 95 - 5 = 0 → below the >= 1 threshold.
     const result = computeUseFirst(
       [codexMain(95, NOW_MS + 24 * HOUR, 20, NOW_MS + 2 * HOUR)],
       NOW,
@@ -191,8 +189,6 @@ describe("computeUseFirst — reserve", () => {
   });
 
   it("main codex stops at 5% left while others continue", () => {
-    // Main at 94% used → usable = 1 (still a candidate).
-    // At 95% used → usable = 0 (not a candidate).
     const at94 = computeUseFirst(
       [codexMain(94, NOW_MS + 24 * HOUR, 20, NOW_MS + 2 * HOUR)],
       NOW,
@@ -363,20 +359,15 @@ describe("computeUseFirst — 5-hour availability", () => {
   });
 
   it("5-hour pause hop: exhausted winner pauses, next pool wins, then returns", () => {
-    // Secondary has the earliest reset but its 5-hour is exhausted.
-    // Claude should win instead. After the 5-hour reset passes, secondary
-    // wins again.
     const usages = [
       codexSecondary(50, NOW_MS + 24 * HOUR, 100, NOW_MS + 1 * HOUR),
       claude(50, NOW_MS + 48 * HOUR, 20, NOW_MS + 2 * HOUR),
     ];
 
-    // First: secondary paused, claude wins.
     const first = computeUseFirst(usages, NOW);
     expect(first).not.toBeNull();
     expect(first!.accountId).toBe("claude-code");
 
-    // Second: time passes past the 5-hour reset, secondary is back.
     const laterNow = new Date(NOW_MS + 2 * HOUR);
     const second = computeUseFirst(usages, laterNow);
     expect(second).not.toBeNull();
@@ -400,15 +391,7 @@ describe("computeUseFirst — 5-hour availability", () => {
   });
 });
 
-describe("computeUseFirst — exclusions", () => {
-  it("excludes error accounts", () => {
-    const result = computeUseFirst(
-      [codexSecondary(50, NOW_MS + 24 * HOUR, 20, NOW_MS + 2 * HOUR, { health: "error" })],
-      NOW,
-    );
-    expect(result).toBeNull();
-  });
-
+describe("computeUseFirst — exclusions (only monitoringPaused and unavailable)", () => {
   it("excludes unavailable accounts", () => {
     const result = computeUseFirst(
       [codexSecondary(50, NOW_MS + 24 * HOUR, 20, NOW_MS + 2 * HOUR, { health: "unavailable" })],
@@ -420,14 +403,6 @@ describe("computeUseFirst — exclusions", () => {
   it("excludes paused accounts", () => {
     const result = computeUseFirst(
       [codexSecondary(50, NOW_MS + 24 * HOUR, 20, NOW_MS + 2 * HOUR, { monitoringPaused: true })],
-      NOW,
-    );
-    expect(result).toBeNull();
-  });
-
-  it("excludes accounts with an error message", () => {
-    const result = computeUseFirst(
-      [codexSecondary(50, NOW_MS + 24 * HOUR, 20, NOW_MS + 2 * HOUR, { error: "Refresh failed" })],
       NOW,
     );
     expect(result).toBeNull();
@@ -446,9 +421,10 @@ describe("computeUseFirst — exclusions", () => {
     expect(result).toBeNull();
   });
 
-  it("excludes pools with unparseable resetAt (treated as no reset time, still a candidate)", () => {
-    // An unparseable resetAt is treated as "no reset time" — the pool is
-    // still a candidate but sorts last.
+  it("unparseable resetAt yields weeklyResetAt null (no 'before it resets' text without a real reset)", () => {
+    // An unparseable resetAt is treated as "no reset time": the pool is
+    // still a candidate (usable >= 1) but weeklyResetAt must be null so the
+    // card note never says "before it resets" for a non-existent reset.
     const result = computeUseFirst(
       [
         usage("openai-codex:secondary", [
@@ -458,22 +434,98 @@ describe("computeUseFirst — exclusions", () => {
       ],
       NOW,
     );
-    // parseReset returns null for unparseable → treated as no reset time.
-    // The pool is a candidate (usable >= 1, no reset time = ok).
     expect(result).not.toBeNull();
-    expect(result!.weeklyResetAt).toBe("not-a-date");
+    expect(result!.weeklyResetAt).toBeNull();
   });
 });
 
-describe("computeUseFirst — tiers", () => {
-  it("Tier 0 (fresh) beats Tier 2 (stale)", () => {
+describe("computeUseFirst — Tier 2: error, cooldown, usage.error, stale", () => {
+  it("health error with retained limits wins when nothing fresher exists", () => {
     const result = computeUseFirst(
       [
-        // Stale secondary has the earliest reset.
-        codexSecondary(30, NOW_MS + 12 * HOUR, 20, NOW_MS + 2 * HOUR, {
-          health: "stale",
+        codexSecondary(50, NOW_MS + 24 * HOUR, 20, NOW_MS + 2 * HOUR, {
+          health: "error",
+          error: "Refresh failed: network",
         }),
-        // Fresh main has a later reset.
+      ],
+      NOW,
+    );
+    expect(result).not.toBeNull();
+    expect(result!.accountId).toBe("openai-codex:secondary");
+  });
+
+  it("health cooldown with retained limits wins when nothing fresher exists", () => {
+    const result = computeUseFirst(
+      [
+        codexSecondary(50, NOW_MS + 24 * HOUR, 20, NOW_MS + 2 * HOUR, {
+          health: "cooldown",
+        }),
+      ],
+      NOW,
+    );
+    expect(result).not.toBeNull();
+    expect(result!.accountId).toBe("openai-codex:secondary");
+  });
+
+  it("usage.error with retained limits wins when nothing fresher exists", () => {
+    const result = computeUseFirst(
+      [
+        codexSecondary(50, NOW_MS + 24 * HOUR, 20, NOW_MS + 2 * HOUR, {
+          error: "Refresh failed: sign-in expired",
+        }),
+      ],
+      NOW,
+    );
+    expect(result).not.toBeNull();
+    expect(result!.accountId).toBe("openai-codex:secondary");
+  });
+
+  it("health error without limits gives null (drops out naturally)", () => {
+    const result = computeUseFirst(
+      [
+        usage("openai-codex:secondary", [], {
+          health: "error",
+          error: "Refresh failed",
+        }),
+      ],
+      NOW,
+    );
+    expect(result).toBeNull();
+  });
+
+  it("health cooldown without limits gives null (drops out naturally)", () => {
+    const result = computeUseFirst(
+      [
+        usage("openai-codex:secondary", [], {
+          health: "cooldown",
+        }),
+      ],
+      NOW,
+    );
+    expect(result).toBeNull();
+  });
+
+  it("Tier 0 (fresh) beats Tier 2 (error with retained limits)", () => {
+    const result = computeUseFirst(
+      [
+        codexSecondary(30, NOW_MS + 12 * HOUR, 20, NOW_MS + 2 * HOUR, {
+          health: "error",
+          error: "Refresh failed",
+        }),
+        codexMain(50, NOW_MS + 48 * HOUR, 20, NOW_MS + 2 * HOUR),
+      ],
+      NOW,
+    );
+    expect(result).not.toBeNull();
+    expect(result!.accountId).toBe("openai-codex");
+  });
+
+  it("Tier 0 (fresh) beats Tier 2 (cooldown with retained limits)", () => {
+    const result = computeUseFirst(
+      [
+        codexSecondary(30, NOW_MS + 12 * HOUR, 20, NOW_MS + 2 * HOUR, {
+          health: "cooldown",
+        }),
         codexMain(50, NOW_MS + 48 * HOUR, 20, NOW_MS + 2 * HOUR),
       ],
       NOW,
@@ -495,24 +547,11 @@ describe("computeUseFirst — tiers", () => {
     expect(result!.accountId).toBe("openai-codex:secondary");
   });
 
-  it("Tier 2 (cooldown) wins when no fresh candidate exists", () => {
+  it("Tier 0 (fresh) beats Tier 2 (stale)", () => {
     const result = computeUseFirst(
       [
         codexSecondary(30, NOW_MS + 12 * HOUR, 20, NOW_MS + 2 * HOUR, {
-          health: "cooldown",
-        }),
-      ],
-      NOW,
-    );
-    expect(result).not.toBeNull();
-    expect(result!.accountId).toBe("openai-codex:secondary");
-  });
-
-  it("Tier 0 (fresh) beats Tier 2 (cooldown)", () => {
-    const result = computeUseFirst(
-      [
-        codexSecondary(30, NOW_MS + 12 * HOUR, 20, NOW_MS + 2 * HOUR, {
-          health: "cooldown",
+          health: "stale",
         }),
         codexMain(50, NOW_MS + 48 * HOUR, 20, NOW_MS + 2 * HOUR),
       ],
@@ -523,8 +562,6 @@ describe("computeUseFirst — tiers", () => {
   });
 
   it("stale wins only when no fresh candidate exists", () => {
-    // Fresh claude at 90% used (usable 10) vs stale secondary at 30% used
-    // (usable 70) with earlier reset. Fresh wins despite less usable.
     const result = computeUseFirst(
       [
         codexSecondary(30, NOW_MS + 12 * HOUR, 20, NOW_MS + 2 * HOUR, {
@@ -537,16 +574,15 @@ describe("computeUseFirst — tiers", () => {
     expect(result).not.toBeNull();
     expect(result!.accountId).toBe("claude-code");
   });
+});
 
+describe("computeUseFirst — Tier 1: Antigravity Claude pool demotion", () => {
   it("Tier 1: Antigravity Claude pool demoted when Gemini Weekly usable < 1", () => {
-    // Gemini Weekly at 100% used (usable 0), Claude Weekly at 50% used
-    // (usable 50) with earlier reset than codex. The Claude pool is Tier 1,
-    // so codex (Tier 0) wins despite a later reset.
     const result = computeUseFirst(
       [
         antigravity(
-          100, NOW_MS + 24 * HOUR, 20, NOW_MS + 2 * HOUR, // Gemini Weekly exhausted
-          50, NOW_MS + 12 * HOUR, 20, NOW_MS + 3 * HOUR,   // Claude Weekly earlier reset
+          100, NOW_MS + 24 * HOUR, 20, NOW_MS + 2 * HOUR,
+          50, NOW_MS + 12 * HOUR, 20, NOW_MS + 3 * HOUR,
         ),
         codexSecondary(50, NOW_MS + 48 * HOUR, 20, NOW_MS + 2 * HOUR),
       ],
@@ -557,7 +593,6 @@ describe("computeUseFirst — tiers", () => {
   });
 
   it("Tier 1: Antigravity Claude pool still wins when it is the last one", () => {
-    // Gemini Weekly exhausted, Claude Weekly is the only candidate.
     const result = computeUseFirst(
       [
         antigravity(
@@ -574,8 +609,6 @@ describe("computeUseFirst — tiers", () => {
   });
 
   it("Tier 1 demotion does not apply when Gemini Weekly has usable >= 1", () => {
-    // Gemini Weekly at 50% used (usable 50) — both pools are Tier 0.
-    // Claude Weekly has the earlier reset, so it wins normally.
     const result = computeUseFirst(
       [
         antigravity(
@@ -591,7 +624,7 @@ describe("computeUseFirst — tiers", () => {
   });
 });
 
-describe("computeUseFirst — winner selection", () => {
+describe("computeUseFirst — winner selection (fixed order tie-break)", () => {
   it("picks the earliest weekly reset", () => {
     const result = computeUseFirst(
       [
@@ -616,7 +649,7 @@ describe("computeUseFirst — winner selection", () => {
     expect(result!.accountId).toBe("claude-code");
   });
 
-  it("both without reset time: fixed account order wins", () => {
+  it("both without reset time: fixed account order wins (secondary before claude)", () => {
     const result = computeUseFirst(
       [
         claude(50, null, 20, NOW_MS + 2 * HOUR),
@@ -625,11 +658,11 @@ describe("computeUseFirst — winner selection", () => {
       NOW,
     );
     expect(result).not.toBeNull();
-    // Secondary has accountOrder 1, claude has 2. Secondary wins.
+    // Fixed order: secondary (0) before claude (1).
     expect(result!.accountId).toBe("openai-codex:secondary");
   });
 
-  it("tie within 10min: SMALLER usable wins (finish the one already started)", () => {
+  it("tie within 10min: fixed order — secondary beats claude regardless of usable", () => {
     const result = computeUseFirst(
       [
         // Secondary: reset at T+24h, usable 30 (70% used).
@@ -640,15 +673,16 @@ describe("computeUseFirst — winner selection", () => {
       NOW,
     );
     expect(result).not.toBeNull();
-    // Smaller usable wins: secondary (30 < 50).
+    // Fixed order: secondary (0) beats claude (1), regardless of usable.
     expect(result!.accountId).toBe("openai-codex:secondary");
-    expect(result!.usableWeekly).toBe(30);
   });
 
-  it("tie within 10min and equal usable: fixed account order wins", () => {
+  it("tie within 10min: fixed order — secondary beats main (main is LAST)", () => {
+    // The two GPT accounts really reset ~8 min apart. The subaccount must
+    // burn first because the owner keeps a reserve on the main one.
     const result = computeUseFirst(
       [
-        claude(50, NOW_MS + 24 * HOUR + 5 * MIN, 20, NOW_MS + 2 * HOUR),
+        codexMain(50, NOW_MS + 24 * HOUR + 8 * MIN, 20, NOW_MS + 2 * HOUR),
         codexSecondary(50, NOW_MS + 24 * HOUR, 20, NOW_MS + 2 * HOUR),
       ],
       NOW,
@@ -657,27 +691,58 @@ describe("computeUseFirst — winner selection", () => {
     expect(result!.accountId).toBe("openai-codex:secondary");
   });
 
-  it("resets beyond 10min apart: earliest wins regardless of usable", () => {
+  it("tie within 10min: fixed order — claude beats antigravity Gemini", () => {
     const result = computeUseFirst(
       [
-        codexSecondary(80, NOW_MS + 24 * HOUR, 20, NOW_MS + 2 * HOUR),
-        claude(30, NOW_MS + 24 * HOUR + 11 * MIN, 20, NOW_MS + 2 * HOUR),
+        antigravity(
+          50, NOW_MS + 24 * HOUR + 5 * MIN, 20, NOW_MS + 2 * HOUR,
+          90, NOW_MS + 48 * HOUR, 20, NOW_MS + 3 * HOUR,
+        ),
+        claude(50, NOW_MS + 24 * HOUR, 20, NOW_MS + 2 * HOUR),
       ],
       NOW,
     );
     expect(result).not.toBeNull();
-    expect(result!.accountId).toBe("openai-codex:secondary");
+    expect(result!.accountId).toBe("claude-code");
   });
 
-  it("exactly 10min apart is within tie tolerance", () => {
+  it("tie within 10min: fixed order — antigravity Gemini beats antigravity Claude", () => {
     const result = computeUseFirst(
       [
-        codexSecondary(70, NOW_MS + 24 * HOUR, 20, NOW_MS + 2 * HOUR),
-        claude(50, NOW_MS + 24 * HOUR + USE_FIRST_TIE_TOLERANCE_MS, 20, NOW_MS + 2 * HOUR),
+        antigravity(
+          50, NOW_MS + 24 * HOUR, 20, NOW_MS + 2 * HOUR,
+          50, NOW_MS + 24 * HOUR + 5 * MIN, 20, NOW_MS + 3 * HOUR,
+        ),
       ],
       NOW,
     );
-    // Within tolerance: smaller usable (secondary 30 < claude 50) wins.
+    expect(result).not.toBeNull();
+    expect(result!.poolKey).toBe("antigravity:gemini");
+  });
+
+  it("resets beyond 10min apart: earliest wins regardless of fixed order", () => {
+    const result = computeUseFirst(
+      [
+        // Main has earlier reset but is LAST in fixed order.
+        codexMain(50, NOW_MS + 24 * HOUR, 20, NOW_MS + 2 * HOUR),
+        codexSecondary(50, NOW_MS + 24 * HOUR + 11 * MIN, 20, NOW_MS + 2 * HOUR),
+      ],
+      NOW,
+    );
+    expect(result).not.toBeNull();
+    // Beyond 10min: earliest reset (main) wins despite being last in order.
+    expect(result!.accountId).toBe("openai-codex");
+  });
+
+  it("exactly 10min apart is within tie tolerance: fixed order decides", () => {
+    const result = computeUseFirst(
+      [
+        codexMain(50, NOW_MS + 24 * HOUR, 20, NOW_MS + 2 * HOUR),
+        codexSecondary(50, NOW_MS + 24 * HOUR + USE_FIRST_TIE_TOLERANCE_MS, 20, NOW_MS + 2 * HOUR),
+      ],
+      NOW,
+    );
+    // Within tolerance: fixed order — secondary (0) beats main (4).
     expect(result).not.toBeNull();
     expect(result!.accountId).toBe("openai-codex:secondary");
   });
@@ -685,57 +750,56 @@ describe("computeUseFirst — winner selection", () => {
   it("just beyond 10min: earliest reset wins", () => {
     const result = computeUseFirst(
       [
-        codexSecondary(70, NOW_MS + 24 * HOUR, 20, NOW_MS + 2 * HOUR),
-        claude(50, NOW_MS + 24 * HOUR + USE_FIRST_TIE_TOLERANCE_MS + 1, 20, NOW_MS + 2 * HOUR),
+        codexMain(50, NOW_MS + 24 * HOUR, 20, NOW_MS + 2 * HOUR),
+        codexSecondary(50, NOW_MS + 24 * HOUR + USE_FIRST_TIE_TOLERANCE_MS + 1, 20, NOW_MS + 2 * HOUR),
       ],
       NOW,
     );
     expect(result).not.toBeNull();
-    expect(result!.accountId).toBe("openai-codex:secondary");
+    expect(result!.accountId).toBe("openai-codex");
   });
 
-  it("tie does not flap while the winner burns", () => {
-    // Two pools tied within 10min. The winner has smaller usable.
-    // As the winner burns (usable decreases further), it still wins —
-    // smaller usable continues to win the tie.
-    const usages = [
-      codexSecondary(70, NOW_MS + 24 * HOUR, 20, NOW_MS + 2 * HOUR), // usable 30
-      claude(50, NOW_MS + 24 * HOUR + 5 * MIN, 20, NOW_MS + 2 * HOUR), // usable 50
-    ];
-
-    // Step 1: secondary wins (usable 30 < 50).
-    const step1 = computeUseFirst(usages, NOW);
+  it("tie does not flap while the winner burns (fixed order is stable)", () => {
+    // Secondary and main tied within 10min. Secondary wins on fixed order.
+    // As secondary burns, it still wins — the fixed order never changes.
+    const step1 = computeUseFirst(
+      [
+        codexSecondary(70, NOW_MS + 24 * HOUR, 20, NOW_MS + 2 * HOUR),
+        codexMain(50, NOW_MS + 24 * HOUR + 5 * MIN, 20, NOW_MS + 2 * HOUR),
+      ],
+      NOW,
+    );
     expect(step1!.accountId).toBe("openai-codex:secondary");
 
-    // Step 2: secondary burns to 80% used (usable 20). Still smaller.
+    // Secondary burns to 90% used. Still wins on fixed order.
     const step2 = computeUseFirst(
       [
-        codexSecondary(80, NOW_MS + 24 * HOUR, 20, NOW_MS + 2 * HOUR),
-        claude(50, NOW_MS + 24 * HOUR + 5 * MIN, 20, NOW_MS + 2 * HOUR),
+        codexSecondary(90, NOW_MS + 24 * HOUR, 20, NOW_MS + 2 * HOUR),
+        codexMain(50, NOW_MS + 24 * HOUR + 5 * MIN, 20, NOW_MS + 2 * HOUR),
       ],
       NOW,
     );
     expect(step2!.accountId).toBe("openai-codex:secondary");
 
-    // Step 3: secondary burns to 95% used (usable 5). Still wins.
+    // Secondary burns to 99% used (usable 1). Still wins.
     const step3 = computeUseFirst(
       [
-        codexSecondary(95, NOW_MS + 24 * HOUR, 20, NOW_MS + 2 * HOUR),
-        claude(50, NOW_MS + 24 * HOUR + 5 * MIN, 20, NOW_MS + 2 * HOUR),
+        codexSecondary(99, NOW_MS + 24 * HOUR, 20, NOW_MS + 2 * HOUR),
+        codexMain(50, NOW_MS + 24 * HOUR + 5 * MIN, 20, NOW_MS + 2 * HOUR),
       ],
       NOW,
     );
     expect(step3!.accountId).toBe("openai-codex:secondary");
 
-    // Step 4: secondary exhausted (usable 0). Now claude wins.
+    // Secondary exhausted (usable 0). Now main wins.
     const step4 = computeUseFirst(
       [
         codexSecondary(100, NOW_MS + 24 * HOUR, 20, NOW_MS + 2 * HOUR),
-        claude(50, NOW_MS + 24 * HOUR + 5 * MIN, 20, NOW_MS + 2 * HOUR),
+        codexMain(50, NOW_MS + 24 * HOUR + 5 * MIN, 20, NOW_MS + 2 * HOUR),
       ],
       NOW,
     );
-    expect(step4!.accountId).toBe("claude-code");
+    expect(step4!.accountId).toBe("openai-codex");
   });
 
   it("antigravity gemini pool can win", () => {
@@ -768,11 +832,11 @@ describe("computeUseFirst — winner selection", () => {
     expect(result!.poolKey).toBe("antigravity:claude");
   });
 
-  it("three pools at 0, 8, 16 min: transitive two-pass (smallest usable in tie)", () => {
-    // A at 0min (usable 20), B at 8min (usable 50), C at 16min (usable 10).
-    // Earliest is A (0min). Tied set = {A, B} (within 10min of A).
+  it("three pools at 0, 8, 16 min: transitive two-pass with fixed order", () => {
+    // A (secondary) at 0min, B (claude) at 8min, C (gemini) at 16min.
+    // Earliest is A. Tied set = {A, B} (within 10min of A).
     // C is at 16min > 10min from A, excluded from tie.
-    // Among {A, B}: A has smaller usable (20 < 50) → A wins.
+    // Among {A, B}: fixed order — secondary (0) beats claude (1) → A wins.
     const result = computeUseFirst(
       [
         codexSecondary(80, NOW_MS + 24 * HOUR, 20, NOW_MS + 2 * HOUR),
@@ -803,24 +867,17 @@ describe("computeUseFirst — resetsSoonest", () => {
   });
 
   it("false when another usable pool has an earlier reset", () => {
-    // Secondary wins on tier (fresh vs stale) but claude has earlier reset.
-    // Wait — both are fresh here. Let me use a case where the winner is
-    // chosen by tier but another pool resets sooner.
     const result = computeUseFirst(
       [
-        // Stale secondary: Tier 2, reset at T+12h (earliest).
         codexSecondary(30, NOW_MS + 12 * HOUR, 20, NOW_MS + 2 * HOUR, {
           health: "stale",
         }),
-        // Fresh main: Tier 0, reset at T+48h. Wins on tier.
         codexMain(50, NOW_MS + 48 * HOUR, 20, NOW_MS + 2 * HOUR),
       ],
       NOW,
     );
     expect(result).not.toBeNull();
     expect(result!.accountId).toBe("openai-codex");
-    // Main's reset (T+48h) is NOT within 10min of the earliest usable
-    // reset (T+12h from stale secondary). resetsSoonest = false.
     expect(result!.resetsSoonest).toBe(false);
   });
 
@@ -846,9 +903,6 @@ describe("computeUseFirst — resetsSoonest", () => {
   });
 
   it("includes 5-hour-paused pools in the resetsSoonest comparison", () => {
-    // Secondary has the earliest reset but is 5-hour-paused.
-    // Claude wins (only available candidate). But secondary's reset is
-    // earlier, so resetsSoonest = false.
     const result = computeUseFirst(
       [
         codexSecondary(50, NOW_MS + 12 * HOUR, 100, NOW_MS + 2 * HOUR),
@@ -862,32 +916,67 @@ describe("computeUseFirst — resetsSoonest", () => {
   });
 });
 
-describe("computeUseFirst — owner's case (Antigravity exhausted, flame hops)", () => {
-  it("flame hops to next account when Antigravity is exhausted", () => {
-    // Mirrors the owner report: Antigravity Gemini Weekly at 100%,
-    // others have quota left with resets in 4-6 days.
-    const result = computeUseFirst(
-      [
-        antigravity(
-          100, NOW_MS + 24 * HOUR, 100, NOW_MS + 2 * HOUR, // Gemini exhausted
-          100, NOW_MS + 48 * HOUR, 100, NOW_MS + 3 * HOUR, // Claude exhausted
-        ),
-        codexMain(40, NOW_MS + 96 * HOUR, 20, NOW_MS + 2 * HOUR),
-        codexSecondary(40, NOW_MS + 120 * HOUR, 20, NOW_MS + 2 * HOUR),
-        claude(40, NOW_MS + 144 * HOUR, 20, NOW_MS + 2 * HOUR),
-      ],
-      NOW,
-    );
+describe("computeUseFirst — owner's real snapshot burn order", () => {
+  it("burns in order: claude-code, secondary, main, antigravity Claude, then null", () => {
+    // Mirrors the owner's real data as of 2026-12-26 01:00 Europe/Warsaw:
+    // - main Codex: Weekly 0% used, reset ~144h (8 min after secondary)
+    // - secondary Codex: Weekly 1% used, reset ~144h
+    // - claude-code: 7-day 20% used, reset ~90h
+    // - antigravity Gemini Weekly: 100% used (exhausted)
+    // - antigravity Claude Weekly: 49.97% used, reset ~143h
+    const mainReset = NOW_MS + 144 * HOUR + 8 * MIN;
+    const secondaryReset = NOW_MS + 144 * HOUR;
+    const claudeReset = NOW_MS + 90 * HOUR;
+    const geminiReset = NOW_MS + 24 * HOUR;
+    const agClaudeReset = NOW_MS + 143 * HOUR;
+    const shortReset = NOW_MS + 2 * HOUR;
+
+    const makeUsages = (
+      mainUsed: number,
+      secondaryUsed: number,
+      claudeUsed: number,
+      agClaudeUsed: number,
+    ): ProviderUsage[] => [
+      codexMain(mainUsed, mainReset, 0, shortReset),
+      codexSecondary(secondaryUsed, secondaryReset, 9, shortReset),
+      claude(claudeUsed, claudeReset, 32, shortReset),
+      antigravity(
+        100, geminiReset, 68, shortReset,
+        agClaudeUsed, agClaudeReset, 0, shortReset,
+      ),
+    ];
+
+    // Step 1: claude-code wins (Tier 0, earliest reset ~90h).
+    let result = computeUseFirst(makeUsages(0, 1, 20, 49.97), NOW);
     expect(result).not.toBeNull();
-    // Main codex has the earliest reset (96h) among candidates.
+    expect(result!.accountId).toBe("claude-code");
+
+    // Step 2: claude burns to 100%. Secondary wins (Tier 0, reset ~144h,
+    // fixed order beats main which resets 8 min later — within 10min tie).
+    result = computeUseFirst(makeUsages(0, 1, 100, 49.97), NOW);
+    expect(result).not.toBeNull();
+    expect(result!.accountId).toBe("openai-codex:secondary");
+
+    // Step 3: secondary burns to 100%. Main wins (Tier 0, only one left).
+    result = computeUseFirst(makeUsages(0, 100, 100, 49.97), NOW);
+    expect(result).not.toBeNull();
     expect(result!.accountId).toBe("openai-codex");
+
+    // Step 4: main burns to 95% (usable 0 after 5pt reserve).
+    // Antigravity Claude wins (Tier 1 — Gemini Weekly exhausted — but the
+    // only candidate left).
+    result = computeUseFirst(makeUsages(95, 100, 100, 49.97), NOW);
+    expect(result).not.toBeNull();
+    expect(result!.poolKey).toBe("antigravity:claude");
+
+    // Step 5: antigravity Claude burns to 100%. No candidates → null.
+    result = computeUseFirst(makeUsages(95, 100, 100, 100), NOW);
+    expect(result).toBeNull();
   });
 });
 
-describe("computeUseFirst — full burn-down sequence", () => {
+describe("computeUseFirst — full burn-down sequence (all five pools)", () => {
   it("flame moves through all five pools until null, main codex stops at 5%", () => {
-    // Initial state: all five pools have quota, different resets.
-    // Resets: main=24h, secondary=48h, claude=72h, gemini=96h, antigravity-claude=120h
     const baseResets = {
       main: NOW_MS + 24 * HOUR,
       secondary: NOW_MS + 48 * HOUR,
@@ -914,7 +1003,6 @@ describe("computeUseFirst — full burn-down sequence", () => {
     ];
 
     // Step 1: all fresh at 50% used. Main has earliest reset → main wins.
-    // Main usable = 100 - 50 - 5 = 45.
     let result = computeUseFirst(makeUsages(50, 50, 50, 50, 50), NOW);
     expect(result).not.toBeNull();
     expect(result!.accountId).toBe("openai-codex");
@@ -1019,7 +1107,6 @@ describe("computeUseFirst — property: single winner and non-null when candidat
   });
 
   it("if any candidate exists the result is never null", () => {
-    // A single pool with usable >= 1, reset in future, short window available.
     const result = computeUseFirst(
       [codexSecondary(50, NOW_MS + 24 * HOUR, 20, NOW_MS + 2 * HOUR)],
       NOW,

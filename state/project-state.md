@@ -17,20 +17,24 @@
   its short window is available. The 72h horizon, the 15% minimum and the
   whole sticky memory (localStorage key `limitscope:use-first:sticky:v1`,
   store helpers, `clearUseFirstMemory`) are removed; `computeUseFirst` is
-  truly pure. Stale/cooldown accounts are Tier 2 (fallback, not excluded);
-  Antigravity's Claude pool is Tier 1 when Gemini Weekly has usable < 1.
-  Ordering: tier first, then earliest weekly reset (no reset sorts last),
-  then within 10min ties the SMALLER usable wins (prevents flapping), then
-  fixed account order. `UseFirstResult.weeklyResetAt` may be null; new
-  `resetsSoonest` field (true only when the winner's reset is no later than
-  every other non-excluded usable pool's, 10min tolerance, including
-  5-hour-paused ones). Card note tails: "Resets soonest…" only when
-  resetsSoonest && usable >= 15; "Finish the last N%…" only when usable < 15
-  && reset time exists; otherwise no tail. Dev fixtures: use-first-none (all
-  exhausted), use-first-reserve (main at 5% left, nothing else usable),
-  use-first-hop (Antigravity exhausted in both families, others at 60%).
-  Version surfaces bumped to 0.8.55 (package.json, package-lock.json,
-  tauri.conf.json, Cargo.toml, Cargo.lock). See
+  truly pure. Only monitoringPaused and health "unavailable" are excluded;
+  health "error", health "cooldown", usage.error and stale readings all
+  carry retained last-good windows and fall to Tier 2 (fallback, not
+  excluded). Antigravity's Claude pool is Tier 1 when Gemini Weekly has
+  usable < 1. Ordering: tier first, then earliest weekly reset (no reset
+  sorts last), then within 10min ties a FIXED account order decides (no
+  usable comparison — cannot flap): secondary, claude-code, antigravity
+  Gemini, antigravity Claude, main Codex LAST. `UseFirstResult.weeklyResetAt`
+  is null whenever the reset is absent or unparseable; new `resetsSoonest`
+  field (true only when the winner's reset is no later than every other
+  non-excluded usable pool's, 10min tolerance, including 5-hour-paused ones).
+  Card note tails: "Resets soonest…" only when resetsSoonest && usable >= 15;
+  "Finish the last N%…" only when usable < 15 && reset time exists;
+  otherwise no tail. Dev fixtures: use-first-none (all exhausted),
+  use-first-reserve (main at 5% left, nothing else usable), use-first-hop
+  (Antigravity exhausted in both families, others at 60%). Version surfaces
+  bumped to 0.8.55 (package.json, package-lock.json, tauri.conf.json,
+  Cargo.toml, Cargo.lock). See
   [release notes](../docs/release-notes-v0.8.55.md).
 
 - 0.8.54 candidate — Use-first flame on the resting bar, one-line
