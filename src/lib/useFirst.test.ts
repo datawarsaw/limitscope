@@ -1,13 +1,8 @@
 // @vitest-environment jsdom
-import { beforeEach, describe, expect, it } from "vitest";
+import { describe, expect, it } from "vitest";
 import type { LimitWindow, ProviderUsage } from "../types";
 import {
-  USE_FIRST_MAX_RESET_HORIZON_MS,
-  USE_FIRST_MIN_USABLE_WEEKLY,
-  USE_FIRST_SAME_WINDOW_TOLERANCE_MS,
-  USE_FIRST_STORAGE_KEY,
   USE_FIRST_TIE_TOLERANCE_MS,
-  clearUseFirstMemory,
   computeUseFirst,
   useFirstEqual,
 } from "./useFirst";
@@ -50,16 +45,20 @@ function usage(
 /** A codex main account with Weekly + 5-hour windows. */
 function codexMain(
   weeklyUsed: number,
-  weeklyResetMs: number,
+  weeklyResetMs: number | null,
   fiveHourUsed: number,
-  fiveHourResetMs: number,
+  fiveHourResetMs: number | null,
   extra: Partial<ProviderUsage> = {},
 ): ProviderUsage {
   return usage(
     "openai-codex",
     [
-      limit("Weekly", weeklyUsed, iso(weeklyResetMs)),
-      limit("5-hour", fiveHourUsed, iso(fiveHourResetMs)),
+      weeklyResetMs !== null
+        ? limit("Weekly", weeklyUsed, iso(weeklyResetMs))
+        : limit("Weekly", weeklyUsed),
+      fiveHourResetMs !== null
+        ? limit("5-hour", fiveHourUsed, iso(fiveHourResetMs))
+        : limit("5-hour", fiveHourUsed),
     ],
     extra,
   );
@@ -68,16 +67,20 @@ function codexMain(
 /** A codex secondary account with Weekly + 5-hour windows. */
 function codexSecondary(
   weeklyUsed: number,
-  weeklyResetMs: number,
+  weeklyResetMs: number | null,
   fiveHourUsed: number,
-  fiveHourResetMs: number,
+  fiveHourResetMs: number | null,
   extra: Partial<ProviderUsage> = {},
 ): ProviderUsage {
   return usage(
     "openai-codex:secondary",
     [
-      limit("Weekly", weeklyUsed, iso(weeklyResetMs)),
-      limit("5-hour", fiveHourUsed, iso(fiveHourResetMs)),
+      weeklyResetMs !== null
+        ? limit("Weekly", weeklyUsed, iso(weeklyResetMs))
+        : limit("Weekly", weeklyUsed),
+      fiveHourResetMs !== null
+        ? limit("5-hour", fiveHourUsed, iso(fiveHourResetMs))
+        : limit("5-hour", fiveHourUsed),
     ],
     extra,
   );
@@ -96,16 +99,20 @@ function freshClaudeLive(): ProviderUsage["claudeLive"] {
 /** A claude-code account with 7-day + 5-hour windows and fresh claudeLive. */
 function claude(
   weeklyUsed: number,
-  weeklyResetMs: number,
+  weeklyResetMs: number | null,
   fiveHourUsed: number,
-  fiveHourResetMs: number,
+  fiveHourResetMs: number | null,
   extra: Partial<ProviderUsage> = {},
 ): ProviderUsage {
   return usage(
     "claude-code",
     [
-      limit("7-day", weeklyUsed, iso(weeklyResetMs)),
-      limit("5-hour", fiveHourUsed, iso(fiveHourResetMs)),
+      weeklyResetMs !== null
+        ? limit("7-day", weeklyUsed, iso(weeklyResetMs))
+        : limit("7-day", weeklyUsed),
+      fiveHourResetMs !== null
+        ? limit("5-hour", fiveHourUsed, iso(fiveHourResetMs))
+        : limit("5-hour", fiveHourUsed),
     ],
     { claudeLive: freshClaudeLive(), ...extra },
   );
@@ -114,35 +121,34 @@ function claude(
 /** An antigravity account with both families. */
 function antigravity(
   geminiWeeklyUsed: number,
-  geminiWeeklyResetMs: number,
+  geminiWeeklyResetMs: number | null,
   geminiUsed: number,
-  geminiResetMs: number,
+  geminiResetMs: number | null,
   claudeWeeklyUsed: number,
-  claudeWeeklyResetMs: number,
+  claudeWeeklyResetMs: number | null,
   claudeUsed: number,
-  claudeResetMs: number,
+  claudeResetMs: number | null,
   extra: Partial<ProviderUsage> = {},
 ): ProviderUsage {
   return usage(
     "antigravity",
     [
-      limit("Gemini Weekly", geminiWeeklyUsed, iso(geminiWeeklyResetMs)),
-      limit("Gemini", geminiUsed, iso(geminiResetMs)),
-      limit("Claude Weekly", claudeWeeklyUsed, iso(claudeWeeklyResetMs)),
-      limit("Claude", claudeUsed, iso(claudeResetMs)),
+      geminiWeeklyResetMs !== null
+        ? limit("Gemini Weekly", geminiWeeklyUsed, iso(geminiWeeklyResetMs))
+        : limit("Gemini Weekly", geminiWeeklyUsed),
+      geminiResetMs !== null
+        ? limit("Gemini", geminiUsed, iso(geminiResetMs))
+        : limit("Gemini", geminiUsed),
+      claudeWeeklyResetMs !== null
+        ? limit("Claude Weekly", claudeWeeklyUsed, iso(claudeWeeklyResetMs))
+        : limit("Claude Weekly", claudeWeeklyUsed),
+      claudeResetMs !== null
+        ? limit("Claude", claudeUsed, iso(claudeResetMs))
+        : limit("Claude", claudeUsed),
     ],
     extra,
   );
 }
-
-beforeEach(() => {
-  clearUseFirstMemory();
-  try {
-    localStorage.clear();
-  } catch {
-    // Ignore.
-  }
-});
 
 describe("computeUseFirst — account scope", () => {
   it("considers only the four named accounts", () => {
@@ -158,30 +164,13 @@ describe("computeUseFirst — account scope", () => {
     expect(result).toBeNull();
   });
 
-  it("ignores simulated providers", () => {
-    const result = computeUseFirst(
-      [
-        usage(
-          "openai-codex",
-          [
-            limit("Weekly", 50, iso(NOW_MS + 24 * HOUR)),
-            limit("5-hour", 20, iso(NOW_MS + 2 * HOUR)),
-          ],
-          { simulated: true },
-        ),
-      ],
-      NOW,
-    );
-    // Simulated providers are filtered upstream; if one reaches here it
-    // still has the right id so it would match. The upstream filter is the
-    // guard. This test pins that the module does not special-case simulated.
-    expect(result).not.toBeNull();
+  it("returns null for empty input", () => {
+    expect(computeUseFirst([], NOW)).toBeNull();
   });
 });
 
 describe("computeUseFirst — reserve", () => {
   it("applies 5pt reserve on main codex only", () => {
-    // Main at 80% used → usable = 100 - 80 - 5 = 15 (exactly at threshold).
     const result = computeUseFirst(
       [codexMain(80, NOW_MS + 24 * HOUR, 20, NOW_MS + 2 * HOUR)],
       NOW,
@@ -191,74 +180,95 @@ describe("computeUseFirst — reserve", () => {
     expect(result!.usableWeekly).toBe(15);
   });
 
-  it("main codex at 20.0 left (80.0 used) qualifies with reserve", () => {
-    // 100 - 80.0 - 5 = 15.0 → exactly at the 15 threshold.
+  it("main codex at 5% left (95% used) has usable 0 after reserve — not a candidate", () => {
     const result = computeUseFirst(
-      [codexMain(80.0, NOW_MS + 24 * HOUR, 20, NOW_MS + 2 * HOUR)],
-      NOW,
-    );
-    expect(result).not.toBeNull();
-    expect(result!.usableWeekly).toBeCloseTo(15.0, 5);
-  });
-
-  it("main codex at 19.9 left (80.1 used) does NOT qualify with reserve", () => {
-    // 100 - 80.1 - 5 = 14.9 → below the 15 threshold.
-    const result = computeUseFirst(
-      [codexMain(80.1, NOW_MS + 24 * HOUR, 20, NOW_MS + 2 * HOUR)],
+      [codexMain(95, NOW_MS + 24 * HOUR, 20, NOW_MS + 2 * HOUR)],
       NOW,
     );
     expect(result).toBeNull();
   });
 
-  it("secondary codex has no reserve — 85% used still qualifies", () => {
-    // 100 - 85 - 0 = 15 → exactly at threshold.
+  it("main codex stops at 5% left while others continue", () => {
+    const at94 = computeUseFirst(
+      [codexMain(94, NOW_MS + 24 * HOUR, 20, NOW_MS + 2 * HOUR)],
+      NOW,
+    );
+    expect(at94).not.toBeNull();
+    expect(at94!.usableWeekly).toBe(1);
+
+    const at95 = computeUseFirst(
+      [codexMain(95, NOW_MS + 24 * HOUR, 20, NOW_MS + 2 * HOUR)],
+      NOW,
+    );
+    expect(at95).toBeNull();
+  });
+
+  it("secondary codex has no reserve", () => {
     const result = computeUseFirst(
-      [codexSecondary(85, NOW_MS + 24 * HOUR, 20, NOW_MS + 2 * HOUR)],
+      [codexSecondary(99, NOW_MS + 24 * HOUR, 20, NOW_MS + 2 * HOUR)],
       NOW,
     );
     expect(result).not.toBeNull();
-    expect(result!.usableWeekly).toBe(15);
+    expect(result!.usableWeekly).toBe(1);
   });
 
   it("claude has no reserve", () => {
     const result = computeUseFirst(
-      [claude(85, NOW_MS + 24 * HOUR, 20, NOW_MS + 2 * HOUR)],
+      [claude(99, NOW_MS + 24 * HOUR, 20, NOW_MS + 2 * HOUR)],
       NOW,
     );
     expect(result).not.toBeNull();
-    expect(result!.usableWeekly).toBe(15);
+    expect(result!.usableWeekly).toBe(1);
   });
 
   it("antigravity has no reserve", () => {
     const result = computeUseFirst(
       [
         antigravity(
-          85, NOW_MS + 24 * HOUR, 20, NOW_MS + 2 * HOUR,
+          99, NOW_MS + 24 * HOUR, 20, NOW_MS + 2 * HOUR,
           90, NOW_MS + 48 * HOUR, 20, NOW_MS + 3 * HOUR,
         ),
       ],
       NOW,
     );
     expect(result).not.toBeNull();
-    expect(result!.usableWeekly).toBe(15);
+    expect(result!.usableWeekly).toBe(1);
   });
 });
 
-describe("computeUseFirst — 72h horizon boundary", () => {
-  it("qualifies at exactly 72h", () => {
+describe("computeUseFirst — candidate criteria (usable >= 1, reset future or none)", () => {
+  it("qualifies at exactly 1 usable", () => {
     const result = computeUseFirst(
-      [codexSecondary(50, NOW_MS + USE_FIRST_MAX_RESET_HORIZON_MS, 20, NOW_MS + 2 * HOUR)],
+      [codexSecondary(99, NOW_MS + 24 * HOUR, 20, NOW_MS + 2 * HOUR)],
+      NOW,
+    );
+    expect(result).not.toBeNull();
+    expect(result!.usableWeekly).toBe(1);
+  });
+
+  it("does not qualify at 0.9 usable", () => {
+    const result = computeUseFirst(
+      [codexSecondary(99.1, NOW_MS + 24 * HOUR, 20, NOW_MS + 2 * HOUR)],
+      NOW,
+    );
+    expect(result).toBeNull();
+  });
+
+  it("qualifies with reset far in the future (no 72h horizon)", () => {
+    const result = computeUseFirst(
+      [codexSecondary(50, NOW_MS + 200 * HOUR, 20, NOW_MS + 2 * HOUR)],
       NOW,
     );
     expect(result).not.toBeNull();
   });
 
-  it("does not qualify at 72h + 1ms", () => {
+  it("qualifies with no reset time at all", () => {
     const result = computeUseFirst(
-      [codexSecondary(50, NOW_MS + USE_FIRST_MAX_RESET_HORIZON_MS + 1, 20, NOW_MS + 2 * HOUR)],
+      [codexSecondary(50, null, 20, NOW_MS + 2 * HOUR)],
       NOW,
     );
-    expect(result).toBeNull();
+    expect(result).not.toBeNull();
+    expect(result!.weeklyResetAt).toBeNull();
   });
 
   it("does not qualify when reset is in the past", () => {
@@ -270,186 +280,12 @@ describe("computeUseFirst — 72h horizon boundary", () => {
   });
 });
 
-describe("computeUseFirst — 15% usable threshold", () => {
-  it("qualifies at exactly 15 usable", () => {
-    const result = computeUseFirst(
-      [codexSecondary(85, NOW_MS + 24 * HOUR, 20, NOW_MS + 2 * HOUR)],
-      NOW,
-    );
-    expect(result).not.toBeNull();
-    expect(result!.usableWeekly).toBe(USE_FIRST_MIN_USABLE_WEEKLY);
-  });
-
-  it("does not qualify at 14.9 usable", () => {
-    const result = computeUseFirst(
-      [codexSecondary(85.1, NOW_MS + 24 * HOUR, 20, NOW_MS + 2 * HOUR)],
-      NOW,
-    );
-    expect(result).toBeNull();
-  });
-});
-
-describe("computeUseFirst — sticky eligibility", () => {
-  it("stays eligible below 15 down to 1 after qualifying", () => {
-    // First computation: qualifies at 20 usable (80% used).
-    const first = computeUseFirst(
-      [codexSecondary(80, NOW_MS + 24 * HOUR, 20, NOW_MS + 2 * HOUR)],
-      NOW,
-    );
-    expect(first).not.toBeNull();
-
-    // Second computation at a later time: usable dropped to 10 (90% used),
-    // below the 15 threshold but above the sticky floor of 1.
-    const laterNow = new Date(NOW_MS + 1 * HOUR);
-    const second = computeUseFirst(
-      [codexSecondary(90, NOW_MS + 24 * HOUR, 20, NOW_MS + 2 * HOUR)],
-      laterNow,
-    );
-    expect(second).not.toBeNull();
-    expect(second!.accountId).toBe("openai-codex:secondary");
-    expect(second!.usableWeekly).toBe(10);
-  });
-
-  it("loses eligibility when usable drops below 1", () => {
-    // First: qualifies at 20 usable.
-    computeUseFirst(
-      [codexSecondary(80, NOW_MS + 24 * HOUR, 20, NOW_MS + 2 * HOUR)],
-      NOW,
-    );
-
-    // Second: usable = 0.5 (99.5% used), below the sticky floor.
-    const laterNow = new Date(NOW_MS + 1 * HOUR);
-    const second = computeUseFirst(
-      [codexSecondary(99.5, NOW_MS + 24 * HOUR, 20, NOW_MS + 2 * HOUR)],
-      laterNow,
-    );
-    expect(second).toBeNull();
-  });
-
-  it("sticky eligibility ends at exactly 1 usable", () => {
-    computeUseFirst(
-      [codexSecondary(80, NOW_MS + 24 * HOUR, 20, NOW_MS + 2 * HOUR)],
-      NOW,
-    );
-
-    // usable = 1.0 (99% used) → still eligible (>= 1).
-    const laterNow = new Date(NOW_MS + 1 * HOUR);
-    const second = computeUseFirst(
-      [codexSecondary(99, NOW_MS + 24 * HOUR, 20, NOW_MS + 2 * HOUR)],
-      laterNow,
-    );
-    expect(second).not.toBeNull();
-    expect(second!.usableWeekly).toBe(1);
-  });
-
-  it("loses eligibility at 0.9 usable", () => {
-    computeUseFirst(
-      [codexSecondary(80, NOW_MS + 24 * HOUR, 20, NOW_MS + 2 * HOUR)],
-      NOW,
-    );
-
-    const laterNow = new Date(NOW_MS + 1 * HOUR);
-    const second = computeUseFirst(
-      [codexSecondary(99.1, NOW_MS + 24 * HOUR, 20, NOW_MS + 2 * HOUR)],
-      laterNow,
-    );
-    expect(second).toBeNull();
-  });
-
-  it("a new weekly window clears sticky eligibility", () => {
-    // Qualify on window A (reset at T+24h).
-    computeUseFirst(
-      [codexSecondary(80, NOW_MS + 24 * HOUR, 20, NOW_MS + 2 * HOUR)],
-      NOW,
-    );
-
-    // New window B (reset at T+48h, more than 5 min from A). Even with
-    // usable >= 15, the sticky memory is for window A, not B. But fresh
-    // qualification should still apply since usable >= 15 and within 72h.
-    const laterNow = new Date(NOW_MS + 1 * HOUR);
-    const second = computeUseFirst(
-      [codexSecondary(80, NOW_MS + 48 * HOUR, 20, NOW_MS + 2 * HOUR)],
-      laterNow,
-    );
-    // Fresh qualification: 48h - 1h = 47h away, within 72h, usable 20 >= 15.
-    expect(second).not.toBeNull();
-  });
-
-  it("sticky does not apply to a different window beyond 5min tolerance", () => {
-    // Qualify on window A (reset at T+24h).
-    computeUseFirst(
-      [codexSecondary(80, NOW_MS + 24 * HOUR, 20, NOW_MS + 2 * HOUR)],
-      NOW,
-    );
-
-    // Window B reset is 10 min later — beyond the 5min same-window
-    // tolerance. With usable at 10 (below 15), fresh qualification fails
-    // and sticky should not apply.
-    const laterNow = new Date(NOW_MS + 1 * HOUR);
-    const second = computeUseFirst(
-      [
-        codexSecondary(
-          90,
-          NOW_MS + 24 * HOUR + USE_FIRST_SAME_WINDOW_TOLERANCE_MS + 60_000,
-          20,
-          NOW_MS + 2 * HOUR,
-        ),
-      ],
-      laterNow,
-    );
-    expect(second).toBeNull();
-  });
-
-  it("sticky applies within 5min reset tolerance", () => {
-    // Qualify on window A (reset at T+24h).
-    computeUseFirst(
-      [codexSecondary(80, NOW_MS + 24 * HOUR, 20, NOW_MS + 2 * HOUR)],
-      NOW,
-    );
-
-    // Window A' reset is 4 min later — within the 5min tolerance. With
-    // usable at 10 (below 15), sticky should keep it eligible.
-    const laterNow = new Date(NOW_MS + 1 * HOUR);
-    const second = computeUseFirst(
-      [
-        codexSecondary(
-          90,
-          NOW_MS + 24 * HOUR + 4 * MIN,
-          20,
-          NOW_MS + 2 * HOUR,
-        ),
-      ],
-      laterNow,
-    );
-    expect(second).not.toBeNull();
-    expect(second!.usableWeekly).toBe(10);
-  });
-
-  it("drops sticky entries whose reset has passed", () => {
-    // Qualify on a window that resets soon.
-    computeUseFirst(
-      [codexSecondary(80, NOW_MS + 1 * HOUR, 20, NOW_MS + 2 * HOUR)],
-      NOW,
-    );
-
-    // Move past the reset. The entry should be pruned.
-    const laterNow = new Date(NOW_MS + 2 * HOUR);
-    const second = computeUseFirst(
-      [codexSecondary(50, NOW_MS + 48 * HOUR, 20, NOW_MS + 3 * HOUR)],
-      laterNow,
-    );
-    // Fresh qualification on the new window (48h - 2h = 46h away, usable 50).
-    expect(second).not.toBeNull();
-  });
-});
-
 describe("computeUseFirst — 5-hour availability", () => {
   it("is available when 5-hour usable >= 1", () => {
     const result = computeUseFirst(
       [codexSecondary(50, NOW_MS + 24 * HOUR, 98, NOW_MS + 2 * HOUR)],
       NOW,
     );
-    // 5h usable = 100 - 98 - 0 = 2 >= 1 → available.
     expect(result).not.toBeNull();
   });
 
@@ -458,7 +294,6 @@ describe("computeUseFirst — 5-hour availability", () => {
       [codexSecondary(50, NOW_MS + 24 * HOUR, 100, NOW_MS + 2 * HOUR)],
       NOW,
     );
-    // 5h usable = 0 < 1, reset in future → paused.
     expect(result).toBeNull();
   });
 
@@ -467,7 +302,6 @@ describe("computeUseFirst — 5-hour availability", () => {
       [codexSecondary(50, NOW_MS + 24 * HOUR, 100, NOW_MS - 1000)],
       NOW,
     );
-    // 5h usable = 0 < 1 but reset passed → available.
     expect(result).not.toBeNull();
   });
 
@@ -488,7 +322,7 @@ describe("computeUseFirst — 5-hour availability", () => {
       [
         usage("claude-code", [
           limit("7-day", 50, iso(NOW_MS + 24 * HOUR)),
-          { label: "5-hour", usedPercent: 0 }, // not started: 0%, no reset
+          { label: "5-hour", usedPercent: 0 },
         ], { claudeLive: freshClaudeLive() }),
       ],
       NOW,
@@ -501,7 +335,7 @@ describe("computeUseFirst — 5-hour availability", () => {
       [
         usage("openai-codex:secondary", [
           limit("Weekly", 50, iso(NOW_MS + 24 * HOUR)),
-          { label: "5-hour", usedPercent: 100 }, // exhausted, no reset
+          { label: "5-hour", usedPercent: 100 },
         ]),
       ],
       NOW,
@@ -510,14 +344,12 @@ describe("computeUseFirst — 5-hour availability", () => {
   });
 
   it("5-hour pause and return: exhausted then reset passes", () => {
-    // First: 5h exhausted, reset in future → paused.
     const first = computeUseFirst(
       [codexSecondary(50, NOW_MS + 24 * HOUR, 100, NOW_MS + 1 * HOUR)],
       NOW,
     );
     expect(first).toBeNull();
 
-    // Second: time passes, 5h reset has passed → available again.
     const laterNow = new Date(NOW_MS + 2 * HOUR);
     const second = computeUseFirst(
       [codexSecondary(50, NOW_MS + 24 * HOUR, 100, NOW_MS + 1 * HOUR)],
@@ -525,17 +357,41 @@ describe("computeUseFirst — 5-hour availability", () => {
     );
     expect(second).not.toBeNull();
   });
-});
 
-describe("computeUseFirst — freshness exclusions", () => {
-  it("excludes error accounts", () => {
+  it("5-hour pause hop: exhausted winner pauses, next pool wins, then returns", () => {
+    const usages = [
+      codexSecondary(50, NOW_MS + 24 * HOUR, 100, NOW_MS + 1 * HOUR),
+      claude(50, NOW_MS + 48 * HOUR, 20, NOW_MS + 2 * HOUR),
+    ];
+
+    const first = computeUseFirst(usages, NOW);
+    expect(first).not.toBeNull();
+    expect(first!.accountId).toBe("claude-code");
+
+    const laterNow = new Date(NOW_MS + 2 * HOUR);
+    const second = computeUseFirst(usages, laterNow);
+    expect(second).not.toBeNull();
+    expect(second!.accountId).toBe("openai-codex:secondary");
+  });
+
+  it("everything 5-hour-exhausted gives null", () => {
     const result = computeUseFirst(
-      [codexSecondary(50, NOW_MS + 24 * HOUR, 20, NOW_MS + 2 * HOUR, { health: "error" })],
+      [
+        codexMain(50, NOW_MS + 24 * HOUR, 100, NOW_MS + 2 * HOUR),
+        codexSecondary(50, NOW_MS + 24 * HOUR, 100, NOW_MS + 2 * HOUR),
+        claude(50, NOW_MS + 24 * HOUR, 100, NOW_MS + 2 * HOUR),
+        antigravity(
+          50, NOW_MS + 24 * HOUR, 100, NOW_MS + 2 * HOUR,
+          50, NOW_MS + 24 * HOUR, 100, NOW_MS + 2 * HOUR,
+        ),
+      ],
       NOW,
     );
     expect(result).toBeNull();
   });
+});
 
+describe("computeUseFirst — exclusions (only monitoringPaused and unavailable)", () => {
   it("excludes unavailable accounts", () => {
     const result = computeUseFirst(
       [codexSecondary(50, NOW_MS + 24 * HOUR, 20, NOW_MS + 2 * HOUR, { health: "unavailable" })],
@@ -552,80 +408,6 @@ describe("computeUseFirst — freshness exclusions", () => {
     expect(result).toBeNull();
   });
 
-  it("excludes stale accounts", () => {
-    const result = computeUseFirst(
-      [codexSecondary(50, NOW_MS + 24 * HOUR, 20, NOW_MS + 2 * HOUR, { health: "stale" })],
-      NOW,
-    );
-    expect(result).toBeNull();
-  });
-
-  it("excludes accounts with stale dataFreshness", () => {
-    const result = computeUseFirst(
-      [codexSecondary(50, NOW_MS + 24 * HOUR, 20, NOW_MS + 2 * HOUR, { dataFreshness: "stale" })],
-      NOW,
-    );
-    expect(result).toBeNull();
-  });
-
-  it("excludes accounts with an error message", () => {
-    const result = computeUseFirst(
-      [codexSecondary(50, NOW_MS + 24 * HOUR, 20, NOW_MS + 2 * HOUR, { error: "Refresh failed" })],
-      NOW,
-    );
-    expect(result).toBeNull();
-  });
-
-  it("excludes Claude when freshness is last-known", () => {
-    const result = computeUseFirst(
-      [
-        claude(50, NOW_MS + 24 * HOUR, 20, NOW_MS + 2 * HOUR, {
-          claudeLive: {
-            state: "backoff",
-            source: "server",
-            observedAt: iso(NOW_MS - 60 * MIN), // 60 min ago → last-known
-          },
-        }),
-      ],
-      NOW,
-    );
-    expect(result).toBeNull();
-  });
-
-  it("includes Claude when freshness is recent", () => {
-    const result = computeUseFirst(
-      [
-        claude(50, NOW_MS + 24 * HOUR, 20, NOW_MS + 2 * HOUR, {
-          claudeLive: {
-            state: "ok",
-            source: "server",
-            observedAt: iso(NOW_MS - 10 * MIN), // 10 min ago → recent
-            nextCheckAt: iso(NOW_MS + 5 * MIN),
-          },
-        }),
-      ],
-      NOW,
-    );
-    expect(result).not.toBeNull();
-  });
-
-  it("includes Claude when freshness is live", () => {
-    const result = computeUseFirst(
-      [
-        claude(50, NOW_MS + 24 * HOUR, 20, NOW_MS + 2 * HOUR, {
-          claudeLive: {
-            state: "ok",
-            source: "server",
-            observedAt: iso(NOW_MS - 2 * MIN), // 2 min ago → live
-            nextCheckAt: iso(NOW_MS + 4 * MIN),
-          },
-        }),
-      ],
-      NOW,
-    );
-    expect(result).not.toBeNull();
-  });
-
   it("excludes pools with non-finite usedPercent", () => {
     const result = computeUseFirst(
       [
@@ -639,7 +421,10 @@ describe("computeUseFirst — freshness exclusions", () => {
     expect(result).toBeNull();
   });
 
-  it("excludes pools with unparseable resetAt", () => {
+  it("unparseable resetAt yields weeklyResetAt null (no 'before it resets' text without a real reset)", () => {
+    // An unparseable resetAt is treated as "no reset time": the pool is
+    // still a candidate (usable >= 1) but weeklyResetAt must be null so the
+    // card note never says "before it resets" for a non-existent reset.
     const result = computeUseFirst(
       [
         usage("openai-codex:secondary", [
@@ -649,24 +434,197 @@ describe("computeUseFirst — freshness exclusions", () => {
       ],
       NOW,
     );
-    expect(result).toBeNull();
+    expect(result).not.toBeNull();
+    expect(result!.weeklyResetAt).toBeNull();
   });
+});
 
-  it("excludes pools with missing resetAt", () => {
+describe("computeUseFirst — Tier 2: error, cooldown, usage.error, stale", () => {
+  it("health error with retained limits wins when nothing fresher exists", () => {
     const result = computeUseFirst(
       [
-        usage("openai-codex:secondary", [
-          { label: "Weekly", usedPercent: 50 },
-          limit("5-hour", 20, iso(NOW_MS + 2 * HOUR)),
-        ]),
+        codexSecondary(50, NOW_MS + 24 * HOUR, 20, NOW_MS + 2 * HOUR, {
+          health: "error",
+          error: "Refresh failed: network",
+        }),
+      ],
+      NOW,
+    );
+    expect(result).not.toBeNull();
+    expect(result!.accountId).toBe("openai-codex:secondary");
+  });
+
+  it("health cooldown with retained limits wins when nothing fresher exists", () => {
+    const result = computeUseFirst(
+      [
+        codexSecondary(50, NOW_MS + 24 * HOUR, 20, NOW_MS + 2 * HOUR, {
+          health: "cooldown",
+        }),
+      ],
+      NOW,
+    );
+    expect(result).not.toBeNull();
+    expect(result!.accountId).toBe("openai-codex:secondary");
+  });
+
+  it("usage.error with retained limits wins when nothing fresher exists", () => {
+    const result = computeUseFirst(
+      [
+        codexSecondary(50, NOW_MS + 24 * HOUR, 20, NOW_MS + 2 * HOUR, {
+          error: "Refresh failed: sign-in expired",
+        }),
+      ],
+      NOW,
+    );
+    expect(result).not.toBeNull();
+    expect(result!.accountId).toBe("openai-codex:secondary");
+  });
+
+  it("health error without limits gives null (drops out naturally)", () => {
+    const result = computeUseFirst(
+      [
+        usage("openai-codex:secondary", [], {
+          health: "error",
+          error: "Refresh failed",
+        }),
       ],
       NOW,
     );
     expect(result).toBeNull();
   });
+
+  it("health cooldown without limits gives null (drops out naturally)", () => {
+    const result = computeUseFirst(
+      [
+        usage("openai-codex:secondary", [], {
+          health: "cooldown",
+        }),
+      ],
+      NOW,
+    );
+    expect(result).toBeNull();
+  });
+
+  it("Tier 0 (fresh) beats Tier 2 (error with retained limits)", () => {
+    const result = computeUseFirst(
+      [
+        codexSecondary(30, NOW_MS + 12 * HOUR, 20, NOW_MS + 2 * HOUR, {
+          health: "error",
+          error: "Refresh failed",
+        }),
+        codexMain(50, NOW_MS + 48 * HOUR, 20, NOW_MS + 2 * HOUR),
+      ],
+      NOW,
+    );
+    expect(result).not.toBeNull();
+    expect(result!.accountId).toBe("openai-codex");
+  });
+
+  it("Tier 0 (fresh) beats Tier 2 (cooldown with retained limits)", () => {
+    const result = computeUseFirst(
+      [
+        codexSecondary(30, NOW_MS + 12 * HOUR, 20, NOW_MS + 2 * HOUR, {
+          health: "cooldown",
+        }),
+        codexMain(50, NOW_MS + 48 * HOUR, 20, NOW_MS + 2 * HOUR),
+      ],
+      NOW,
+    );
+    expect(result).not.toBeNull();
+    expect(result!.accountId).toBe("openai-codex");
+  });
+
+  it("Tier 2 (stale) wins when no fresh candidate exists", () => {
+    const result = computeUseFirst(
+      [
+        codexSecondary(30, NOW_MS + 12 * HOUR, 20, NOW_MS + 2 * HOUR, {
+          health: "stale",
+        }),
+      ],
+      NOW,
+    );
+    expect(result).not.toBeNull();
+    expect(result!.accountId).toBe("openai-codex:secondary");
+  });
+
+  it("Tier 0 (fresh) beats Tier 2 (stale)", () => {
+    const result = computeUseFirst(
+      [
+        codexSecondary(30, NOW_MS + 12 * HOUR, 20, NOW_MS + 2 * HOUR, {
+          health: "stale",
+        }),
+        codexMain(50, NOW_MS + 48 * HOUR, 20, NOW_MS + 2 * HOUR),
+      ],
+      NOW,
+    );
+    expect(result).not.toBeNull();
+    expect(result!.accountId).toBe("openai-codex");
+  });
+
+  it("stale wins only when no fresh candidate exists", () => {
+    const result = computeUseFirst(
+      [
+        codexSecondary(30, NOW_MS + 12 * HOUR, 20, NOW_MS + 2 * HOUR, {
+          health: "stale",
+        }),
+        claude(90, NOW_MS + 48 * HOUR, 20, NOW_MS + 2 * HOUR),
+      ],
+      NOW,
+    );
+    expect(result).not.toBeNull();
+    expect(result!.accountId).toBe("claude-code");
+  });
 });
 
-describe("computeUseFirst — winner selection", () => {
+describe("computeUseFirst — Tier 1: Antigravity Claude pool demotion", () => {
+  it("Tier 1: Antigravity Claude pool demoted when Gemini Weekly usable < 1", () => {
+    const result = computeUseFirst(
+      [
+        antigravity(
+          100, NOW_MS + 24 * HOUR, 20, NOW_MS + 2 * HOUR,
+          50, NOW_MS + 12 * HOUR, 20, NOW_MS + 3 * HOUR,
+        ),
+        codexSecondary(50, NOW_MS + 48 * HOUR, 20, NOW_MS + 2 * HOUR),
+      ],
+      NOW,
+    );
+    expect(result).not.toBeNull();
+    expect(result!.accountId).toBe("openai-codex:secondary");
+  });
+
+  it("Tier 1: Antigravity Claude pool still wins when it is the last one", () => {
+    const result = computeUseFirst(
+      [
+        antigravity(
+          100, NOW_MS + 24 * HOUR, 20, NOW_MS + 2 * HOUR,
+          50, NOW_MS + 12 * HOUR, 20, NOW_MS + 3 * HOUR,
+        ),
+      ],
+      NOW,
+    );
+    expect(result).not.toBeNull();
+    expect(result!.accountId).toBe("antigravity");
+    expect(result!.poolKey).toBe("antigravity:claude");
+    expect(result!.familyName).toBe("Claude");
+  });
+
+  it("Tier 1 demotion does not apply when Gemini Weekly has usable >= 1", () => {
+    const result = computeUseFirst(
+      [
+        antigravity(
+          50, NOW_MS + 48 * HOUR, 20, NOW_MS + 2 * HOUR,
+          50, NOW_MS + 12 * HOUR, 20, NOW_MS + 3 * HOUR,
+        ),
+        codexSecondary(50, NOW_MS + 24 * HOUR, 20, NOW_MS + 2 * HOUR),
+      ],
+      NOW,
+    );
+    expect(result).not.toBeNull();
+    expect(result!.poolKey).toBe("antigravity:claude");
+  });
+});
+
+describe("computeUseFirst — winner selection (fixed order tie-break)", () => {
   it("picks the earliest weekly reset", () => {
     const result = computeUseFirst(
       [
@@ -679,7 +637,32 @@ describe("computeUseFirst — winner selection", () => {
     expect(result!.accountId).toBe("claude-code");
   });
 
-  it("tie within 10min: larger usable wins", () => {
+  it("no reset time sorts last", () => {
+    const result = computeUseFirst(
+      [
+        codexSecondary(50, null, 20, NOW_MS + 2 * HOUR),
+        claude(50, NOW_MS + 48 * HOUR, 20, NOW_MS + 2 * HOUR),
+      ],
+      NOW,
+    );
+    expect(result).not.toBeNull();
+    expect(result!.accountId).toBe("claude-code");
+  });
+
+  it("both without reset time: fixed account order wins (secondary before claude)", () => {
+    const result = computeUseFirst(
+      [
+        claude(50, null, 20, NOW_MS + 2 * HOUR),
+        codexSecondary(50, null, 20, NOW_MS + 2 * HOUR),
+      ],
+      NOW,
+    );
+    expect(result).not.toBeNull();
+    // Fixed order: secondary (0) before claude (1).
+    expect(result!.accountId).toBe("openai-codex:secondary");
+  });
+
+  it("tie within 10min: fixed order — secondary beats claude regardless of usable", () => {
     const result = computeUseFirst(
       [
         // Secondary: reset at T+24h, usable 30 (70% used).
@@ -690,16 +673,16 @@ describe("computeUseFirst — winner selection", () => {
       NOW,
     );
     expect(result).not.toBeNull();
-    expect(result!.accountId).toBe("claude-code");
-    expect(result!.usableWeekly).toBe(50);
+    // Fixed order: secondary (0) beats claude (1), regardless of usable.
+    expect(result!.accountId).toBe("openai-codex:secondary");
   });
 
-  it("tie within 10min and equal usable: fixed account order wins", () => {
+  it("tie within 10min: fixed order — secondary beats main (main is LAST)", () => {
+    // The two GPT accounts really reset ~8 min apart. The subaccount must
+    // burn first because the owner keeps a reserve on the main one.
     const result = computeUseFirst(
       [
-        // Claude has accountOrder 2, secondary has accountOrder 1.
-        // Secondary wins on order when usable is equal.
-        claude(50, NOW_MS + 24 * HOUR + 5 * MIN, 20, NOW_MS + 2 * HOUR),
+        codexMain(50, NOW_MS + 24 * HOUR + 8 * MIN, 20, NOW_MS + 2 * HOUR),
         codexSecondary(50, NOW_MS + 24 * HOUR, 20, NOW_MS + 2 * HOUR),
       ],
       NOW,
@@ -708,44 +691,115 @@ describe("computeUseFirst — winner selection", () => {
     expect(result!.accountId).toBe("openai-codex:secondary");
   });
 
-  it("resets beyond 10min apart: earliest wins regardless of usable", () => {
+  it("tie within 10min: fixed order — claude beats antigravity Gemini", () => {
     const result = computeUseFirst(
       [
-        // Secondary: earlier reset but lower usable.
-        codexSecondary(80, NOW_MS + 24 * HOUR, 20, NOW_MS + 2 * HOUR),
-        // Claude: later reset (beyond 10min) but higher usable.
-        claude(30, NOW_MS + 24 * HOUR + 11 * MIN, 20, NOW_MS + 2 * HOUR),
+        antigravity(
+          50, NOW_MS + 24 * HOUR + 5 * MIN, 20, NOW_MS + 2 * HOUR,
+          90, NOW_MS + 48 * HOUR, 20, NOW_MS + 3 * HOUR,
+        ),
+        claude(50, NOW_MS + 24 * HOUR, 20, NOW_MS + 2 * HOUR),
       ],
       NOW,
     );
-    expect(result).not.toBeNull();
-    expect(result!.accountId).toBe("openai-codex:secondary");
-  });
-
-  it("exactly 10min apart is within tie tolerance", () => {
-    const result = computeUseFirst(
-      [
-        codexSecondary(70, NOW_MS + 24 * HOUR, 20, NOW_MS + 2 * HOUR),
-        claude(50, NOW_MS + 24 * HOUR + USE_FIRST_TIE_TOLERANCE_MS, 20, NOW_MS + 2 * HOUR),
-      ],
-      NOW,
-    );
-    // Within tolerance: larger usable (Claude 50 > secondary 30) wins.
     expect(result).not.toBeNull();
     expect(result!.accountId).toBe("claude-code");
+  });
+
+  it("tie within 10min: fixed order — antigravity Gemini beats antigravity Claude", () => {
+    const result = computeUseFirst(
+      [
+        antigravity(
+          50, NOW_MS + 24 * HOUR, 20, NOW_MS + 2 * HOUR,
+          50, NOW_MS + 24 * HOUR + 5 * MIN, 20, NOW_MS + 3 * HOUR,
+        ),
+      ],
+      NOW,
+    );
+    expect(result).not.toBeNull();
+    expect(result!.poolKey).toBe("antigravity:gemini");
+  });
+
+  it("resets beyond 10min apart: earliest wins regardless of fixed order", () => {
+    const result = computeUseFirst(
+      [
+        // Main has earlier reset but is LAST in fixed order.
+        codexMain(50, NOW_MS + 24 * HOUR, 20, NOW_MS + 2 * HOUR),
+        codexSecondary(50, NOW_MS + 24 * HOUR + 11 * MIN, 20, NOW_MS + 2 * HOUR),
+      ],
+      NOW,
+    );
+    expect(result).not.toBeNull();
+    // Beyond 10min: earliest reset (main) wins despite being last in order.
+    expect(result!.accountId).toBe("openai-codex");
+  });
+
+  it("exactly 10min apart is within tie tolerance: fixed order decides", () => {
+    const result = computeUseFirst(
+      [
+        codexMain(50, NOW_MS + 24 * HOUR, 20, NOW_MS + 2 * HOUR),
+        codexSecondary(50, NOW_MS + 24 * HOUR + USE_FIRST_TIE_TOLERANCE_MS, 20, NOW_MS + 2 * HOUR),
+      ],
+      NOW,
+    );
+    // Within tolerance: fixed order — secondary (0) beats main (4).
+    expect(result).not.toBeNull();
+    expect(result!.accountId).toBe("openai-codex:secondary");
   });
 
   it("just beyond 10min: earliest reset wins", () => {
     const result = computeUseFirst(
       [
-        codexSecondary(70, NOW_MS + 24 * HOUR, 20, NOW_MS + 2 * HOUR),
-        claude(50, NOW_MS + 24 * HOUR + USE_FIRST_TIE_TOLERANCE_MS + 1, 20, NOW_MS + 2 * HOUR),
+        codexMain(50, NOW_MS + 24 * HOUR, 20, NOW_MS + 2 * HOUR),
+        codexSecondary(50, NOW_MS + 24 * HOUR + USE_FIRST_TIE_TOLERANCE_MS + 1, 20, NOW_MS + 2 * HOUR),
       ],
       NOW,
     );
-    // Beyond tolerance: earliest reset (secondary) wins.
     expect(result).not.toBeNull();
-    expect(result!.accountId).toBe("openai-codex:secondary");
+    expect(result!.accountId).toBe("openai-codex");
+  });
+
+  it("tie does not flap while the winner burns (fixed order is stable)", () => {
+    // Secondary and main tied within 10min. Secondary wins on fixed order.
+    // As secondary burns, it still wins — the fixed order never changes.
+    const step1 = computeUseFirst(
+      [
+        codexSecondary(70, NOW_MS + 24 * HOUR, 20, NOW_MS + 2 * HOUR),
+        codexMain(50, NOW_MS + 24 * HOUR + 5 * MIN, 20, NOW_MS + 2 * HOUR),
+      ],
+      NOW,
+    );
+    expect(step1!.accountId).toBe("openai-codex:secondary");
+
+    // Secondary burns to 90% used. Still wins on fixed order.
+    const step2 = computeUseFirst(
+      [
+        codexSecondary(90, NOW_MS + 24 * HOUR, 20, NOW_MS + 2 * HOUR),
+        codexMain(50, NOW_MS + 24 * HOUR + 5 * MIN, 20, NOW_MS + 2 * HOUR),
+      ],
+      NOW,
+    );
+    expect(step2!.accountId).toBe("openai-codex:secondary");
+
+    // Secondary burns to 99% used (usable 1). Still wins.
+    const step3 = computeUseFirst(
+      [
+        codexSecondary(99, NOW_MS + 24 * HOUR, 20, NOW_MS + 2 * HOUR),
+        codexMain(50, NOW_MS + 24 * HOUR + 5 * MIN, 20, NOW_MS + 2 * HOUR),
+      ],
+      NOW,
+    );
+    expect(step3!.accountId).toBe("openai-codex:secondary");
+
+    // Secondary exhausted (usable 0). Now main wins.
+    const step4 = computeUseFirst(
+      [
+        codexSecondary(100, NOW_MS + 24 * HOUR, 20, NOW_MS + 2 * HOUR),
+        codexMain(50, NOW_MS + 24 * HOUR + 5 * MIN, 20, NOW_MS + 2 * HOUR),
+      ],
+      NOW,
+    );
+    expect(step4!.accountId).toBe("openai-codex");
   });
 
   it("antigravity gemini pool can win", () => {
@@ -764,128 +818,231 @@ describe("computeUseFirst — winner selection", () => {
     expect(result!.familyName).toBe("Gemini");
   });
 
-  it("antigravity claude pool can win", () => {
-    const result = computeUseFirst(
-      [
-        antigravity(
-          60, NOW_MS + 48 * HOUR, 20, NOW_MS + 2 * HOUR,
-          50, NOW_MS + 24 * HOUR, 20, NOW_MS + 3 * HOUR,
-        ),
-      ],
-      NOW,
-    );
-    expect(result).not.toBeNull();
-    expect(result!.accountId).toBe("antigravity");
-    expect(result!.poolKey).toBe("antigravity:claude");
-    expect(result!.familyName).toBe("Claude");
-  });
-
   it("antigravity gemini 5h exhausted pauses only gemini pool", () => {
     const result = computeUseFirst(
       [
         antigravity(
-          50, NOW_MS + 24 * HOUR, 100, NOW_MS + 2 * HOUR, // gemini 5h exhausted
-          50, NOW_MS + 48 * HOUR, 20, NOW_MS + 3 * HOUR,  // claude family fine
+          50, NOW_MS + 24 * HOUR, 100, NOW_MS + 2 * HOUR,
+          50, NOW_MS + 48 * HOUR, 20, NOW_MS + 3 * HOUR,
         ),
       ],
       NOW,
     );
-    // Gemini pool is paused (5h exhausted), Claude pool wins.
     expect(result).not.toBeNull();
     expect(result!.poolKey).toBe("antigravity:claude");
   });
 
-  it("returns null when no pool qualifies (normal state)", () => {
+  it("three pools at 0, 8, 16 min: transitive two-pass with fixed order", () => {
+    // A (secondary) at 0min, B (claude) at 8min, C (gemini) at 16min.
+    // Earliest is A. Tied set = {A, B} (within 10min of A).
+    // C is at 16min > 10min from A, excluded from tie.
+    // Among {A, B}: fixed order — secondary (0) beats claude (1) → A wins.
     const result = computeUseFirst(
       [
-        codexSecondary(95, NOW_MS + 24 * HOUR, 20, NOW_MS + 2 * HOUR), // usable 5 < 15
-        claude(98, NOW_MS + 24 * HOUR, 20, NOW_MS + 2 * HOUR), // usable 2 < 15
+        codexSecondary(80, NOW_MS + 24 * HOUR, 20, NOW_MS + 2 * HOUR),
+        claude(50, NOW_MS + 24 * HOUR + 8 * MIN, 20, NOW_MS + 2 * HOUR),
+        antigravity(
+          90, NOW_MS + 24 * HOUR + 16 * MIN, 20, NOW_MS + 2 * HOUR,
+          90, NOW_MS + 48 * HOUR, 20, NOW_MS + 3 * HOUR,
+        ),
       ],
       NOW,
     );
+    expect(result).not.toBeNull();
+    expect(result!.accountId).toBe("openai-codex:secondary");
+  });
+});
+
+describe("computeUseFirst — resetsSoonest", () => {
+  it("true when winner has the earliest reset among all usable pools", () => {
+    const result = computeUseFirst(
+      [
+        codexSecondary(50, NOW_MS + 24 * HOUR, 20, NOW_MS + 2 * HOUR),
+        claude(50, NOW_MS + 48 * HOUR, 20, NOW_MS + 2 * HOUR),
+      ],
+      NOW,
+    );
+    expect(result).not.toBeNull();
+    expect(result!.resetsSoonest).toBe(true);
+  });
+
+  it("false when another usable pool has an earlier reset", () => {
+    const result = computeUseFirst(
+      [
+        codexSecondary(30, NOW_MS + 12 * HOUR, 20, NOW_MS + 2 * HOUR, {
+          health: "stale",
+        }),
+        codexMain(50, NOW_MS + 48 * HOUR, 20, NOW_MS + 2 * HOUR),
+      ],
+      NOW,
+    );
+    expect(result).not.toBeNull();
+    expect(result!.accountId).toBe("openai-codex");
+    expect(result!.resetsSoonest).toBe(false);
+  });
+
+  it("true when winner's reset is within 10min of the earliest usable reset", () => {
+    const result = computeUseFirst(
+      [
+        codexSecondary(50, NOW_MS + 24 * HOUR, 20, NOW_MS + 2 * HOUR),
+        claude(50, NOW_MS + 24 * HOUR + 5 * MIN, 20, NOW_MS + 2 * HOUR),
+      ],
+      NOW,
+    );
+    expect(result).not.toBeNull();
+    expect(result!.resetsSoonest).toBe(true);
+  });
+
+  it("false when winner has no reset time", () => {
+    const result = computeUseFirst(
+      [codexSecondary(50, null, 20, NOW_MS + 2 * HOUR)],
+      NOW,
+    );
+    expect(result).not.toBeNull();
+    expect(result!.resetsSoonest).toBe(false);
+  });
+
+  it("includes 5-hour-paused pools in the resetsSoonest comparison", () => {
+    const result = computeUseFirst(
+      [
+        codexSecondary(50, NOW_MS + 12 * HOUR, 100, NOW_MS + 2 * HOUR),
+        claude(50, NOW_MS + 48 * HOUR, 20, NOW_MS + 2 * HOUR),
+      ],
+      NOW,
+    );
+    expect(result).not.toBeNull();
+    expect(result!.accountId).toBe("claude-code");
+    expect(result!.resetsSoonest).toBe(false);
+  });
+});
+
+describe("computeUseFirst — owner's real snapshot burn order", () => {
+  it("burns in order: claude-code, secondary, main, antigravity Claude, then null", () => {
+    // Mirrors the owner's real data as of 2026-12-26 01:00 Europe/Warsaw:
+    // - main Codex: Weekly 0% used, reset ~144h (8 min after secondary)
+    // - secondary Codex: Weekly 1% used, reset ~144h
+    // - claude-code: 7-day 20% used, reset ~90h
+    // - antigravity Gemini Weekly: 100% used (exhausted)
+    // - antigravity Claude Weekly: 49.97% used, reset ~143h
+    const mainReset = NOW_MS + 144 * HOUR + 8 * MIN;
+    const secondaryReset = NOW_MS + 144 * HOUR;
+    const claudeReset = NOW_MS + 90 * HOUR;
+    const geminiReset = NOW_MS + 24 * HOUR;
+    const agClaudeReset = NOW_MS + 143 * HOUR;
+    const shortReset = NOW_MS + 2 * HOUR;
+
+    const makeUsages = (
+      mainUsed: number,
+      secondaryUsed: number,
+      claudeUsed: number,
+      agClaudeUsed: number,
+    ): ProviderUsage[] => [
+      codexMain(mainUsed, mainReset, 0, shortReset),
+      codexSecondary(secondaryUsed, secondaryReset, 9, shortReset),
+      claude(claudeUsed, claudeReset, 32, shortReset),
+      antigravity(
+        100, geminiReset, 68, shortReset,
+        agClaudeUsed, agClaudeReset, 0, shortReset,
+      ),
+    ];
+
+    // Step 1: claude-code wins (Tier 0, earliest reset ~90h).
+    let result = computeUseFirst(makeUsages(0, 1, 20, 49.97), NOW);
+    expect(result).not.toBeNull();
+    expect(result!.accountId).toBe("claude-code");
+
+    // Step 2: claude burns to 100%. Secondary wins (Tier 0, reset ~144h,
+    // fixed order beats main which resets 8 min later — within 10min tie).
+    result = computeUseFirst(makeUsages(0, 1, 100, 49.97), NOW);
+    expect(result).not.toBeNull();
+    expect(result!.accountId).toBe("openai-codex:secondary");
+
+    // Step 3: secondary burns to 100%. Main wins (Tier 0, only one left).
+    result = computeUseFirst(makeUsages(0, 100, 100, 49.97), NOW);
+    expect(result).not.toBeNull();
+    expect(result!.accountId).toBe("openai-codex");
+
+    // Step 4: main burns to 95% (usable 0 after 5pt reserve).
+    // Antigravity Claude wins (Tier 1 — Gemini Weekly exhausted — but the
+    // only candidate left).
+    result = computeUseFirst(makeUsages(95, 100, 100, 49.97), NOW);
+    expect(result).not.toBeNull();
+    expect(result!.poolKey).toBe("antigravity:claude");
+
+    // Step 5: antigravity Claude burns to 100%. No candidates → null.
+    result = computeUseFirst(makeUsages(95, 100, 100, 100), NOW);
     expect(result).toBeNull();
   });
+});
 
-  it("returns null for empty input", () => {
-    expect(computeUseFirst([], NOW)).toBeNull();
+describe("computeUseFirst — full burn-down sequence (all five pools)", () => {
+  it("flame moves through all five pools until null, main codex stops at 5%", () => {
+    const baseResets = {
+      main: NOW_MS + 24 * HOUR,
+      secondary: NOW_MS + 48 * HOUR,
+      claude: NOW_MS + 72 * HOUR,
+      gemini: NOW_MS + 96 * HOUR,
+      agClaude: NOW_MS + 120 * HOUR,
+    };
+    const shortReset = NOW_MS + 2 * HOUR;
+
+    const makeUsages = (
+      mainUsed: number,
+      secondaryUsed: number,
+      claudeUsed: number,
+      geminiWeeklyUsed: number,
+      agClaudeWeeklyUsed: number,
+    ): ProviderUsage[] => [
+      codexMain(mainUsed, baseResets.main, 20, shortReset),
+      codexSecondary(secondaryUsed, baseResets.secondary, 20, shortReset),
+      claude(claudeUsed, baseResets.claude, 20, shortReset),
+      antigravity(
+        geminiWeeklyUsed, baseResets.gemini, 20, shortReset,
+        agClaudeWeeklyUsed, baseResets.agClaude, 20, shortReset,
+      ),
+    ];
+
+    // Step 1: all fresh at 50% used. Main has earliest reset → main wins.
+    let result = computeUseFirst(makeUsages(50, 50, 50, 50, 50), NOW);
+    expect(result).not.toBeNull();
+    expect(result!.accountId).toBe("openai-codex");
+
+    // Step 2: main burns to 94% used (usable 1). Still the earliest reset.
+    result = computeUseFirst(makeUsages(94, 50, 50, 50, 50), NOW);
+    expect(result).not.toBeNull();
+    expect(result!.accountId).toBe("openai-codex");
+    expect(result!.usableWeekly).toBe(1);
+
+    // Step 3: main hits 95% used (usable 0 after reserve). Not a candidate.
+    // Secondary has the next earliest reset → secondary wins.
+    result = computeUseFirst(makeUsages(95, 50, 50, 50, 50), NOW);
+    expect(result).not.toBeNull();
+    expect(result!.accountId).toBe("openai-codex:secondary");
+
+    // Step 4: secondary burns to 100% (usable 0). Claude wins.
+    result = computeUseFirst(makeUsages(95, 100, 50, 50, 50), NOW);
+    expect(result).not.toBeNull();
+    expect(result!.accountId).toBe("claude-code");
+
+    // Step 5: claude burns to 100%. Gemini wins.
+    result = computeUseFirst(makeUsages(95, 100, 100, 50, 50), NOW);
+    expect(result).not.toBeNull();
+    expect(result!.poolKey).toBe("antigravity:gemini");
+
+    // Step 6: gemini burns to 100%. Antigravity Claude pool is Tier 1
+    // (Gemini Weekly usable < 1) but it's the only candidate left.
+    result = computeUseFirst(makeUsages(95, 100, 100, 100, 50), NOW);
+    expect(result).not.toBeNull();
+    expect(result!.poolKey).toBe("antigravity:claude");
+
+    // Step 7: antigravity claude burns to 100%. No candidates → null.
+    result = computeUseFirst(makeUsages(95, 100, 100, 100, 100), NOW);
+    expect(result).toBeNull();
   });
 });
 
-describe("computeUseFirst — localStorage persistence", () => {
-  it("persists qualification to localStorage", () => {
-    computeUseFirst(
-      [codexSecondary(80, NOW_MS + 24 * HOUR, 20, NOW_MS + 2 * HOUR)],
-      NOW,
-    );
-
-    const raw = localStorage.getItem(USE_FIRST_STORAGE_KEY);
-    expect(raw).not.toBeNull();
-    const parsed = JSON.parse(raw!);
-    expect(parsed.entries).toHaveLength(1);
-    expect(parsed.entries[0].poolKey).toBe("openai-codex:secondary");
-  });
-
-  it("survives corrupt localStorage gracefully", () => {
-    localStorage.setItem(USE_FIRST_STORAGE_KEY, "not json{{{");
-    const result = computeUseFirst(
-      [codexSecondary(50, NOW_MS + 24 * HOUR, 20, NOW_MS + 2 * HOUR)],
-      NOW,
-    );
-    expect(result).not.toBeNull();
-  });
-
-  it("survives wrong-shape localStorage gracefully", () => {
-    localStorage.setItem(USE_FIRST_STORAGE_KEY, JSON.stringify({ foo: "bar" }));
-    const result = computeUseFirst(
-      [codexSecondary(50, NOW_MS + 24 * HOUR, 20, NOW_MS + 2 * HOUR)],
-      NOW,
-    );
-    expect(result).not.toBeNull();
-  });
-
-  it("survives entries with invalid resetAt in localStorage", () => {
-    localStorage.setItem(
-      USE_FIRST_STORAGE_KEY,
-      JSON.stringify({
-        entries: [
-          { poolKey: "openai-codex:secondary", resetAt: "invalid" },
-          { poolKey: "claude-code:main", resetAt: iso(NOW_MS + 24 * HOUR) },
-        ],
-      }),
-    );
-    const result = computeUseFirst(
-      [codexSecondary(50, NOW_MS + 24 * HOUR, 20, NOW_MS + 2 * HOUR)],
-      NOW,
-    );
-    expect(result).not.toBeNull();
-  });
-
-  it("falls back to in-memory when localStorage throws", () => {
-    const originalGetItem = Storage.prototype.getItem;
-    const originalSetItem = Storage.prototype.setItem;
-    Storage.prototype.getItem = () => {
-      throw new Error("denied");
-    };
-    Storage.prototype.setItem = () => {
-      throw new Error("denied");
-    };
-    try {
-      const result = computeUseFirst(
-        [codexSecondary(50, NOW_MS + 24 * HOUR, 20, NOW_MS + 2 * HOUR)],
-        NOW,
-      );
-      expect(result).not.toBeNull();
-    } finally {
-      Storage.prototype.getItem = originalGetItem;
-      Storage.prototype.setItem = originalSetItem;
-    }
-  });
-});
-
-describe("computeUseFirst — property: single winner always", () => {
-  it("never returns more than one winner across random inputs", () => {
-    // Property-style: generate random snapshots and verify at most one
-    // winner is returned, and the winner is always one of the input accounts.
+describe("computeUseFirst — property: single winner and non-null when candidates exist", () => {
+  it("never returns more than one winner; non-null when any candidate exists", () => {
     const accountIds = [
       "openai-codex",
       "openai-codex:secondary",
@@ -899,7 +1056,6 @@ describe("computeUseFirst — property: single winner always", () => {
     };
 
     for (let iteration = 0; iteration < 500; iteration++) {
-      clearUseFirstMemory();
       const usages: ProviderUsage[] = [];
       const numAccounts = Math.floor(random() * 4) + 1;
       const shuffled = [...accountIds].sort(() => random() - 0.5);
@@ -907,7 +1063,7 @@ describe("computeUseFirst — property: single winner always", () => {
       for (let i = 0; i < numAccounts; i++) {
         const id = shuffled[i];
         const weeklyUsed = random() * 100;
-        const weeklyResetMs = NOW_MS + random() * 100 * HOUR;
+        const weeklyResetMs = NOW_MS + random() * 200 * HOUR;
         const fiveHourUsed = random() * 100;
         const fiveHourResetMs = NOW_MS + random() * 6 * HOUR;
 
@@ -923,14 +1079,14 @@ describe("computeUseFirst — property: single winner always", () => {
             usage(id, [
               limit("7-day", weeklyUsed, iso(weeklyResetMs)),
               limit("5-hour", fiveHourUsed, iso(fiveHourResetMs)),
-            ]),
+            ], { claudeLive: freshClaudeLive() }),
           );
         } else if (id === "antigravity") {
           usages.push(
             usage(id, [
               limit("Gemini Weekly", weeklyUsed, iso(weeklyResetMs)),
               limit("Gemini", fiveHourUsed, iso(fiveHourResetMs)),
-              limit("Claude Weekly", random() * 100, iso(NOW_MS + random() * 100 * HOUR)),
+              limit("Claude Weekly", random() * 100, iso(NOW_MS + random() * 200 * HOUR)),
               limit("Claude", random() * 100, iso(NOW_MS + random() * 6 * HOUR)),
             ]),
           );
@@ -942,289 +1098,82 @@ describe("computeUseFirst — property: single winner always", () => {
         expect(accountIds).toContain(result.accountId);
         expect(typeof result.poolKey).toBe("string");
         expect(Number.isFinite(result.usableWeekly)).toBe(true);
-        expect(Number.isNaN(Date.parse(result.weeklyResetAt))).toBe(false);
+        expect(typeof result.resetsSoonest).toBe("boolean");
+        if (result.weeklyResetAt !== null) {
+          expect(Number.isNaN(Date.parse(result.weeklyResetAt))).toBe(false);
+        }
       }
     }
+  });
+
+  it("if any candidate exists the result is never null", () => {
+    const result = computeUseFirst(
+      [codexSecondary(50, NOW_MS + 24 * HOUR, 20, NOW_MS + 2 * HOUR)],
+      NOW,
+    );
+    expect(result).not.toBeNull();
   });
 });
 
 describe("useFirstEqual", () => {
+  const base = {
+    accountId: "openai-codex",
+    poolKey: "openai-codex:main",
+    usableWeekly: 20,
+    weeklyResetAt: iso(NOW_MS + 24 * HOUR),
+    resetsSoonest: true,
+  };
+
   it("returns true for two nulls", () => {
     expect(useFirstEqual(null, null)).toBe(true);
   });
 
   it("returns false for null vs non-null", () => {
-    expect(
-      useFirstEqual(null, {
-        accountId: "openai-codex",
-        poolKey: "openai-codex:main",
-        usableWeekly: 20,
-        weeklyResetAt: iso(NOW_MS + 24 * HOUR),
-      }),
-    ).toBe(false);
+    expect(useFirstEqual(null, base)).toBe(false);
   });
 
   it("returns true for identical results", () => {
-    const a = {
-      accountId: "openai-codex",
-      poolKey: "openai-codex:main",
-      usableWeekly: 20,
-      weeklyResetAt: iso(NOW_MS + 24 * HOUR),
-    };
-    const b = { ...a };
-    expect(useFirstEqual(a, b)).toBe(true);
+    expect(useFirstEqual(base, { ...base })).toBe(true);
   });
 
   it("returns false when accountId differs", () => {
-    const a = {
-      accountId: "openai-codex",
-      poolKey: "openai-codex:main",
-      usableWeekly: 20,
-      weeklyResetAt: iso(NOW_MS + 24 * HOUR),
-    };
-    const b = { ...a, accountId: "claude-code" };
-    expect(useFirstEqual(a, b)).toBe(false);
+    expect(useFirstEqual(base, { ...base, accountId: "claude-code" })).toBe(false);
   });
 
-  it("returns false when poolKey differs (antigravity families)", () => {
-    const a = {
-      accountId: "antigravity",
-      poolKey: "antigravity:gemini",
-      usableWeekly: 20,
-      weeklyResetAt: iso(NOW_MS + 24 * HOUR),
-    };
-    const b = { ...a, poolKey: "antigravity:claude" };
-    expect(useFirstEqual(a, b)).toBe(false);
+  it("returns false when poolKey differs", () => {
+    expect(
+      useFirstEqual(base, { ...base, poolKey: "antigravity:gemini" }),
+    ).toBe(false);
   });
 
-  it("returns false when rounded usableWeekly differs (review fix 4)", () => {
-    const a = {
-      accountId: "openai-codex",
-      poolKey: "openai-codex:main",
-      usableWeekly: 20.4,
-      weeklyResetAt: iso(NOW_MS + 24 * HOUR),
-    };
-    const b = { ...a, usableWeekly: 14.6 };
-    // 20.4 rounds to 20, 14.6 rounds to 15 — different rounded values.
-    expect(useFirstEqual(a, b)).toBe(false);
+  it("returns false when weeklyResetAt differs", () => {
+    expect(
+      useFirstEqual(base, { ...base, weeklyResetAt: iso(NOW_MS + 48 * HOUR) }),
+    ).toBe(false);
+  });
+
+  it("returns false when resetsSoonest differs", () => {
+    expect(
+      useFirstEqual(base, { ...base, resetsSoonest: false }),
+    ).toBe(false);
+  });
+
+  it("returns false when rounded usableWeekly differs", () => {
+    expect(
+      useFirstEqual(base, { ...base, usableWeekly: 14.6 }),
+    ).toBe(false);
   });
 
   it("returns true when usableWeekly differs but rounds the same", () => {
-    const a = {
-      accountId: "openai-codex",
-      poolKey: "openai-codex:main",
-      usableWeekly: 20.2,
-      weeklyResetAt: iso(NOW_MS + 24 * HOUR),
-    };
-    const b = { ...a, usableWeekly: 20.4 };
+    expect(
+      useFirstEqual(base, { ...base, usableWeekly: 20.4 }),
+    ).toBe(true);
+  });
+
+  it("handles null weeklyResetAt", () => {
+    const a = { ...base, weeklyResetAt: null };
+    const b = { ...base, weeklyResetAt: null };
     expect(useFirstEqual(a, b)).toBe(true);
-  });
-});
-
-// ---------- Review fixes (each test fails on 6657c6a) ----------
-
-describe("review fix 1: stale account never wins", () => {
-  it("excludes non-Claude account with health=stale", () => {
-    const result = computeUseFirst(
-      [
-        codexSecondary(50, NOW_MS + 24 * HOUR, 20, NOW_MS + 2 * HOUR, {
-          health: "stale",
-        }),
-        codexMain(50, NOW_MS + 48 * HOUR, 20, NOW_MS + 2 * HOUR),
-      ],
-      NOW,
-    );
-    // Secondary is stale → main wins (if it qualifies) or null.
-    expect(result?.accountId).not.toBe("openai-codex:secondary");
-  });
-
-  it("excludes non-Claude account with dataFreshness=stale", () => {
-    const result = computeUseFirst(
-      [
-        codexSecondary(50, NOW_MS + 24 * HOUR, 20, NOW_MS + 2 * HOUR, {
-          dataFreshness: "stale",
-        }),
-      ],
-      NOW,
-    );
-    expect(result).toBeNull();
-  });
-
-  it("excludes non-Claude account where providerStatusPresentation says stale (sourceUpdatedAt without fresh dataFreshness)", () => {
-    // A source snapshot with sourceUpdatedAt but dataFreshness not "fresh"
-    // makes providerStatusPresentation return className "stale".
-    const result = computeUseFirst(
-      [
-        codexSecondary(50, NOW_MS + 24 * HOUR, 20, NOW_MS + 2 * HOUR, {
-          sourceUpdatedAt: iso(NOW_MS - 2 * HOUR),
-          dataFreshness: "stale",
-        }),
-      ],
-      NOW,
-    );
-    expect(result).toBeNull();
-  });
-
-  it("excludes Claude without claudeLive when statusLine fallback says stale", () => {
-    // Claude without claudeLive and with old statusLine times → the
-    // providerStatusPresentation fallback returns className "stale".
-    const result = computeUseFirst(
-      [
-        usage(
-          "claude-code",
-          [
-            limit("7-day", 50, iso(NOW_MS + 24 * HOUR)),
-            limit("5-hour", 20, iso(NOW_MS + 2 * HOUR)),
-          ],
-          {
-            // No claudeLive. Old statusLine times → stale.
-            claudeStatuslineTimes: {
-              receiptAt: iso(NOW_MS - 2 * HOUR),
-              fiveHourChangedAt: iso(NOW_MS - 2 * HOUR),
-              sevenDayChangedAt: iso(NOW_MS - 2 * HOUR),
-            },
-            checkedAt: iso(NOW_MS - 2 * HOUR),
-          },
-        ),
-      ],
-      NOW,
-    );
-    expect(result).toBeNull();
-  });
-
-  it("excludes Claude with claudeLive last-known", () => {
-    const result = computeUseFirst(
-      [
-        usage(
-          "claude-code",
-          [
-            limit("7-day", 50, iso(NOW_MS + 24 * HOUR)),
-            limit("5-hour", 20, iso(NOW_MS + 2 * HOUR)),
-          ],
-          {
-            claudeLive: {
-              state: "backoff",
-              source: "server",
-              observedAt: iso(NOW_MS - 60 * MIN),
-            },
-          },
-        ),
-      ],
-      NOW,
-    );
-    expect(result).toBeNull();
-  });
-
-  it("a stale account never wins even when it has the earliest reset", () => {
-    const result = computeUseFirst(
-      [
-        // Stale secondary has the earliest reset and most usable.
-        codexSecondary(30, NOW_MS + 12 * HOUR, 20, NOW_MS + 2 * HOUR, {
-          health: "stale",
-        }),
-        // Fresh main has a later reset.
-        codexMain(50, NOW_MS + 48 * HOUR, 20, NOW_MS + 2 * HOUR),
-      ],
-      NOW,
-    );
-    expect(result).not.toBeNull();
-    expect(result!.accountId).toBe("openai-codex");
-  });
-});
-
-describe("review fix 5: tie comparator is transitive", () => {
-  it("three pools at 0, 8, 16 min: earliest reset group wins by usable", () => {
-    // A at 0min (usable 20), B at 8min (usable 50), C at 16min (usable 90).
-    // Old pairwise comparator: A vs B → within 10min → B wins (usable 50>20).
-    // B vs C → beyond 10min → B wins (earlier reset).
-    // A vs C → beyond 10min → A wins (earlier reset). CYCLE!
-    // New two-pass: earliest is A (0min). Tied set = {A, B} (within 10min of A).
-    // C is at 16min > 10min from A, so C is excluded from the tie.
-    // Among {A, B}: B has larger usable → B wins.
-    const result = computeUseFirst(
-      [
-        codexSecondary(80, NOW_MS + 24 * HOUR, 20, NOW_MS + 2 * HOUR), // A: 0min, usable 20
-        claude(50, NOW_MS + 24 * HOUR + 8 * MIN, 20, NOW_MS + 2 * HOUR), // B: 8min, usable 50
-        antigravity(
-          10, NOW_MS + 24 * HOUR + 16 * MIN, 20, NOW_MS + 2 * HOUR, // C: 16min, usable 90
-          90, NOW_MS + 48 * HOUR, 20, NOW_MS + 3 * HOUR,
-        ),
-      ],
-      NOW,
-    );
-    expect(result).not.toBeNull();
-    // B (claude) wins: within 10min of earliest (A), larger usable than A.
-    // C is 16min from earliest — outside the tie window.
-    expect(result!.accountId).toBe("claude-code");
-  });
-
-  it("three pools at 0, 8, 16 min where the 16min pool has the most usable — still excluded", () => {
-    // Same as above but C has usable 99. C is still 16min from earliest,
-    // outside the 10min tie window, so it cannot win.
-    const result = computeUseFirst(
-      [
-        codexSecondary(80, NOW_MS + 24 * HOUR, 20, NOW_MS + 2 * HOUR), // A: 0min, usable 20
-        claude(50, NOW_MS + 24 * HOUR + 8 * MIN, 20, NOW_MS + 2 * HOUR), // B: 8min, usable 50
-        antigravity(
-          1, NOW_MS + 24 * HOUR + 16 * MIN, 20, NOW_MS + 2 * HOUR, // C: 16min, usable 99
-          90, NOW_MS + 48 * HOUR, 20, NOW_MS + 3 * HOUR,
-        ),
-      ],
-      NOW,
-    );
-    expect(result).not.toBeNull();
-    expect(result!.accountId).toBe("claude-code");
-  });
-
-  it("pools within 10min of earliest: largest usable wins regardless of order", () => {
-    // A at 0min (usable 30), B at 5min (usable 50), C at 9min (usable 40).
-    // All within 10min of A. B has the largest usable → B wins.
-    const result = computeUseFirst(
-      [
-        codexSecondary(70, NOW_MS + 24 * HOUR, 20, NOW_MS + 2 * HOUR), // A: 0min, usable 30
-        claude(50, NOW_MS + 24 * HOUR + 5 * MIN, 20, NOW_MS + 2 * HOUR), // B: 5min, usable 50
-        antigravity(
-          60, NOW_MS + 24 * HOUR + 9 * MIN, 20, NOW_MS + 2 * HOUR, // C: 9min, usable 40
-          90, NOW_MS + 48 * HOUR, 20, NOW_MS + 3 * HOUR,
-        ),
-      ],
-      NOW,
-    );
-    expect(result).not.toBeNull();
-    expect(result!.accountId).toBe("claude-code");
-    expect(result!.usableWeekly).toBe(50);
-  });
-});
-
-describe("review fix 6: failed localStorage write prefers memory", () => {
-  it("remembers qualification in memory when setItem throws but getItem works", () => {
-    const originalSetItem = Storage.prototype.setItem;
-    const originalGetItem = Storage.prototype.getItem;
-    // getItem works (returns null), setItem throws.
-    Storage.prototype.getItem = () => null;
-    Storage.prototype.setItem = () => {
-      throw new Error("quota exceeded");
-    };
-    try {
-      // First computation: qualifies and tries to persist (fails).
-      const first = computeUseFirst(
-        [codexSecondary(80, NOW_MS + 24 * HOUR, 20, NOW_MS + 2 * HOUR)],
-        NOW,
-      );
-      expect(first).not.toBeNull();
-
-      // Second computation: usable dropped below 15 but above 1.
-      // Sticky memory (in-memory) should keep it eligible.
-      const laterNow = new Date(NOW_MS + 1 * HOUR);
-      const second = computeUseFirst(
-        [codexSecondary(90, NOW_MS + 24 * HOUR, 20, NOW_MS + 2 * HOUR)],
-        laterNow,
-      );
-      expect(second).not.toBeNull();
-      expect(second!.usableWeekly).toBe(10);
-    } finally {
-      Storage.prototype.getItem = originalGetItem;
-      Storage.prototype.setItem = originalSetItem;
-    }
+    expect(useFirstEqual(a, base)).toBe(false);
   });
 });

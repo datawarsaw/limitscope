@@ -1498,28 +1498,59 @@ function useFirstFixtures(
   ];
 
   // use-first-reserve: the main Codex account is at 5% left after the 5pt
-  // reserve (95% used → usable 0), below the sticky floor. No winner.
+  // reserve (95% used → usable 0), so it is not suggested. Nothing else is
+  // usable either (claude at 100%). No winner.
   const useFirstReserve: ProviderUsage[] = [
     barUsage("openai-codex", "OpenAI / Codex", [
       { label: "Weekly", usedPercent: 95, resetAt: iso(now + 24 * H) },
       { label: "5-hour", usedPercent: 50, resetAt: iso(now + 3 * H) },
     ]),
     barUsage("claude-code", "Claude Code", [
-      { label: "7-day", usedPercent: 90, resetAt: iso(now + 96 * H) },
+      { label: "7-day", usedPercent: 100, resetAt: iso(now + 96 * H) },
       { label: "5-hour", usedPercent: 40, resetAt: iso(now + 4 * H) },
     ], { claudeLive: freshClaudeLive() }),
   ];
 
-  // use-first-none: every weekly reset is beyond 72h. No winner.
+  // use-first-none: every pool is exhausted (usable < 1). No winner.
   const useFirstNone: ProviderUsage[] = [
     barUsage("openai-codex", "OpenAI / Codex", [
-      { label: "Weekly", usedPercent: 50, resetAt: iso(now + 96 * H) },
+      { label: "Weekly", usedPercent: 100, resetAt: iso(now + 96 * H) },
       { label: "5-hour", usedPercent: 30, resetAt: iso(now + 3 * H) },
     ]),
     barUsage("claude-code", "Claude Code", [
-      { label: "7-day", usedPercent: 40, resetAt: iso(now + 120 * H) },
+      { label: "7-day", usedPercent: 100, resetAt: iso(now + 120 * H) },
       { label: "5-hour", usedPercent: 20, resetAt: iso(now + 4 * H) },
     ], { claudeLive: freshClaudeLive() }),
+  ];
+
+  // use-first-hop: Antigravity is exhausted in both families (Gemini Weekly
+  // and Claude Weekly both at 100%). Other accounts at 40% used (60% left)
+  // with resets in 4-6 days. The flame must hop to another account — the
+  // main Codex account wins on earliest reset (96h).
+  const useFirstHop: ProviderUsage[] = [
+    barUsage("openai-codex", "OpenAI / Codex", [
+      { label: "Weekly", usedPercent: 40, resetAt: iso(now + 96 * H) },
+      { label: "5-hour", usedPercent: 30, resetAt: iso(now + 3 * H) },
+    ]),
+    barUsage(
+      "openai-codex:secondary",
+      "OpenAI / Codex",
+      [
+        { label: "Weekly", usedPercent: 40, resetAt: iso(now + 120 * H) },
+        { label: "5-hour", usedPercent: 20, resetAt: iso(now + 2 * H) },
+      ],
+      { accountAlias: "Work" },
+    ),
+    barUsage("claude-code", "Claude Code", [
+      { label: "7-day", usedPercent: 40, resetAt: iso(now + 144 * H) },
+      { label: "5-hour", usedPercent: 40, resetAt: iso(now + 4 * H) },
+    ], { claudeLive: freshClaudeLive() }),
+    barUsage("antigravity", "Google Antigravity", [
+      { label: "Gemini Weekly", usedPercent: 100, resetAt: iso(now + 24 * H) },
+      { label: "Gemini", usedPercent: 100, resetAt: iso(now + 3 * H) },
+      { label: "Claude Weekly", usedPercent: 100, resetAt: iso(now + 48 * H) },
+      { label: "Claude", usedPercent: 100, resetAt: iso(now + 5 * H) },
+    ]),
   ];
 
   // use-first-antigravity: Antigravity's Gemini pool wins — Gemini Weekly
@@ -1568,6 +1599,7 @@ function useFirstFixtures(
     "use-first-none": entry(useFirstNone),
     "use-first-antigravity": entry(useFirstAntigravity),
     "use-first-nine": entry(useFirstNine),
+    "use-first-hop": entry(useFirstHop),
   };
 }
 

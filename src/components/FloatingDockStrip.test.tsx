@@ -47,6 +47,7 @@ const WINNER: UseFirstResult = {
   poolKey: "openai-codex:secondary",
   usableWeekly: 48,
   weeklyResetAt: "2026-09-29T14:00:00.000Z",
+  resetsSoonest: true,
 };
 
 function wallet(): FloatingWalletItem {
