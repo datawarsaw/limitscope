@@ -161,6 +161,22 @@ fn launched_from_autostart(argv: &[String]) -> bool {
     argv.iter().any(|arg| arg == AUTOSTART_ARG)
 }
 
+/// Builds every config-declared window in config order.
+///
+/// Both windows carry `"create": false` in tauri.conf.json, so Tauri does
+/// not create them before the setup hook runs. They are built here, only
+/// after every piece of managed state (the runtime handle, the tray item)
+/// and every event listener is registered: a webview that exists earlier
+/// can invoke commands while the message pump runs, and every command that
+/// reads `State<RuntimeHandle>` would fail with "state not managed".
+fn build_config_windows(app: &tauri::AppHandle) -> tauri::Result<()> {
+    let configs = app.config().app.windows.clone();
+    for config in &configs {
+        tauri::WebviewWindowBuilder::from_config(app, config)?.build()?;
+    }
+    Ok(())
+}
+
 fn main() {
     // `LimitScope.exe --claude-statusline-ingest` is the opt-in Claude Code
     // statusLine command: it must run and exit before any window, plugin or
@@ -341,8 +357,17 @@ fn main() {
                 set_tray_floating_label(&label_handle, visible);
             });
 
-            // The main window is created hidden (tauri.conf.json). A manual
-            // launch shows it here; an autostart launch stays in the tray.
+            // Startup-race fix (0.8.56): both windows have "create": false in
+            // tauri.conf.json, so Tauri did not build them before this hook.
+            // They are built only now — after the runtime handle, the tray
+            // item and the FLOATING_VISIBLE_EVENT listener are all in place —
+            // so no webview can invoke a State<RuntimeHandle> command before
+            // app.manage(runtime_handle) has run.
+            build_config_windows(app.handle())?;
+
+            // Both windows are built hidden (tauri.conf.json "visible":
+            // false). A manual launch shows the main window here; an
+            // autostart launch stays in the tray.
             if !start_hidden {
                 show_main_window(app.handle());
             }

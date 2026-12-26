@@ -3229,7 +3229,7 @@ dependencies = [
 
 [[package]]
 name = "rate-limits"
-version = "0.8.55"
+version = "0.8.56"
 dependencies = [
  "aes-gcm",
  "base64 0.22.1",

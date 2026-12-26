@@ -8,6 +8,28 @@
 
 ## Current status
 
+- 0.8.56 candidate — Startup race fix. Owner report on 0.8.55 (Settings):
+  "state not managed for field `handle` on command `set_refresh_interval`.
+  You must call `.manage()` before using this command." Cause (confirmed in
+  tauri 2.12.0 src/app.rs, fn setup): Tauri builds every config window with
+  create=true BEFORE calling our .setup() hook; while the second window is
+  created, WebView2 pumps messages, so the first webview can invoke commands
+  before main.rs runs runtime::start + app.manage(runtime_handle). Every
+  command using State<RuntimeHandle> is exposed, and the
+  FLOATING_VISIBLE_EVENT listener has the same problem. Fix: both windows
+  carry `"create": false` in tauri.conf.json; main.rs setup now runs
+  runtime::start + manage, then menu/FloatingTrayItem/tray, then the
+  FLOATING_VISIBLE_EVENT listener, THEN builds all config windows via
+  `tauri::WebviewWindowBuilder::from_config(app.handle(), config)?.build()?`
+  in config order (main, floating-quota) through the new
+  `build_config_windows` helper, then show_main_window unless start_hidden.
+  Errors propagate with `?`; no retries, no frontend message-hiding. New
+  guard `src/startupRaceGuard.test.ts` pins create:false on both windows and
+  the source order (manage + listener before build_config_windows).
+  Version surfaces bumped to 0.8.56 (package.json, package-lock.json,
+  tauri.conf.json, Cargo.toml, Cargo.lock). See
+  [release notes](../docs/release-notes-v0.8.56.md).
+
 - 0.8.55 candidate — Use-first flame hops instead of disappearing. The old
   rule (usable weekly >= 15 AND reset within 72h, plus sticky-eligibility
   memory in localStorage) left no winner when the suggested account was
