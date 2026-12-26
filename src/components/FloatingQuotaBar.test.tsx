@@ -431,7 +431,7 @@ describe("FloatingQuotaBar shared detail card", () => {
     );
   });
 
-  it("shortens the use-first note's second sentence only for family cards", async () => {
+  it("use-first note tails follow resetsSoonest, usable and reset-time rules", async () => {
     const antigravity = item({
       providerId: "antigravity",
       name: "Google Antigravity",
@@ -447,12 +447,13 @@ describe("FloatingQuotaBar shared detail card", () => {
       poolKey: "antigravity:gemini",
       usableWeekly: 48,
       weeklyResetAt: RESET_AT,
+      resetsSoonest: true,
       ...extra,
     });
     const noteText = () =>
       container.querySelector(".fq-use-first-note")?.textContent ?? null;
 
-    // Family card, plenty left: shortened so the note stays on one line.
+    // Family card, resetsSoonest + usable >= 15: "Resets soonest." tail.
     await renderBar({
       items: [antigravity],
       detailId: "antigravity",
@@ -460,11 +461,11 @@ describe("FloatingQuotaBar shared detail card", () => {
     });
     expect(noteText()).toBe("Use first with Gemini models. Resets soonest.");
 
-    // Family card, last percent: shortened too.
+    // Family card, usable < 15 with reset time: "Finish the last N%." tail.
     await renderBar({
       items: [antigravity],
       detailId: "antigravity",
-      useFirst: winner({ familyName: "Gemini", usableWeekly: 14 }),
+      useFirst: winner({ familyName: "Gemini", usableWeekly: 14, resetsSoonest: false }),
     });
     expect(noteText()).toBe("Use first with Gemini models. Finish the last 14%.");
 
@@ -476,11 +477,28 @@ describe("FloatingQuotaBar shared detail card", () => {
         poolKey: "antigravity:claude",
         familyName: "Claude",
         usableWeekly: 14,
+        resetsSoonest: false,
       }),
     });
     expect(noteText()).toBe("Use first with Claude models. Finish the last 14%.");
 
-    // Cards without a family keep today's full text, both sentences.
+    // Family card, usable >= 15 but resetsSoonest false: no tail.
+    await renderBar({
+      items: [antigravity],
+      detailId: "antigravity",
+      useFirst: winner({ familyName: "Gemini", resetsSoonest: false }),
+    });
+    expect(noteText()).toBe("Use first with Gemini models.");
+
+    // Family card, usable < 15 but no reset time: no tail.
+    await renderBar({
+      items: [antigravity],
+      detailId: "antigravity",
+      useFirst: winner({ familyName: "Gemini", usableWeekly: 14, weeklyResetAt: null, resetsSoonest: false }),
+    });
+    expect(noteText()).toBe("Use first with Gemini models.");
+
+    // Non-family card, resetsSoonest + usable >= 15: full text.
     await renderBar({
       items: [HEALTHY],
       detailId: "zai",
@@ -489,10 +507,12 @@ describe("FloatingQuotaBar shared detail card", () => {
         poolKey: "openai-codex:secondary",
         usableWeekly: 48,
         weeklyResetAt: RESET_AT,
+        resetsSoonest: true,
       },
     });
     expect(noteText()).toBe("Use first. Resets soonest with plenty left.");
 
+    // Non-family card, usable < 15 with reset time: full text.
     await renderBar({
       items: [HEALTHY],
       detailId: "zai",
@@ -501,9 +521,38 @@ describe("FloatingQuotaBar shared detail card", () => {
         poolKey: "openai-codex:secondary",
         usableWeekly: 14,
         weeklyResetAt: RESET_AT,
+        resetsSoonest: false,
       },
     });
     expect(noteText()).toBe("Use first. Finish the last 14% before it resets.");
+
+    // Non-family card, usable >= 15 but resetsSoonest false: no tail.
+    await renderBar({
+      items: [HEALTHY],
+      detailId: "zai",
+      useFirst: {
+        accountId: "zai",
+        poolKey: "openai-codex:secondary",
+        usableWeekly: 48,
+        weeklyResetAt: RESET_AT,
+        resetsSoonest: false,
+      },
+    });
+    expect(noteText()).toBe("Use first.");
+
+    // Non-family card, usable < 15 but no reset time: no tail.
+    await renderBar({
+      items: [HEALTHY],
+      detailId: "zai",
+      useFirst: {
+        accountId: "zai",
+        poolKey: "openai-codex:secondary",
+        usableWeekly: 14,
+        weeklyResetAt: null,
+        resetsSoonest: false,
+      },
+    });
+    expect(noteText()).toBe("Use first.");
   });
 });
 

@@ -251,12 +251,18 @@ export function FloatingProviderPopover({
   // next to a family name ("Use first with Gemini models. …"), so family
   // cards shorten it to keep the note on ONE line. Cards without a family
   // keep the full text.
+  //
+  // "Resets soonest…" tail only when resetsSoonest and usable >= 15.
+  // "Finish the last N%…" tail only when usable < 15 and there is a reset
+  // time. Otherwise no tail.
   const useFirstTail = useFirst
-    ? useFirst.usableWeekly < 15
-      ? ` Finish the last ${Math.max(1, Math.round(useFirst.usableWeekly))}%${useFirst.familyName ? "." : " before it resets."}`
-      : useFirst.familyName
+    ? useFirst.resetsSoonest && useFirst.usableWeekly >= 15
+      ? useFirst.familyName
         ? " Resets soonest."
         : " Resets soonest with plenty left."
+      : useFirst.usableWeekly < 15 && useFirst.weeklyResetAt !== null
+        ? ` Finish the last ${Math.max(1, Math.round(useFirst.usableWeekly))}%${useFirst.familyName ? "." : " before it resets."}`
+        : null
     : null;
 
   return (
@@ -439,7 +445,9 @@ export function FloatingProviderPopover({
               {useFirst.familyName
                 ? `Use first with ${useFirst.familyName} models.`
                 : "Use first."}
-              <span className="fq-use-first-dim">{useFirstTail}</span>
+              {useFirstTail ? (
+                <span className="fq-use-first-dim">{useFirstTail}</span>
+              ) : null}
             </span>
           </p>
         ) : null}
