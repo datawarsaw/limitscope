@@ -67,6 +67,23 @@
 //! string stays on the wire but is derived from `health`, never independent.
 //! The full contract (definitions, transitions, history/notification
 //! eligibility) is documented in `docs/runtime-status-contract.md`.
+//!
+//! Shared tick and fast pace (v0.8.57): every shared cycle (scheduled,
+//! manual, wake, reset wake, reconnect) opens a short read slot for the
+//! Claude lane ([`crate::claude_live_lane`]); a regular native Claude read
+//! starts only inside a slot, once the lane's safety limits allow it and
+//! the CLI cache-lifetime gate (last server fetch + 340 s) has opened — a
+//! read inside the gate would only replay the CLI's cache. Claude therefore
+//! reads every SECOND tick (10 min) at the resting 5 min pace and every
+//! THIRD tick (6 min) at the 2 min fast pace, instead of on its own
+//! schedule. The user's Auto-refresh
+//! setting is the resting pace; when it is 5 minutes and any monitored
+//! window's usedPercent rises against the previous reading of the same
+//! account, window and reset period, the shared tick runs every 2 minutes
+//! until 10 minutes pass without a rise ([`pace`]). A 429 or server
+//! cooldown answer blocks the fast tick for 30 minutes. Settings 1, 15 and
+//! 30 minutes are never changed, and the snapshot keeps reporting the
+//! resting interval.
 
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
@@ -81,8 +98,10 @@ use tauri::{AppHandle, Emitter};
 use tokio::sync::watch;
 
 use crate::antigravity::{self, AntigravityError, AntigravityUsage, DataSourceFreshness};
+use crate::claude_live_lane::TickScheduleCell;
 use crate::history::{QuotaHistoryStore, QuotaObservation};
 use crate::last_good::ProviderLastGoodStore;
+use crate::pace::{self, PaceState};
 use crate::usage_intelligence::UsageIntelligenceStore;
 use crate::codex::{self, CodexResetCredits, CodexUsage};
 use crate::codex_accounts::{
@@ -2567,6 +2586,10 @@ struct RuntimeInner {
     grok_cache_bypass: bool,
     seq: u64,
     interval_minutes: u64,
+    /// Fast-tick pace state (v0.8.57): the last limit movement and the last
+    /// rate-limit answer. In-memory only; a restart starts at the resting
+    /// pace, which is the safe direction.
+    pace: PaceState,
     /// Suspicious-drop candidates held pending confirmation, keyed by
     /// logical window. In-memory only (dropped at cold start — held
     /// candidates were never persisted, so nothing is lost).
@@ -2611,6 +2634,14 @@ pub struct RuntimeCore {
     /// The single Claude live engine owned by this runtime (injected clock,
     /// source reader and native reader; no process-wide static state).
     claude_live: Arc<crate::claude_live_runtime::ClaudeLiveEngine>,
+    /// The shared-tick plan cell: the scheduler publishes its current
+    /// deadline and effective interval here on every wait pass, and the
+    /// Claude lane reads it for a truthful `claudeLive.nextCheckAt`.
+    tick_schedule: Arc<TickScheduleCell>,
+    /// Snapshot emitter for lane publishes that happen outside the 5 s loop
+    /// (read-slot wakeups). Attached once by `start()`; without it no slot
+    /// wakeup is spawned (tests drive the pure decision functions directly).
+    snapshot_emitter: Mutex<Option<Arc<dyn Fn(RuntimeSnapshot) + Send + Sync>>>,
     /// The Rust-owned quota history store, when one is attached (production
     /// always attaches; tests without history leave it off).
     history: Option<Arc<QuotaHistoryStore>>,
@@ -2782,7 +2813,8 @@ impl RuntimeCore {
             Box::new(Utc::now),
         );
         core.codex_identity_resolver = Some(Arc::new(codex::current_codex_identity));
-        core.claude_live = production_claude_live_engine(core.now.clone());
+        core.claude_live =
+            production_claude_live_engine(core.now.clone(), core.tick_schedule.clone());
         core
     }
 
@@ -3283,6 +3315,7 @@ impl RuntimeCore {
                 grok_cache_bypass: false,
                 seq: 0,
                 interval_minutes,
+                pace: PaceState::default(),
                 pending_confirmations: HashMap::new(),
                 opendesign_manual_revision: 0,
                 opendesign_scan_generation: 0,
@@ -3293,6 +3326,8 @@ impl RuntimeCore {
             retry_delay_ms,
             now,
             claude_live,
+            tick_schedule: Arc::new(TickScheduleCell::default()),
+            snapshot_emitter: Mutex::new(None),
             history: None,
             usage_intelligence: None,
             notifications: None,
@@ -3325,6 +3360,10 @@ impl RuntimeCore {
         }
         inner.cycle_in_flight = true;
         inner.wallet_force = false;
+        // Stamp the start at ownership, not first poll: the fast-tick pace
+        // anchors its deadline to the last cycle start, and the scheduler
+        // reads this value immediately after requesting the refresh.
+        inner.last_cycle_started_at = Some(self.now());
         true
     }
 
@@ -3341,6 +3380,7 @@ impl RuntimeCore {
         inner.cycle_in_flight = true;
         inner.wallet_force = true;
         inner.wallet_force_requested = false;
+        inner.last_cycle_started_at = Some(self.now());
         true
     }
 
@@ -3364,6 +3404,7 @@ impl RuntimeCore {
             return false;
         }
         inner.cycle_in_flight = true;
+        inner.last_cycle_started_at = Some(now);
         true
     }
 
@@ -3422,6 +3463,11 @@ impl RuntimeCore {
     /// the former `Promise.all`), then updates the shared state under one
     /// lock. Provider order in the snapshot is always the spec order.
     pub async fn run_cycle(self: &Arc<Self>) {
+        // Every shared cycle (scheduled, manual, wake, reset wake, reconnect,
+        // follow-up) opens a short read slot for the Claude lane. The slot
+        // wakeup publishes through the attached snapshot emitter, so it runs
+        // only in production wiring; tests drive the pure decision functions.
+        self.open_claude_read_slot();
         let specs = self.specs_snapshot();
         let (cycle_opendesign_revision, paused_ids, disabled_ids) = {
             let mut inner = self.inner.lock().unwrap();
@@ -3640,20 +3686,25 @@ impl RuntimeCore {
         // snapshot as Live — users see current reality; only the history
         // write is gated, and the history revision moves only on accepted
         // writes.
+        let cycle_observations = crate::history::observations_from_usages(&usages);
+        let cycle_now_ms = self.now().timestamp_millis();
         if let Some(history) = &self.history {
-            let observations = crate::history::observations_from_usages(&usages);
-            let now_ms = self.now().timestamp_millis();
             // One read of the detailed tier per cycle: the newest stored
             // observation per logical window is the classification baseline
             // (taken before this cycle's record, so a hold always classifies
             // against exactly what history contains).
             let stored = history.history_range(None, None, None, "24h");
             let (accepted, confirmation_requested) =
-                self.admit_observations(&stored, observations, now_ms);
+                self.admit_observations(&stored, cycle_observations.clone(), cycle_now_ms);
+            // Fast-tick movement detection (v0.8.57) reads the same accepted
+            // batch against the same stored baselines.
+            self.note_limit_movement(&stored, &accepted, cycle_now_ms);
             let _ = history.record(accepted);
             if confirmation_requested {
                 self.request_confirmation_follow_up();
             }
+        } else {
+            self.note_limit_movement(&[], &cycle_observations, cycle_now_ms);
         }
         // Threshold notifications (v0.5 step 4): one evaluation per
         // completed cycle, right next to the history recording, so the main
@@ -3852,6 +3903,7 @@ impl RuntimeCore {
                     &failure,
                     prepared.scope.identity_generation,
                 );
+                self.note_rate_limit_answer(&failure);
                 Some(self.apply_failure(kind, failure))
             }
         }
@@ -3976,6 +4028,9 @@ impl RuntimeCore {
             }
             Err(failure) => {
                 self.maybe_apply_cooldown(spec.kind, &failure);
+                // A rate-limit answer (429 or a server cooldown) blocks the
+                // fast tick for the next 30 minutes.
+                self.note_rate_limit_answer(&failure);
                 final_failure = Some(failure.clone());
                 self.apply_failure(spec.kind, failure)
             }
@@ -5169,16 +5224,20 @@ impl RuntimeCore {
             return;
         }
         let usages = std::slice::from_ref(&staged.dto);
+        let lane_observations = crate::history::observations_from_usages(usages);
+        let lane_now_ms = self.now().timestamp_millis();
         if let Some(history) = &self.history {
-            let observations = crate::history::observations_from_usages(usages);
-            let now_ms = self.now().timestamp_millis();
             let stored = history.history_range(None, None, None, "24h");
             let (accepted, confirmation_requested) =
-                self.admit_observations(&stored, observations, now_ms);
+                self.admit_observations(&stored, lane_observations.clone(), lane_now_ms);
+            // Claude lane commits count for fast-tick movement detection too.
+            self.note_limit_movement(&stored, &accepted, lane_now_ms);
             let _ = history.record(accepted);
             if confirmation_requested {
                 self.request_confirmation_follow_up();
             }
+        } else {
+            self.note_limit_movement(&[], &lane_observations, lane_now_ms);
         }
         if let Some(lane) = &self.notifications {
             lane.process(usages, self.now());
@@ -5474,12 +5533,137 @@ impl RuntimeCore {
             .collect();
         earliest_reset_wake_at(&eligible, self.now())
     }
+
+    // ---- fast-tick pace (v0.8.57) ----
+
+    /// Notes fast-tick movement: true when any accepted observation's
+    /// usedPercent rose against the newest stored reading of the same
+    /// account, window and reset period (see
+    /// [`pace::detect_limit_movement`]). Pure decision, mutation here.
+    fn note_limit_movement(
+        &self,
+        stored: &[QuotaObservation],
+        accepted: &[QuotaObservation],
+        now_ms: i64,
+    ) {
+        if accepted.is_empty() || !pace::detect_limit_movement(stored, accepted) {
+            return;
+        }
+        self.inner.lock().unwrap().pace.last_movement_at_ms = Some(now_ms);
+    }
+
+    /// Notes a provider rate-limit answer (HTTP 429 or a server `Retry-After`
+    /// cooldown): no fast tick runs for the next 30 minutes. Existing
+    /// cooldowns are untouched. Called only where a fresh failure is
+    /// applied — never for a cooldown skip re-projection.
+    fn note_rate_limit_answer(&self, failure: &ProviderFailure) {
+        let is_rate_limit =
+            failure.http_status == Some(429) || failure.retry_after_ms.unwrap_or(0) > 0;
+        if !is_rate_limit {
+            return;
+        }
+        let now_ms = self.now().timestamp_millis();
+        pace::note_rate_limit(&mut self.inner.lock().unwrap().pace, now_ms);
+    }
+
+    /// The scheduler's pace query: applies the fast-tick pace to the resting
+    /// deadline. While limits move (and no rate-limit block holds) and the
+    /// resting pace is 5 minutes, the shared tick runs every 2 minutes,
+    /// pulled forward to 2 minutes after the last cycle start — never
+    /// sooner. Every other resting setting is returned unchanged. Pure
+    /// decision ([`pace::effective_interval_minutes`]) over the inner state.
+    pub fn apply_fast_pace(
+        &self,
+        resting_minutes: u64,
+        resting_deadline: tokio::time::Instant,
+    ) -> tokio::time::Instant {
+        let now = self.now();
+        let now_ms = now.timestamp_millis();
+        let (fast, anchor_ms) = {
+            let inner = self.inner.lock().unwrap();
+            let fast = pace::fast_pace_active(&inner.pace, resting_minutes, now_ms);
+            let anchor = inner
+                .last_cycle_started_at
+                .map(|t| t.timestamp_millis())
+                .unwrap_or(now_ms);
+            (fast, anchor)
+        };
+        if !fast {
+            return resting_deadline;
+        }
+        let fast_ms = pace::fast_tick_deadline_ms(Some(anchor_ms), now_ms);
+        let delay_ms = (fast_ms - now_ms).max(0) as u64;
+        let fast_instant = tokio::time::Instant::now() + Duration::from_millis(delay_ms);
+        fast_instant.min(resting_deadline)
+    }
+
+    /// Publishes the scheduler's current plan for the Claude lane's truthful
+    /// `claudeLive.nextCheckAt`: the combined next deadline (converted to
+    /// wall clock) and the effective tick interval in seconds.
+    pub fn publish_tick_schedule(&self, deadline: tokio::time::Instant, resting_minutes: u64) {
+        let now = self.now();
+        let now_ms = now.timestamp_millis();
+        let effective_minutes = {
+            let inner = self.inner.lock().unwrap();
+            pace::effective_interval_minutes(&inner.pace, resting_minutes, now_ms)
+        };
+        let delta = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let at_s = (now_ms + delta.as_millis() as i64) / 1000;
+        self.tick_schedule
+            .set(Some((at_s, effective_minutes as i64 * 60)));
+    }
+
+    /// Attaches the snapshot emitter used by read-slot wakeups. Called once
+    /// by `start()`; without it no slot wakeup is spawned.
+    pub fn set_snapshot_emitter(&self, emitter: Arc<dyn Fn(RuntimeSnapshot) + Send + Sync>) {
+        *self.snapshot_emitter.lock().unwrap() = Some(emitter);
+    }
+
+    /// Opens the Claude lane's read slot at a shared cycle start and spawns
+    /// the precise wakeup when a read is due inside the slot. Runs only when
+    /// a snapshot emitter is attached (production wiring); the actual start
+    /// goes through the ordinary lane tick path, which re-checks the switch
+    /// and the decision, so a stale plan can never start a read.
+    fn open_claude_read_slot(self: &Arc<Self>) {
+        let emitter = self.snapshot_emitter.lock().unwrap().clone();
+        let Some(emitter) = emitter else { return };
+        let now_s = self.now().timestamp();
+        let plan = self.claude_live.open_read_slot(now_s);
+        let core = self.clone();
+        match plan {
+            crate::claude_live_lane::SlotPlan::StartNow => {
+                tauri::async_runtime::spawn(async move {
+                    core.run_claude_slot_wakeup(emitter).await;
+                });
+            }
+            crate::claude_live_lane::SlotPlan::DueAt(at_s) => {
+                tauri::async_runtime::spawn(async move {
+                    let delay_s = (at_s - now_s).max(0) as u64;
+                    if delay_s > 0 {
+                        tokio::time::sleep(Duration::from_secs(delay_s)).await;
+                    }
+                    core.run_claude_slot_wakeup(emitter).await;
+                });
+            }
+            crate::claude_live_lane::SlotPlan::NoRead => {}
+        }
+    }
+
+    /// Runs one lane tick for a read-slot wakeup, publishing through the
+    /// attached emitter.
+    async fn run_claude_slot_wakeup(
+        self: &Arc<Self>,
+        emitter: Arc<dyn Fn(RuntimeSnapshot) + Send + Sync>,
+    ) {
+        self.run_claude_live_tick(move |snapshot| emitter(snapshot)).await;
+    }
 }
 
 /// Builds the production Claude live engine with the ONE reviewed runtime
 /// entry point into `claude_cli::refresh_native_blocking`. Audited by S8.
 fn production_claude_live_engine(
     clock: Arc<dyn Fn() -> DateTime<Utc> + Send + Sync>,
+    tick_schedule: Arc<TickScheduleCell>,
 ) -> Arc<crate::claude_live_runtime::ClaudeLiveEngine> {
     Arc::new(
         crate::claude_live_runtime::ClaudeLiveEngine::new(
@@ -5515,7 +5699,8 @@ fn production_claude_live_engine(
         )
         .with_schedule_store(Arc::new(
             crate::claude_live_runtime::FileScheduleStore::new(),
-        )),
+        ))
+        .with_tick_schedule(tick_schedule),
     )
 }
 
@@ -6089,6 +6274,16 @@ pub fn start(app: AppHandle) -> RuntimeHandle {
         last_good,
     };
     let scheduler_handle = handle.clone();
+    // Lane publishes that happen outside the 5 s loop (read-slot wakeups)
+    // emit through this handle; its presence also enables slot wakeups.
+    {
+        let app = handle.app.clone();
+        handle
+            .core
+            .set_snapshot_emitter(Arc::new(move |snapshot: RuntimeSnapshot| {
+                let _ = app.emit(SNAPSHOT_EVENT, &snapshot);
+            }));
+    }
     tauri::async_runtime::spawn(async move {
         let mut interval_rx = interval_rx;
         // One cycle right away replaces the per-webview "refresh on mount":
@@ -6096,10 +6291,22 @@ pub fn start(app: AppHandle) -> RuntimeHandle {
         scheduler_handle.request_refresh();
         loop {
             let minutes = *interval_rx.borrow();
-            let interval_deadline =
+            // The resting deadline: recomputed from now on every outer pass,
+            // exactly like the previous per-hook timer rebuild (tick, wake,
+            // reset-wake and Recompute alike). The user's Auto-refresh
+            // setting is the resting pace.
+            let resting_deadline =
                 tokio::time::Instant::now() + Duration::from_secs(minutes.saturating_mul(60));
             let outcome;
             loop {
+                // Fast pace while limits move (v0.8.57): when the resting
+                // pace is 5 minutes, the shared tick runs every 2 minutes,
+                // pulled forward to 2 minutes after the last cycle start —
+                // never sooner. Other settings are never changed, and a
+                // rate-limit answer blocks the fast tick for 30 minutes.
+                let pace_deadline = scheduler_handle
+                    .core
+                    .apply_fast_pace(minutes, resting_deadline);
                 // The reset-wake deadline is re-derived every pass: a
                 // completed cycle can learn (or spend) a reset timestamp at
                 // any moment, and each pass sleeps at most one chunk, so a
@@ -6114,7 +6321,10 @@ pub fn start(app: AppHandle) -> RuntimeHandle {
                         tokio::time::Instant::now() + until
                     });
                 let (deadline, deadline_outcome) =
-                    combined_scheduler_deadline(interval_deadline, reset_deadline);
+                    combined_scheduler_deadline(pace_deadline, reset_deadline);
+                // Publish the plan for the Claude lane's truthful
+                // `claudeLive.nextCheckAt`.
+                scheduler_handle.core.publish_tick_schedule(deadline, minutes);
                 let now = tokio::time::Instant::now();
                 if now >= deadline {
                     outcome = deadline_outcome;

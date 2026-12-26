@@ -20,7 +20,7 @@
 //! - retention: 24 hours, relative to the injected clock; an observation
 //!   exactly 24 hours old is still retained (age > max drops);
 //! - clock skew: a stamp more than 5 minutes in the future is rejected;
-//! - per-window bound: the newest 500 samples per logical window;
+//! - per-window bound: the newest 800 samples per logical window;
 //! - dedup: same-timestamp observations of one window collapse, the newest
 //!   input winning — repeated stale provider snapshots add at most one
 //!   entry per distinct snapshot time, and quota cycles never merge (a
@@ -66,7 +66,7 @@ pub const QUOTA_HISTORY_RETENTION_MS: i64 = 7 * 24 * 60 * 60_000;
 
 /// Hard cap per logical window (`providerId` + `account` + `windowLabel`) for
 /// the recent detailed 24h tier, applied to the newest samples.
-pub const QUOTA_HISTORY_MAX_PER_WINDOW: usize = 500;
+pub const QUOTA_HISTORY_MAX_PER_WINDOW: usize = 800;
 
 /// Hard cap per logical window for the compacted tier (24h to 7d).
 pub const QUOTA_HISTORY_MAX_COMPACTED_PER_WINDOW: usize = 350;
@@ -689,7 +689,7 @@ pub(crate) fn is_reset_boundary(prev: &QuotaObservation, curr: &QuotaObservation
 /// Applies the two-tier bounding rules to one observation list:
 /// - drops entries outside 7 days retention (or implausibly far in future);
 /// - collapses same-timestamp duplicates per window with newest input winning;
-/// - preserves full detail for the recent 24h tier (up to 500 samples);
+/// - preserves full detail for the recent 24h tier (up to 800 samples);
 /// - compacts 24h–7d entries into 30m buckets per reset cycle, preserving
 ///   discontinuities across quota resets;
 /// - sorts by provider, account, window label, and time.
@@ -1653,7 +1653,7 @@ mod tests {
 
     // 8. max sample pruning
     #[test]
-    fn keeps_only_the_newest_500_per_logical_window() {
+    fn keeps_only_the_newest_800_per_logical_window() {
         let (store, _dir) = temp_store("max-samples");
         let total = QUOTA_HISTORY_MAX_PER_WINDOW + 25;
         let candidates: Vec<QuotaObservation> = (0..total)
@@ -1671,7 +1671,10 @@ mod tests {
         let history = store.history();
         assert_eq!(history.len(), QUOTA_HISTORY_MAX_PER_WINDOW);
         // Newest samples survive; the oldest 25 are evicted.
-        assert_eq!(history[0].observed_at, canonical_timestamp(NOW_MS - 500));
+        assert_eq!(
+            history[0].observed_at,
+            canonical_timestamp(NOW_MS - QUOTA_HISTORY_MAX_PER_WINDOW as i64)
+        );
         assert_eq!(
             history.last().unwrap().observed_at,
             canonical_timestamp(NOW_MS - 1)
@@ -3016,7 +3019,7 @@ mod tests {
     #[test]
     fn max_points_per_window_enforced_for_both_tiers() {
         let (store, _dir) = temp_store("max-points");
-        // Record 550 recent samples -> capped at 500
+        // Record 850 recent samples -> capped at 800
         let recent_total = QUOTA_HISTORY_MAX_PER_WINDOW + 50;
         let mut candidates = Vec::new();
         for i in 0..recent_total {
@@ -3031,7 +3034,7 @@ mod tests {
         assert_eq!(
             store.history().len(),
             QUOTA_HISTORY_MAX_PER_WINDOW,
-            "recent tier capped at 500"
+            "recent tier capped at 800"
         );
 
         // Record 400 compacted samples in distinct buckets -> capped at 350

@@ -277,6 +277,52 @@ function sourceNoteText(
   return `Checked ${formatTime(usage.checkedAt)}`;
 }
 
+/**
+ * The floating detail card's source note (v0.8.57): the same reasons
+ * `providerSourceNote` states, minus every time or age the card's own
+ * "Updated … ago" line now carries, and minus the healthy "Checked <time>"
+ * line that line replaces. Notes that say something else — errors,
+ * retained-data reasons, unavailable/unknown words — stay; a retained-data
+ * note keeps its reason while the card's Updated line carries the time, so
+ * no age is stated twice.
+ *
+ * Only the floating bar's detail card reads this; the dashboard, the
+ * wallets popover and provider connections keep `providerSourceNote`.
+ */
+export function popoverCardNote(usage: ProviderUsage, now: Date): string | null {
+  const status = providerStatusPresentation(usage, now);
+  if (status.label === "Mock") return "Deterministic sample data";
+  if (usage.id === "claude-code") {
+    // A live block replaces the long statusLine explanation with the short
+    // live-check lines; the card renders those itself (state sentence only,
+    // no schedule line). Without one — an older runtime — the statusLine
+    // explanation stays.
+    return claudeLiveNote(usage, now) ? null : claudeTimesNote(usage.claudeStatuslineTimes, now);
+  }
+  if (status.label === "Unavailable") return "Provider data unavailable";
+  if (status.label === "Cooldown") {
+    if (usage.limits.length === 0) return "Waiting for the server's retry window";
+    // The card's Updated line carries the retained data's time.
+    return "Cooling down · showing retained data";
+  }
+  if (status.label === "Refresh failed") {
+    if (usage.limits.length === 0) return "No saved provider data";
+    return usage.dataFreshness === "stale" && validTime(usage.sourceUpdatedAt)
+      ? "Refresh failed · stale data"
+      : "Showing last good data";
+  }
+  if (status.label === "Stale") {
+    return validTime(usage.sourceUpdatedAt)
+      ? "Showing retained data"
+      : "Source update time unknown";
+  }
+  if (status.label === "Unknown") return "Data source unknown";
+  // "Cached" stated only an age ("Source updated …") and a healthy entry
+  // stated only a check time ("Checked …"); the card's Updated line carries
+  // the observation age now, so no note remains.
+  return null;
+}
+
 /** A cycle is globally successful when at least one real source returned data. */
 export function refreshCycleSucceeded(usages: readonly ProviderUsage[]): boolean {
   return usages.some(

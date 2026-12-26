@@ -269,7 +269,7 @@ async fn defect_a_cycle_preserves_merged_reading_and_claude_live() {
         }),
     }));
 
-    let (core, _) = build_runtime(
+    let (core, engine) = build_runtime(
         &clock,
         sources.clone(),
         Arc::new(|| Err(NativeReadError::Unavailable)),
@@ -277,6 +277,10 @@ async fn defect_a_cycle_preserves_merged_reading_and_claude_live() {
         false,
         None,
     );
+
+    // The scheduler publishes its plan (next shared tick, effective interval);
+    // the lane reads it for a truthful nextCheckAt.
+    engine.tick_schedule.set(Some((BASE_T + 300, 300)));
 
     // Startup / periodic / manual refresh cycle MUST build the merged reading
     // WITH claudeLive (on ff84ada it rebuilt statusLine-only 20% and dropped claudeLive).
@@ -288,7 +292,11 @@ async fn defect_a_cycle_preserves_merged_reading_and_claude_live() {
     let live = claude.claude_live.as_ref().expect("claudeLive must stay present after cycle");
     assert_eq!(live.state, "ok");
     assert_eq!(live.source, "server");
-    assert!(live.next_check_at.is_some());
+    // nextCheckAt is the first expected shared tick at/after eligibility.
+    assert_eq!(
+        parse_iso_s(live.next_check_at.as_deref().expect("nextCheckAt present")),
+        BASE_T + 300
+    );
 
     // A second 5-minute cycle later still preserves the merged reading and claudeLive.
     clock.advance(60);
@@ -312,7 +320,7 @@ async fn defect_b_backoff_measured_from_last_attempt_with_no_cache_and_stale_cac
     let starts_cb = starts.clone();
     let clock_cb = clock.clone();
 
-    let (core, _) = build_runtime(
+    let (core, engine) = build_runtime(
         &clock,
         sources.clone(),
         Arc::new(move || {
@@ -324,9 +332,24 @@ async fn defect_b_backoff_measured_from_last_attempt_with_no_cache_and_stale_cac
         None,
     );
 
-    // Simulate 4 hours in 60s steps (aligned with 10/20/40/60m boundaries).
+    // Simulate 4 hours in 60s steps; every 5 minutes a shared cycle opens a
+    // read slot (the resting Auto-refresh pace), aligned with the
+    // 10/20/40/60m backoff boundaries.
     for step in 0..=240 {
         clock.set(BASE_T + step * 60);
+        if step % 5 == 0 {
+            match engine.open_read_slot(clock.get()) {
+                crate::claude_live_lane::SlotPlan::StartNow => {
+                    core.run_claude_live_tick(|_| {}).await;
+                }
+                crate::claude_live_lane::SlotPlan::DueAt(at) => {
+                    clock.set(at);
+                    core.run_claude_live_tick(|_| {}).await;
+                    clock.set(BASE_T + step * 60);
+                }
+                crate::claude_live_lane::SlotPlan::NoRead => {}
+            }
+        }
         core.run_claude_live_tick(|_| {}).await;
     }
 
@@ -367,6 +390,19 @@ async fn defect_b_backoff_measured_from_last_attempt_with_no_cache_and_stale_cac
 
     for step in 0..=75 {
         clock2.set(BASE_T + step * 60);
+        if step % 5 == 0 {
+            match engine2.open_read_slot(clock2.get()) {
+                crate::claude_live_lane::SlotPlan::StartNow => {
+                    core2.run_claude_live_tick(|_| {}).await;
+                }
+                crate::claude_live_lane::SlotPlan::DueAt(at) => {
+                    clock2.set(at);
+                    core2.run_claude_live_tick(|_| {}).await;
+                    clock2.set(BASE_T + step * 60);
+                }
+                crate::claude_live_lane::SlotPlan::NoRead => {}
+            }
+        }
         core2.run_claude_live_tick(|_| {}).await;
     }
     let offsets2: Vec<i64> = starts2
@@ -423,7 +459,7 @@ async fn defect_c_publishes_checking_ok_and_checking_backoff_with_unchanged_wind
 
     let fail_next = Arc::new(AtomicBool::new(false));
     let fail_cb = fail_next.clone();
-    let (core, _) = build_runtime(
+    let (core, engine) = build_runtime(
         &clock,
         sources.clone(),
         Arc::new(move || {
@@ -445,8 +481,12 @@ async fn defect_c_publishes_checking_ok_and_checking_backoff_with_unchanged_wind
         None,
     );
 
-    // Tick 1: starts native read -> must emit BOTH "checking" and "ok" even
-    // though the windows stayed at 25.0%.
+    // The scheduler publishes its plan: next shared tick at BASE_T+300.
+    engine.tick_schedule.set(Some((BASE_T + 300, 300)));
+
+    // Tick 1 (a shared cycle opens the read slot): starts native read -> must
+    // emit BOTH "checking" and "ok" even though the windows stayed at 25.0%.
+    engine.open_read_slot(BASE_T);
     let mut snaps = Vec::new();
     core.run_claude_live_tick(|s| snaps.push(s)).await;
     let states: Vec<&str> = snaps
@@ -464,22 +504,26 @@ async fn defect_c_publishes_checking_ok_and_checking_backoff_with_unchanged_wind
             .as_deref()
             .expect("ok snapshot carries nextCheckAt"),
     );
-    // Replay while idle (30m) must schedule 30m from attempt.
-    assert_eq!(scheduled_next, BASE_T + 30 * 60);
+    // The replay leaves the floor from the attempt: the next shared tick.
+    assert_eq!(scheduled_next, BASE_T + 300);
 
-    // Idle ticks before scheduled_next must emit ZERO snapshots (nextCheckAt
-    // must not trigger publishes on a timer).
+    // Idle ticks before the next cycle must emit ZERO snapshots (nextCheckAt
+    // must not trigger publishes on a timer). The scheduler's plan stays at
+    // the next 5-minute boundary.
     let mut idle_emits = 0usize;
-    for offset in [5, 60, 300, 900, 1795] {
+    for offset in [5, 60, 299] {
         clock.set(BASE_T + offset);
+        engine.tick_schedule.set(Some((BASE_T + 300, 300)));
         core.run_claude_live_tick(|_| idle_emits += 1).await;
     }
     assert_eq!(idle_emits, 0, "idle ticks must not publish");
 
-    // Next attempt fails -> must emit BOTH "checking" and "backoff" with
-    // windows still unchanged at 25.0%.
+    // The next cycle opens its slot; the attempt fails -> must emit BOTH
+    // "checking" and "backoff" with windows still unchanged at 25.0%.
     fail_next.store(true, Ordering::SeqCst);
     clock.set(scheduled_next);
+    engine.tick_schedule.set(Some((BASE_T + 600, 300)));
+    engine.open_read_slot(scheduled_next);
     let mut fail_snaps = Vec::new();
     core.run_claude_live_tick(|s| fail_snaps.push(s)).await;
     let fail_states: Vec<&str> = fail_snaps
@@ -496,9 +540,9 @@ async fn defect_c_publishes_checking_ok_and_checking_backoff_with_unchanged_wind
             .as_deref()
             .expect("backoff snapshot carries nextCheckAt"),
     );
+    // Backoff 10 min from the attempt -> the first expected tick at/after it.
     assert_eq!(backoff_next, scheduled_next + 10 * 60);
 }
-
 // =========================================================================
 // Defect d: concurrent publish during read never leaves "checking" stuck;
 //           panic in native reader clears in-flight and publishes "backoff"
@@ -558,6 +602,8 @@ async fn defect_d_final_state_publishes_after_concurrent_publish_and_clears_in_f
     let core_task = core.clone();
     let emitted = Arc::new(Mutex::new(Vec::new()));
     let emitted_task = emitted.clone();
+    // A shared cycle opens the read slot; the lane tick then starts the read.
+    engine.open_read_slot(clock.get());
     let handle = tokio::spawn(async move {
         core_task
             .run_claude_live_tick(|snap| emitted_task.lock().unwrap().push(snap))
@@ -639,6 +685,8 @@ async fn defect_d_final_state_publishes_after_concurrent_publish_and_clears_in_f
     );
 
     let mut panic_snaps = Vec::new();
+    // A shared cycle opens the read slot for the panicking read.
+    engine2.open_read_slot(clock2.get());
     core2
         .run_claude_live_tick(|snap| panic_snaps.push(snap))
         .await;
@@ -649,9 +697,10 @@ async fn defect_d_final_state_publishes_after_concurrent_publish_and_clears_in_f
         .collect();
     assert_eq!(panic_states, vec!["checking", "backoff"]);
 
-    // After 10-min backoff, recovery succeeds.
+    // After 10-min backoff, recovery succeeds in the next cycle's slot.
     should_panic.store(false, Ordering::SeqCst);
     clock2.advance(10 * 60);
+    engine2.open_read_slot(clock2.get());
     core2.run_claude_live_tick(|_| {}).await;
     let recovered = core2.snapshot();
     assert_eq!(
@@ -662,11 +711,12 @@ async fn defect_d_final_state_publishes_after_concurrent_publish_and_clears_in_f
 }
 
 // =========================================================================
-// Defect e: unrelated .claude.json writes do not count as activity; lane idles
+// Defect e: unrelated .claude.json writes neither publish spuriously nor
+//           start native reads outside a read slot
 // =========================================================================
 
 #[tokio::test]
-async fn defect_e_unrelated_cache_writes_do_not_prevent_idling() {
+async fn defect_e_unrelated_cache_writes_do_not_publish_or_start_reads_outside_a_slot() {
     let clock = FakeClock::new(BASE_T);
     let sources = FakeSourceReader::new();
     // StatusLine is newer (40%) than cache (35%), so merged != raw cache,
@@ -726,10 +776,11 @@ async fn defect_e_unrelated_cache_writes_do_not_prevent_idling() {
 
     // Initial tick seeds state.
     core.run_claude_live_tick(|_| {}).await;
-    assert_eq!(engine.lane_snapshot().last_activity_s, Some(BASE_T));
 
     // Advance 2 hours; every 2 minutes Claude Code writes an unrelated key to
     // `.claude.json` (cache stamp bumps, cachedUsageUtilization unchanged).
+    // No shared cycle runs, so no read slot ever opens: no native read may
+    // start, and unrelated writes must not publish spuriously.
     let mut spurious_publishes = 0usize;
     let mut prev_health = claude_entry(&core.snapshot()).health;
     for min in 1..=120 {
@@ -737,25 +788,22 @@ async fn defect_e_unrelated_cache_writes_do_not_prevent_idling() {
         clock.set(t);
         if min % 2 == 0 {
             sources.bump_cache_stamp_only();
-            let before_starts = starts.lock().unwrap().len();
-            let mut emitted_here = Vec::new();
-            core.run_claude_live_tick(|s| emitted_here.push(s)).await;
-            let after_starts = starts.lock().unwrap().len();
-            if after_starts == before_starts {
-                for snap in emitted_here {
-                    let h = claude_entry(&snap).health;
-                    // Only a real Live -> Stale freshness transition may publish.
-                    if h == prev_health {
-                        spurious_publishes += 1;
-                    }
-                    prev_health = h;
-                }
-            } else {
-                prev_health = claude_entry(&core.snapshot()).health;
+        }
+        let before_starts = starts.lock().unwrap().len();
+        let mut emitted_here = Vec::new();
+        core.run_claude_live_tick(|s| emitted_here.push(s)).await;
+        assert_eq!(
+            starts.lock().unwrap().len(),
+            before_starts,
+            "no native read may start outside a read slot (minute {min})"
+        );
+        for snap in emitted_here {
+            let h = claude_entry(&snap).health;
+            // Only a real Live -> Stale freshness transition may publish.
+            if h == prev_health {
+                spurious_publishes += 1;
             }
-        } else {
-            core.run_claude_live_tick(|_| {}).await;
-            prev_health = claude_entry(&core.snapshot()).health;
+            prev_health = h;
         }
     }
 
@@ -763,33 +811,20 @@ async fn defect_e_unrelated_cache_writes_do_not_prevent_idling() {
         spurious_publishes, 0,
         "unrelated .claude.json writes must not trigger spurious publishes"
     );
+
+    // A shared cycle opens a read slot: once the lane is due (here: the
+    // known reset's post-reset instant), the read starts inside the slot.
+    let due = BASE_T + 18_000 + 60;
+    clock.set(due);
+    let plan = engine.open_read_slot(due);
+    assert_eq!(plan, crate::claude_live_lane::SlotPlan::StartNow);
+    core.run_claude_live_tick(|_| {}).await;
     assert_eq!(
-        engine.lane_snapshot().last_activity_s,
-        Some(BASE_T),
-        "unrelated .claude.json writes must not advance last_activity_s"
-    );
-    // In 2 hours with no real activity: active 5m until +15m, then 15m during
-    // first idle hour (+15m..+75m), then 30m after +75m -> far fewer than the
-    // 24 starts an active-stuck lane would make!
-    let start_list = starts.lock().unwrap().clone();
-    assert!(
-        start_list.len() <= 9,
-        "lane must idle down to 15m then 30m, got {} starts: {:?}",
-        start_list.len(),
-        start_list
-            .iter()
-            .map(|t| (t - BASE_T) / 60)
-            .collect::<Vec<_>>()
-    );
-    // Verify the final gap reached 30 minutes plus the fetch-anchor margin.
-    let last_gap = start_list[start_list.len() - 1] - start_list[start_list.len() - 2];
-    assert_eq!(
-        last_gap,
-        30 * 60 + crate::claude_live_lane::FETCH_ANCHOR_MARGIN_S,
-        "final idle spacing must be 30 min plus the fetch-anchor margin"
+        starts.lock().unwrap().as_slice(),
+        &[due],
+        "the slotted read must start when the lane is due"
     );
 }
-
 // =========================================================================
 // Defect f: post-reset read fires 60 s after reset even after expired window
 //           was removed at reset
@@ -800,9 +835,8 @@ async fn defect_f_post_reset_read_fires_after_expired_window_removed() {
     let reset_at = BASE_T + 120;
     let clock = FakeClock::new(BASE_T);
     let sources = FakeSourceReader::new();
-    // Fresh server reading at BASE_T - 60 (does not trigger an immediate read
-    // on the seed tick); then lane is idle (30m interval -> regular next check
-    // would be BASE_T + 29m, long after reset_at + 60 = BASE_T + 3m).
+    // Fresh server reading at BASE_T - 60; the known reset's post-reset
+    // one-shot (reset_at + 60) is the only read due before the next slot.
     sources.set_cache(Some(CacheReading {
         fetched_at_ms: (BASE_T - 60) * 1000,
         five_hour: Some(CacheWindow {
@@ -820,7 +854,7 @@ async fn defect_f_post_reset_read_fires_after_expired_window_removed() {
     let clock_cb = clock.clone();
     let sources_cb = sources.clone();
 
-    let (core, engine) = build_runtime(
+    let (core, _engine) = build_runtime(
         &clock,
         sources.clone(),
         Arc::new(move || {
@@ -850,12 +884,9 @@ async fn defect_f_post_reset_read_fires_after_expired_window_removed() {
         None,
     );
 
-    // Seed state at BASE_T, push last_activity back so we are firmly idle (30m).
+    // Seed state at BASE_T. No read slot is open, so no regular read starts;
+    // only the post-reset one-shot may fire later.
     core.run_claude_live_tick(|_| {}).await;
-    {
-        let mut s = engine.state.lock().unwrap();
-        s.lane.last_activity_s = Some(BASE_T - 7200);
-    }
     // Check that 5-hour is currently shown.
     assert_eq!(limit_percent(claude_entry(&core.snapshot()), "5-hour"), Some(65.0));
 
@@ -900,7 +931,7 @@ async fn defect_g_cache_missing_merges_and_shows_native_observation() {
     let native_pct = Arc::new(Mutex::new(37.0f64));
     let pct_cb = native_pct.clone();
 
-    let (core, _) = build_runtime(
+    let (core, engine) = build_runtime(
         &clock,
         sources.clone(),
         Arc::new(move || {
@@ -921,7 +952,9 @@ async fn defect_g_cache_missing_merges_and_shows_native_observation() {
         None,
     );
 
-    // First tick: native read runs while `.claude.json` cache key is missing.
+    // First tick (a shared cycle opens the read slot): native read runs while
+    // `.claude.json` cache key is missing.
+    engine.open_read_slot(clock.get());
     core.run_claude_live_tick(|_| {}).await;
     let snap1 = core.snapshot();
     let claude1 = claude_entry(&snap1);
@@ -939,6 +972,7 @@ async fn defect_g_cache_missing_merges_and_shows_native_observation() {
     // Second read 15m later with UNCHANGED values: observation time must NOT
     // advance on an unproven cache-missing replay.
     clock.advance(15 * 60);
+    engine.open_read_slot(clock.get());
     core.run_claude_live_tick(|_| {}).await;
     let snap2 = core.snapshot();
     assert_eq!(
@@ -950,6 +984,7 @@ async fn defect_g_cache_missing_merges_and_shows_native_observation() {
     // Third read 15m later with CHANGED 5-hour (42%): updates value & advances observedAt.
     *native_pct.lock().unwrap() = 42.0;
     clock.advance(15 * 60);
+    engine.open_read_slot(clock.get());
     core.run_claude_live_tick(|_| {}).await;
     let snap3 = core.snapshot();
     let claude3 = claude_entry(&snap3);
@@ -972,7 +1007,7 @@ async fn defect_h_next_check_at_matches_exact_start_time_across_modes() {
     let starts = Arc::new(AtomicUsize::new(0));
     let starts_cb = starts.clone();
 
-    let (core, _) = build_runtime(
+    let (core, engine) = build_runtime(
         &clock,
         sources.clone(),
         Arc::new(move || {
@@ -1006,9 +1041,11 @@ async fn defect_h_next_check_at_matches_exact_start_time_across_modes() {
         None,
     );
 
-    // Helper: assert the published nextCheckAt is the EXACT second the next start fires.
+    // Helper: assert the published nextCheckAt is the EXACT second the next
+    // start fires — in the shared cycle that opens its read slot then.
     async fn assert_next_check_is_exact(
         core: &Arc<RuntimeCore>,
+        engine: &Arc<ClaudeLiveEngine>,
         clock: &FakeClock,
         starts: &AtomicUsize,
     ) {
@@ -1022,6 +1059,7 @@ async fn defect_h_next_check_at_matches_exact_start_time_across_modes() {
                 .expect("nextCheckAt present"),
         );
         let before = starts.load(Ordering::SeqCst);
+        // One second before: no cycle, no slot — the metadata tick must not start.
         clock.set(next_at - 1);
         core.run_claude_live_tick(|_| {}).await;
         assert_eq!(
@@ -1029,7 +1067,10 @@ async fn defect_h_next_check_at_matches_exact_start_time_across_modes() {
             before,
             "must NOT start 1s before nextCheckAt"
         );
+        // At nextCheckAt a shared cycle opens its slot: the read starts exactly then.
         clock.set(next_at);
+        engine.tick_schedule.set(Some((next_at + 300, 300)));
+        engine.open_read_slot(next_at);
         core.run_claude_live_tick(|_| {}).await;
         assert_eq!(
             starts.load(Ordering::SeqCst),
@@ -1038,14 +1079,18 @@ async fn defect_h_next_check_at_matches_exact_start_time_across_modes() {
         );
     }
 
-    // 1. Initial read -> ok (idle first hour: 15m).
+    // The scheduler publishes its plan: next shared tick at BASE_T+300.
+    engine.tick_schedule.set(Some((BASE_T + 300, 300)));
+
+    // 1. Initial read in the first cycle's slot -> ok.
+    engine.open_read_slot(BASE_T);
     core.run_claude_live_tick(|_| {}).await;
     assert_eq!(starts.load(Ordering::SeqCst), 1);
-    assert_next_check_is_exact(&core, &clock, &starts).await;
+    assert_next_check_is_exact(&core, &engine, &clock, &starts).await;
 
     // 2. Failure -> backoff (10m).
     *mode.lock().unwrap() = "fail";
-    assert_next_check_is_exact(&core, &clock, &starts).await;
+    assert_next_check_is_exact(&core, &engine, &clock, &starts).await;
     assert_eq!(
         claude_entry(&core.snapshot()).claude_live.as_ref().unwrap().state,
         "backoff"
@@ -1053,7 +1098,7 @@ async fn defect_h_next_check_at_matches_exact_start_time_across_modes() {
 
     // 3. UnsupportedCli -> unavailable (60m).
     *mode.lock().unwrap() = "unavail";
-    assert_next_check_is_exact(&core, &clock, &starts).await;
+    assert_next_check_is_exact(&core, &engine, &clock, &starts).await;
     assert_eq!(
         claude_entry(&core.snapshot()).claude_live.as_ref().unwrap().state,
         "unavailable"
@@ -1061,13 +1106,12 @@ async fn defect_h_next_check_at_matches_exact_start_time_across_modes() {
 
     // 4. Recovery after 60m -> ok.
     *mode.lock().unwrap() = "ok";
-    assert_next_check_is_exact(&core, &clock, &starts).await;
+    assert_next_check_is_exact(&core, &engine, &clock, &starts).await;
     assert_eq!(
         claude_entry(&core.snapshot()).claude_live.as_ref().unwrap().state,
         "ok"
     );
 }
-
 // =========================================================================
 // Defect i (runtime path): startup with no previous rejects lower statusLine
 // =========================================================================
@@ -1330,6 +1374,9 @@ async fn switch_off_during_read_blocks_late_publish_and_subsequent_io() {
         None,
     );
 
+    // A shared cycle opens the read slot; the due read starts inside it.
+    engine.open_read_slot(BASE_T);
+
     let emitted = Arc::new(Mutex::new(Vec::new()));
     let emitted_task = emitted.clone();
     let core_task = core.clone();
@@ -1446,15 +1493,15 @@ struct SimDayReport {
 }
 
 async fn run_simulated_24h_day(mode: SimNativeMode) -> SimDayReport {
-    // 24-hour schedule starting at BASE_T (00:00):
+    // 24-hour schedule starting at BASE_T (00:00), with shared runtime cycles
+    // every 5 minutes (the resting Auto-refresh pace) opening read slots:
     // - 00:00..08:00 (8h work): external activity (statusLine receipts + usage
-    //   climbing) every 10 min; 5-hour window resets at 03:00 and 08:00;
-    //   high usage >=80% between 07:00 and 08:00.
+    //   climbing) every 10 min; 5-hour window resets at 03:00 and 08:00.
     // - 08:00..16:00 (8h idle): no activity; 5-hour window reset at 08:00
-    //   triggers post-reset read at 08:01; lane cools 5m -> 15m -> 30m.
+    //   triggers a post-reset one-shot read at 08:01 (outside any slot).
     // - 16:00..22:00 (6h sleep): computer suspended, no ticks run.
     // - 22:00: resume event (`note_claude_resume`), post-resume read at 22:01.
-    // - 22:00..24:00 (2h quiet idle): 30m cadence.
+    // - 22:00..24:00 (2h quiet): slotted reads resume with the cycles.
     let clock = FakeClock::new(BASE_T);
     let sources = FakeSourceReader::new();
     let history_path = temp_file("sim24h", "quota-history-v1.json");
@@ -1494,7 +1541,7 @@ async fn run_simulated_24h_day(mode: SimNativeMode) -> SimDayReport {
     let seven_cb = server_seven_pct.clone();
     let rst_cb = server_five_reset.clone();
 
-    let (core, _) = build_runtime(
+    let (core, engine) = build_runtime(
         &clock,
         sources.clone(),
         Arc::new(move || {
@@ -1557,8 +1604,9 @@ async fn run_simulated_24h_day(mode: SimNativeMode) -> SimDayReport {
     // matching exact minute boundaries for 5m/10m/15m/20m/30m/40m/60m and +60s events.
     let mut minute = 0i64;
     while minute <= 24 * 60 {
-        // Sleep from 16:00 (960m) to 22:00 (1320m): no ticks while asleep.
-        if minute == 16 * 60 + 1 {
+        // Sleep from 16:00 (960m) to 22:00 (1320m): the computer suspends at
+        // 16:00 sharp, so the 16:00 cycle never runs and no ticks run asleep.
+        if minute == 16 * 60 {
             minute = 22 * 60;
             clock.set(BASE_T + minute * 60);
             core.note_claude_resume();
@@ -1607,6 +1655,24 @@ async fn run_simulated_24h_day(mode: SimNativeMode) -> SimDayReport {
             );
         }
 
+        // The shared runtime cycle: every 5 minutes (the resting Auto-refresh
+        // pace) a cycle opens a read slot for the Claude lane; a due read
+        // starts inside it, precisely waited when it becomes due mid-slot.
+        if minute % 5 == 0 {
+            match engine.open_read_slot(t) {
+                crate::claude_live_lane::SlotPlan::StartNow => {
+                    core.run_claude_live_tick(|_| snapshots_emitted += 1).await;
+                }
+                crate::claude_live_lane::SlotPlan::DueAt(at) => {
+                    clock.set(at);
+                    core.run_claude_live_tick(|_| snapshots_emitted += 1).await;
+                    clock.set(t);
+                }
+                crate::claude_live_lane::SlotPlan::NoRead => {}
+            }
+        }
+        // The metadata tick (modeled at 1 min granularity): free local
+        // updates and one-shot events (post-reset, post-resume).
         core.run_claude_live_tick(|_| snapshots_emitted += 1).await;
         minute += 1;
     }
@@ -1651,16 +1717,7 @@ async fn simulated_24h_day_normal_work_idle_sleep_resume_and_resets() {
         report.history_points,
         report.final_state
     );
-    // 8h work @ 5m+margin (~80 starts) + 1st idle hr @ 15m+margin (~4)
-    // + 7h idle @ 30m+margin (~14) + post-reset +60s + post-resume +60s
-    // + 2h quiet @ 30m+margin (~4) => ~95..115 starts.
-    assert!(
-        (95..=115).contains(&report.start_times.len()),
-        "normal 24h day starts out of expected range: count={}, min_gap={}s, max/hr={}",
-        report.start_times.len(),
-        report.min_gap_s,
-        report.max_starts_in_any_hour
-    );
+    // Hard safety limits hold across the whole day.
     assert!(
         report.min_gap_s >= 5 * 60,
         "5-min floor violated: min_gap={}s",
@@ -1671,32 +1728,48 @@ async fn simulated_24h_day_normal_work_idle_sleep_resume_and_resets() {
         "rolling 12/hr cap violated: max/hr={}",
         report.max_starts_in_any_hour
     );
+    // Slotted reads track every SECOND 5-minute cycle through the 18 awake
+    // hours (216 cycles -> ~108 reads): the CLI cache-lifetime gate anchors
+    // 340 s past each true fetch, so the tick right after a read would only
+    // replay the cache. One-shots (resume, post-reset) add a few more.
+    assert!(
+        (100..=125).contains(&report.start_times.len()),
+        "normal 24h day starts out of expected range: count={}, min_gap={}s, max/hr={}",
+        report.start_times.len(),
+        report.min_gap_s,
+        report.max_starts_in_any_hour
+    );
     // Post-resume read MUST fire at 22:01 (BASE_T + 22*3600 + 60).
     let resume_target = BASE_T + 22 * 3600 + 60;
     assert!(
         report.start_times.contains(&resume_target),
         "post-resume read must fire at 22:01"
     );
-    // During deep idle (10:00..16:00), consecutive gaps must be 30 min plus
-    // the fetch-anchor margin.
-    let deep_idle: Vec<i64> = report
-        .start_times
-        .iter()
-        .copied()
-        .filter(|&t| t >= BASE_T + 10 * 3600 && t <= BASE_T + 16 * 3600)
-        .collect();
-    assert!(deep_idle.len() >= 10, "expected steady 30m idle checks");
-    for w in deep_idle.windows(2) {
-        assert_eq!(
-            w[1] - w[0],
-            30 * 60 + crate::claude_live_lane::FETCH_ANCHOR_MARGIN_S,
-            "deep idle gap must be 30m plus the fetch-anchor margin"
+    // Post-reset one-shots fire at the first opportunity at/after reset+60s
+    // (03:00 and 08:00 resets; the floor may push them to the next cycle).
+    for reset in [BASE_T + 3 * 3600, BASE_T + 8 * 3600] {
+        let window_open = reset + 60;
+        let window_close = reset + 60 + 300;
+        assert!(
+            report
+                .start_times
+                .iter()
+                .any(|&t| t >= window_open && t <= window_close),
+            "post-reset read must fire within 5 min after {:?}",
+            reset
         );
     }
+    // No reads while asleep (16:00..22:00).
+    assert!(
+        report
+            .start_times
+            .iter()
+            .all(|&t| !(BASE_T + 16 * 3600..BASE_T + 22 * 3600).contains(&t)),
+        "no read may start while the computer sleeps"
+    );
     assert_eq!(report.final_state, "ok");
     assert!(report.history_points > 0);
 }
-
 #[tokio::test]
 async fn simulated_24h_day_every_read_failing_backs_off_cleanly() {
     let report = run_simulated_24h_day(SimNativeMode::AllFail).await;
@@ -2025,7 +2098,7 @@ async fn restart_seeds_floor_and_persists_start_before_launch() {
             seven_day: None,
         })
     });
-    let (core, _engine) =
+    let (core, engine) =
         build_runtime_with_store(&clock, sources.clone(), native_reader, store.clone(), None);
     sources.set_cache(Some(CacheReading {
         fetched_at_ms: BASE_T * 1000,
@@ -2040,9 +2113,10 @@ async fn restart_seeds_floor_and_persists_start_before_launch() {
     core.run_claude_live_tick(|_| {}).await;
     assert_eq!(reader_calls.load(Ordering::SeqCst), 0);
 
-    // Tick 2: past the active cadence, a read starts. The start must be
-    // persisted BEFORE the reader launches claude.exe.
+    // Tick 2: a shared cycle opens the slot and the due read starts inside
+    // it. The start must be persisted BEFORE the reader launches claude.exe.
     clock.set(BASE_T + 400);
+    engine.open_read_slot(BASE_T + 400);
     core.run_claude_live_tick(|_| {}).await;
     assert_eq!(reader_calls.load(Ordering::SeqCst), 1, "read started");
     assert!(
@@ -2071,6 +2145,7 @@ async fn restart_seeds_floor_and_persists_start_before_launch() {
     let (core2, engine2) =
         build_runtime_with_store(&clock, sources.clone(), native2, store2, None);
     clock.set(BASE_T + 460); // 60s after the persisted attempt
+    engine2.open_read_slot(BASE_T + 460); // a cycle ran; the floor must win over the slot
     core2.run_claude_live_tick(|_| {}).await;
     assert_eq!(
         calls2.load(Ordering::SeqCst),
@@ -2081,8 +2156,9 @@ async fn restart_seeds_floor_and_persists_start_before_launch() {
     assert_eq!(snap.last_native_attempt_s, Some(BASE_T + 400));
     assert_eq!(snap.start_times, vec![BASE_T + 400]);
 
-    // After the floor expires the restarted engine reads again.
+    // After the floor expires the restarted engine reads again in a slot.
     clock.set(BASE_T + 800);
+    engine2.open_read_slot(BASE_T + 800);
     core2.run_claude_live_tick(|_| {}).await;
     assert_eq!(calls2.load(Ordering::SeqCst), 1, "read resumes after the floor");
 }
@@ -2265,6 +2341,7 @@ async fn prepare_panic_after_record_start_recovers_and_publishes() {
         st.lane.fired_resets.clear();
     }
     clock.set(BASE_T + 700);
+    engine.open_read_slot(BASE_T + 700);
     core.run_claude_live_tick(|_| {}).await;
     assert_eq!(
         reader_calls.load(Ordering::SeqCst),
@@ -2298,7 +2375,8 @@ async fn gated_read_skips_launch_and_rolls_back_when_switch_off() {
     let engine = ClaudeLiveEngine::new(clock.fn_arc(), Arc::new(sources.clone()), native_reader)
         .with_schedule_store(store.clone());
 
-    // Drive a real start decision through the prepare pass.
+    // A shared cycle opens the read slot, then the prepare pass decides.
+    engine.open_read_slot(BASE_T + 400);
     let plan = engine.prepare_tick_blocking(true, None);
     let crate::claude_live_runtime::TickPlan::StartNativeRead {
         start_s,
@@ -2336,6 +2414,7 @@ async fn gated_read_skips_launch_and_rolls_back_when_switch_off() {
     );
 
     // With the switch still ON the same gate launches the read.
+    engine.open_read_slot(BASE_T + 400);
     let plan2 = engine.prepare_tick_blocking(true, None);
     let crate::claude_live_runtime::TickPlan::StartNativeRead {
         start_s: s2,

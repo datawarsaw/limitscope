@@ -8,6 +8,75 @@
 
 ## Current status
 
+- 0.8.57 candidate — One shared tick, fast tick while limits move, reading
+  age on every floating card. (1) Claude's native CLI read now starts only
+  inside a ~30 s read slot opened by every shared cycle (scheduled, manual,
+  wake, reset wake, reconnect); the idle slowdown (15/30 min) and the
+  high-usage interval are deleted — the shared tick is the cadence. Review
+  A1 added the CLI cache-lifetime gate: a regular read also waits for
+  `last_server_fetch_s + CLI_CACHE_LIFETIME_S` (340 s; measured live
+  2026-12-25 — true fetches at cache ages 301.0/332.6 s, replays up to
+  334.5 s — kept in the constant's comment, future-skew filter kept), so a
+  read inside the gate would only replay the cache. Result: Claude reads
+  every SECOND tick (10 min) at the resting 5 min pace and every THIRD tick
+  (6 min) at the 2 min fast pace; a replay keeps only the normal 5 min
+  floor and never moves the anchor; one-shot events (reset+60 s, resume+60 s)
+  keep their own eligibility (safety limits only, never the gate); an
+  external fetch moves the gate. Hard limits unchanged: 5-min floor since
+  last attempt, 12 starts/rolling hour, backoff steps, unavailable retry,
+  persisted schedule state, switch-off checks, never a second concurrent
+  read. `claude_live_lane.rs` (`open_read_slot`/`SlotPlan`,
+  `native_read_decision`, `next_start_at_s` without a cadence term,
+  `regular_cache_gate_at_s`, `next_check_at_s` = first expected shared tick
+  at or after eligibility incl. the gate) + `claude_live_runtime.rs` +
+  `runtime.rs` (`open_claude_read_slot` at the top of every `run_cycle`,
+  precise DueAt wakeup via the snapshot emitter). (2) New `src-tauri/src/pace.rs`: resting
+  pace = the Auto-refresh setting; when it is 5 min and any monitored
+  window's usedPercent rises vs the previous reading of the same account,
+  window and reset period, the shared tick runs every 2 min until 10 min
+  quiet; settings 1/15/30 never change; any 429/cooldown answer blocks the
+  fast tick for 30 min; mid-interval movement pulls the deadline forward to
+  2 min after the last cycle start, never sooner. Review A2: the reset-period
+  comparison uses the project's shared `SAME_WINDOW_TOLERANCE_S` (300 s,
+  imported from `claude_statusline`, no new variant) — both stamps missing =
+  same period; a restated reset shifted 1-300 s still counts, a real reset
+  or correction never does. Measured on a read-only temp copy of the live
+  quota-history (copy deleted after): within one period the reset_at string
+  differs in 18.6% of openai-codex, 18.9% of openai-codex:secondary and 6.1%
+  of antigravity consecutive pairs (shifts 1-300 s, max exactly at the
+  tolerance), 0% for claude-code; replaying the last 24 h through the new
+  detector would have run the fast pace 13.1 h of 24 h (54.5%, upper bound —
+  no 429 data in history for the 30-min block). History cap per window
+  raised 500 -> 800 (`QUOTA_HISTORY_MAX_PER_WINDOW`) so 24 h of 2-min ticks
+  fit; worst-case history file ~1.4 MB -> ~2 MB; docs/history-contract.md
+  and docs/local-data-controls-v0.7.md updated. Usage-intelligence scan
+  stays incremental (cursor-based). (3) `FloatingProviderPopover` only: the
+  LAST line of every card is "Updated N min ago" (`.fq-popover-note`,
+  `formatReadingAge`, amber `.is-degraded` when statusClass is stale, no
+  line when no valid time, plain text not a live region, keeps counting via
+  the parent clock). Claude uses the OLDER of the shown windows'
+  `observedAt`, falling back to the live block's `observedAt` then the
+  entry's (review A3; `cardReadingObservedAt` in `src/lib/floatingQuota.ts`);
+  per-row ages dropped on this card. Replaces "Checked <time>" and Claude's
+  next-check lines here; `popoverCardNote` (`src/lib/v03Integration.ts`)
+  keeps reason-only notes (no times) so no age is stated twice. Dashboard,
+  wallets popover and bar unchanged. Simulation tests (fake clock, real
+  decision functions, cache model incl.): 24 h at 5-min ticks with 0-2 s
+  jitter and 3-20 s reads — 144/288 ticks read (every second tick),
+  144/144 every-second-tick opportunities true fetches, 0 replays, min gap
+  598 s, max 12/rolling hour; 6 h at 2-min ticks — 60/180 reads (every third
+  tick), 60/60 opportunities true fetches, 0 replays, max start drift 1 s
+  (never past the 30 s slot); pace 5->2->5 with the 30-min rate-limit block;
+  backoff/unavailable win over the slot; the gate holds regular reads while
+  one-shots keep their own eligibility. Runtime-level 24 h sims: normal day
+  109 starts (every second cycle + one-shots), min gap 300 s, max 7/hr. S8 fingerprints in
+  `scripts/verify-release-integrity.mjs` updated for the reviewed
+  `claude_live_lane.rs` / `claude_live_runtime.rs` changes (the documented
+  reviewed-graph update; the minisign trust root is untouched). Version
+  surfaces bumped to 0.8.57 (package.json, package-lock.json,
+  tauri.conf.json, Cargo.toml, Cargo.lock). See
+  [release notes](../docs/release-notes-v0.8.57.md).
+
 - 0.8.56 candidate — Startup race fix. Owner report on 0.8.55 (Settings):
   "state not managed for field `handle` on command `set_refresh_interval`.
   You must call `.manage()` before using this command." Cause (confirmed in
