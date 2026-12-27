@@ -1,0 +1,4 @@
+{
+  "note": "Accepted npm advisories for `npm audit --omit=dev` (LimitScope 0.8.58). One entry per accepted module, each with the reason it is accepted. Anything not listed here fails scripts/audit-npm-gate.mjs and the audit.yml workflow. The human-readable mirror with the full reasoning lives in docs/accepted-advisories.md; keep the two in sync, and re-check this file on every dependency update. The production dependency tree currently has NO known advisories, so the list is empty.",
+  "accepted": []
+}

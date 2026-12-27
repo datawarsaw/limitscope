@@ -76,12 +76,16 @@ pub(crate) fn resolve_bailian_launch(path: &OsString) -> Result<BailianLaunch, P
     let mut shim_dir: Option<PathBuf> = None;
     for dir in std::env::split_paths(path) {
         if node_on_path.is_none() {
-            node_on_path = existing_file(&dir, &["node.exe", "node"]);
+            // Only an absolute path on a local fixed drive identifies a
+            // program this app will launch (no UNC, no relative, no
+            // removable or network drive); the lookup order is unchanged.
+            node_on_path = existing_file(&dir, &["node.exe", "node"])
+                .filter(|candidate| crate::child_process::is_local_fixed_drive_path(candidate));
         }
         if script.is_none() {
             if existing_file(&dir, &["bl.cmd", "bl", "bailian.cmd", "bailian"]).is_some() {
                 let candidate = dir.join("node_modules/bailian-cli/dist/bailian.mjs");
-                if candidate.is_file() {
+                if candidate.is_file() && crate::child_process::is_local_fixed_drive_path(&candidate) {
                     script = Some(candidate);
                     shim_dir = Some(dir);
                 }
@@ -96,7 +100,10 @@ pub(crate) fn resolve_bailian_launch(path: &OsString) -> Result<BailianLaunch, P
     })?;
     let node = shim_dir
         .as_ref()
-        .and_then(|dir| existing_file(dir, &["node.exe"]))
+        .and_then(|dir| {
+            existing_file(dir, &["node.exe"])
+                .filter(|candidate| crate::child_process::is_local_fixed_drive_path(candidate))
+        })
         .or(node_on_path)
         .ok_or_else(|| {
             ProviderError::new(
@@ -108,11 +115,31 @@ pub(crate) fn resolve_bailian_launch(path: &OsString) -> Result<BailianLaunch, P
 }
 
 async fn run_bailian(launch: &BailianLaunch) -> Result<String, ProviderError> {
+    // Defense in depth on top of the resolution-time filter: the launch
+    // itself refuses anything that is not an absolute path on a local fixed
+    // drive (no UNC, no relative, no removable or network drive).
+    if !crate::child_process::is_local_fixed_drive_path(&launch.node)
+        || !crate::child_process::is_local_fixed_drive_path(&launch.script)
+    {
+        return Err(ProviderError::transient(
+            "network",
+            "Could not start the Bailian CLI.",
+        ));
+    }
     let mut command = Command::new(&launch.node);
     command
         .arg(&launch.script)
         .args(token_plan_args())
         .env("NODE_USE_SYSTEM_CA", "1")
+        // Injection variables a hostile environment could use to steer the
+        // Node launch — module preloads (NODE_OPTIONS --require), module
+        // search paths (NODE_PATH) and extra certificate authorities
+        // (NODE_EXTRA_CA_CERTS) — are removed. The app sets NODE_USE_SYSTEM_CA
+        // itself above, so system and corporate CAs keep working through the
+        // OS store.
+        .env_remove("NODE_OPTIONS")
+        .env_remove("NODE_PATH")
+        .env_remove("NODE_EXTRA_CA_CERTS")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -121,26 +148,74 @@ async fn run_bailian(launch: &BailianLaunch) -> Result<String, ProviderError> {
     {
         command.creation_flags(0x0800_0000);
     }
-    let child = command
+    let mut child = command
         .spawn()
         .map_err(|_| ProviderError::transient("network", "Could not start the Bailian CLI."))?;
-    match tokio::time::timeout(COMMAND_TIMEOUT, child.wait_with_output()).await {
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    // Both streams are read CONCURRENTLY and capped while reading (never
+    // buffered without bound, never read after the cap): a child that fills
+    // one pipe cannot deadlock the other, and an oversized stream is
+    // detected the moment it crosses the cap, at which point the child is
+    // killed so the wait below returns instead of hanging on a full pipe.
+    let captured = tokio::time::timeout(COMMAND_TIMEOUT, async move {
+        let (stdout, stderr) = tokio::join!(
+            read_capped(stdout, MAX_OUTPUT_BYTES),
+            read_capped(stderr, MAX_OUTPUT_BYTES)
+        );
+        let oversized = stdout.as_ref().is_ok_and(|bytes| bytes.len() > MAX_OUTPUT_BYTES)
+            || stderr.as_ref().is_ok_and(|bytes| bytes.len() > MAX_OUTPUT_BYTES);
+        if oversized {
+            let _ = child.kill().await;
+        }
+        let status = child.wait().await;
+        (stdout, stderr, status, oversized)
+    })
+    .await;
+    match captured {
         Err(_) => {
             let mut error = ProviderError::transient("network", "Bailian CLI timed out.");
             error.transport_timeout = true;
             Err(error)
         }
-        Ok(Err(_)) => Err(ProviderError::transient(
-            "network",
-            "Could not read the Bailian CLI response.",
-        )),
-        Ok(Ok(output)) => {
-            if !output.status.success() {
-                return Err(cli_failure(&output.stdout, &output.stderr));
+        Ok((stdout, stderr, status, oversized)) => {
+            if oversized {
+                // A structured refusal, never a truncated parse.
+                return Err(unexpected(
+                    "Bailian CLI returned an oversized Token Plan response.",
+                ));
             }
-            stdout_text(&output.stdout)
+            let stdout = stdout.map_err(|_| {
+                ProviderError::transient("network", "Could not read the Bailian CLI response.")
+            })?;
+            let stderr = stderr.map_err(|_| {
+                ProviderError::transient("network", "Could not read the Bailian CLI response.")
+            })?;
+            let status = status.map_err(|_| {
+                ProviderError::transient("network", "Could not read the Bailian CLI response.")
+            })?;
+            if !status.success() {
+                return Err(cli_failure(&stdout, &stderr));
+            }
+            stdout_text(&stdout)
         }
     }
+}
+
+/// Reads one child stream up to `cap + 1` bytes and stops: the caller can
+/// distinguish an oversized stream (len > cap) from a complete one, and the
+/// pipe never holds more than the cap plus one byte in memory.
+async fn read_capped<R>(reader: Option<R>, cap: usize) -> std::io::Result<Vec<u8>>
+where
+    R: tokio::io::AsyncRead + Unpin,
+{
+    use tokio::io::AsyncReadExt;
+    let Some(reader) = reader else {
+        return Ok(Vec::new());
+    };
+    let mut buffer = Vec::new();
+    reader.take(cap as u64 + 1).read_to_end(&mut buffer).await?;
+    Ok(buffer)
 }
 
 fn cli_failure(stdout: &[u8], stderr: &[u8]) -> ProviderError {

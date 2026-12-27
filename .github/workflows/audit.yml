@@ -1,0 +1,67 @@
+name: Dependency audit
+
+# Dependency-advisory audit, deliberately SEPARATE from the release gate:
+# this workflow never signs, publishes, tags or releases anything, and
+# release.yml does not depend on it. It runs on every pull request and every
+# push to main so advisories are visible early, not at release time.
+#
+# - cargo audit reads src-tauri/Cargo.lock and applies the accepted
+#   advisories with their reasons from src-tauri/.cargo/audit.toml (mirrored
+#   for humans in docs/accepted-advisories.md). Anything not listed there
+#   fails the audit.
+# - npm audit --omit=dev covers production dependencies only; findings are
+#   compared against scripts/accepted-npm-advisories.json (one reason each)
+#   by scripts/audit-npm-gate.mjs. Anything not listed there fails.
+#
+# The token reads contents only; every action is pinned to a commit SHA.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: audit-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  cargo-audit:
+    name: cargo audit
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Setup stable Rust
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+
+      - name: Install cargo-audit
+        run: cargo install cargo-audit --locked
+
+      - name: Audit Rust dependencies
+        working-directory: src-tauri
+        run: cargo audit
+
+  npm-audit:
+    name: npm audit (production dependencies)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Setup Node
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 24.19.0
+          cache: npm
+
+      - name: Install frontend dependencies
+        run: npm ci --strict-allow-scripts
+
+      - name: Audit production dependencies against the accepted list
+        run: node scripts/audit-npm-gate.mjs

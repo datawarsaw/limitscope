@@ -114,6 +114,11 @@ description = "Show and focus the main dashboard window."
 commands.allow = ["open_main_window"]
 
 [[permission]]
+identifier = "allow-locate-ripple"
+description = "Show and close the locate beacon's ripple overlay. The overlay window's whole lifecycle is owned by these two Rust commands (fixed label prefix, app URL and geometry checks); the webview never creates or destroys a window itself."
+commands.allow = ["show_locate_ripple", "close_locate_ripple"]
+
+[[permission]]
 identifier = "allow-floating-drag-lifecycle"
 description = "Attach, detach and restore the Rust-owned floating drag lifecycle."
 commands.allow = [

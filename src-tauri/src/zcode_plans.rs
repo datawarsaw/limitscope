@@ -930,12 +930,20 @@ async fn fetch_plan_facts(
     if status == reqwest::StatusCode::FORBIDDEN {
         return Err(not_entitled());
     }
-    let body = response.bytes().await.map_err(|error| {
-        ProviderError::transient(
-            "network",
-            format!("ZCode plan-balance response was cut short: {error}"),
-        )
-    })?;
+    // The one shared bounded reader: an oversized body is a structured
+    // refusal, a cut-short read keeps the existing transport message.
+    let body = crate::http_body::read_bounded_body(response)
+        .await
+        .map_err(|error| match error {
+            crate::http_body::BodyReadError::Oversized => ProviderError::new(
+                "unexpected_response",
+                "ZCode plan-balance response was oversized.",
+            ),
+            crate::http_body::BodyReadError::Transport(error) => ProviderError::transient(
+                "network",
+                format!("ZCode plan-balance response was cut short: {error}"),
+            ),
+        })?;
     if !status.is_success() {
         return Err(ProviderError::http_failure(
             status,

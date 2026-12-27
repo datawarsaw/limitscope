@@ -6,12 +6,11 @@ right things to be skeptical about, so this page states what the app claims,
 how you can check each claim yourself on your own machine, and where each
 check stops short of proof.
 
-These notes describe the current source checkout, which includes work made
-after the public **v0.8.6** release. In particular, the ZCode reset-status
-request below is not present in the v0.8.6 installer. The verification
-commands are read-only PowerShell, need no administrator rights, and do not
-print credential material. Source references point to the code in this
-repository; runtime checks let you inspect the installed app on your machine.
+These notes describe the current source checkout and the current stable
+release line. The verification commands are read-only PowerShell, need no
+administrator rights, and do not print credential material. Source references
+point to the code in this repository; runtime checks let you inspect the
+installed app on your machine.
 
 ## The claims
 
@@ -207,7 +206,8 @@ embedded signing key.
 Honest limits of every check on this page:
 
 - **Claims describe the current code, not every future build.** Source- and
-  test-anchored claims are evidence of what the 0.8.4 lineage does today.
+  test-anchored claims are evidence of what the current release line does
+  today.
   There is no public reproducible-build path, so byte-identity between a
   release and its source of record cannot be independently recomputed by
   you.

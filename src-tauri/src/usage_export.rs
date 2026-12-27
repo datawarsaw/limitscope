@@ -108,7 +108,21 @@ pub struct UsageExportEnvelope {
     pub rows: Vec<UsageExportRow>,
 }
 
+/// Escapes one TEXT cell for RFC 4180 CSV, with formula-injection
+/// neutralisation: a cell whose first character is `=`, `+`, `-`, `@`, a tab
+/// or a carriage return would be executed as a formula when the CSV is
+/// opened in a spreadsheet (Excel, LibreOffice). Such a cell is prefixed
+/// with a single quote — the spreadsheet text marker — before the RFC 4180
+/// quoting, so it opens as literal text. Numeric columns never pass through
+/// this function (`usedPercent` is written raw), so they stay numeric.
 pub(crate) fn escape_csv_cell(value: &str) -> String {
+    let neutralised;
+    let value = if value.starts_with(['=', '+', '-', '@', '\t', '\r']) {
+        neutralised = format!("'{value}");
+        &neutralised
+    } else {
+        value
+    };
     if value.contains(',') || value.contains('"') || value.contains('\n') || value.contains('\r') {
         let escaped = value.replace('"', "\"\"");
         format!("\"{}\"", escaped)
@@ -586,6 +600,38 @@ mod tests {
         assert_eq!(escape_csv_cell("line1\nline2"), "\"line1\nline2\"");
         assert_eq!(escape_csv_cell("line1\r\nline2"), "\"line1\r\nline2\"");
         assert_eq!(escape_csv_cell(""), "");
+    }
+
+    #[test]
+    fn csv_formula_injection_is_neutralised_in_text_cells() {
+        // Every formula trigger is prefixed with the spreadsheet text marker
+        // (inside the RFC 4180 quoting when the cell also needs it).
+        for dangerous in ["=1+1", "+cmd", "-2+3", "@SUM(A1)", "\t=1", "\r=1"] {
+            let cell = escape_csv_cell(dangerous);
+            assert!(cell.contains('\''), "{dangerous:?} -> {cell:?}");
+            assert!(!cell.starts_with(dangerous), "{dangerous:?} -> {cell:?}");
+        }
+        // A dangerous cell that also needs RFC 4180 quoting stays well-formed.
+        assert_eq!(escape_csv_cell("=1,\"x"), "\"'=1,\"\"x\"");
+        // Benign text is byte-identical to before.
+        assert_eq!(escape_csv_cell("5-hour"), "5-hour");
+        assert_eq!(escape_csv_cell("key:1234"), "key:1234");
+        // The numeric column never passes through this function: the CSV
+        // writer emits usedPercent raw, so numbers stay numeric.
+        let rows = vec![UsageExportRow {
+            provider_id: "=cmd".to_string(),
+            provider_name: "Provider".to_string(),
+            account: None,
+            window_label: "weekly".to_string(),
+            used_percent: 42.5,
+            observed_at: "2026-09-30T11:00:00.000Z".to_string(),
+            reset_at: None,
+            resolution: "detailed".to_string(),
+        }];
+        let csv = build_usage_export_csv(&rows);
+        let line = csv.lines().nth(1).unwrap();
+        assert!(line.starts_with("'=cmd,"), "{line}");
+        assert!(line.contains(",42.5,"), "numeric column stays numeric: {line}");
     }
 
     #[test]

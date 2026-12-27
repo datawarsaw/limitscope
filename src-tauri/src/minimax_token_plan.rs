@@ -498,13 +498,23 @@ async fn fetch_quota(
         })?;
     let status = response.status();
     let retry_after = crate::provider_error::retry_after_header(response.headers()).map(String::from);
-    let body = response.bytes().await.map_err(|error| {
-        crate::provider_error::transport_failure(
-            "network",
-            format!("MiniMax quota response was cut short: {error}"),
-            &error,
-        )
-    })?;
+    // The one shared bounded reader: an oversized body is a structured
+    // refusal, a cut-short read keeps the existing transport message.
+    let body = crate::http_body::read_bounded_body(response)
+        .await
+        .map_err(|error| match error {
+            crate::http_body::BodyReadError::Oversized => ProviderError::new(
+                "unexpected_response",
+                "MiniMax quota response was oversized.",
+            ),
+            crate::http_body::BodyReadError::Transport(error) => {
+                crate::provider_error::transport_failure(
+                    "network",
+                    format!("MiniMax quota response was cut short: {error}"),
+                    &error,
+                )
+            }
+        })?;
     if status == reqwest::StatusCode::UNAUTHORIZED {
         return Err(auth_invalid());
     }
@@ -542,13 +552,23 @@ async fn fetch_subscription_key(
             )
         })?;
     let status = response.status();
-    let body = response.bytes().await.map_err(|error| {
-        crate::provider_error::transport_failure(
-            "network",
-            format!("MiniMax account response was cut short: {error}"),
-            &error,
-        )
-    })?;
+    // The one shared bounded reader: an oversized body is a structured
+    // refusal, a cut-short read keeps the existing transport message.
+    let body = crate::http_body::read_bounded_body(response)
+        .await
+        .map_err(|error| match error {
+            crate::http_body::BodyReadError::Oversized => ProviderError::new(
+                "unexpected_response",
+                "MiniMax account response was oversized.",
+            ),
+            crate::http_body::BodyReadError::Transport(error) => {
+                crate::provider_error::transport_failure(
+                    "network",
+                    format!("MiniMax account response was cut short: {error}"),
+                    &error,
+                )
+            }
+        })?;
     if status == reqwest::StatusCode::UNAUTHORIZED {
         return Err(not_signed_in());
     }
@@ -786,7 +806,14 @@ async fn resolve_subscription_key() -> Result<(SubscriptionKey, Region), Provide
         }
     }
     let (access_token, region) = load_managed_access_token()?;
-    let key = fetch_subscription_key(&access_token, region).await?;
+    // The access token is in scope for the key exchange, so any exact
+    // occurrence of it in the exchange's failure message (an upstream echo,
+    // a transport error quoting the request) is scrubbed before the failure
+    // leaves the adapter — the same final-boundary scrub the subscription
+    // key gets below.
+    let key = fetch_subscription_key(&access_token, region)
+        .await
+        .map_err(|error| crate::secret_scrub::scrub_provider_error(error, &[access_token.as_str()]))?;
     Ok((key, region))
 }
 
@@ -1092,6 +1119,24 @@ mod tests {
         assert_eq!(scrubbed.identity_hint.as_deref(), Some("key:mnop"));
         assert!(!scrubbed.message.contains("sk-cp-abcdefghijklmnop"));
         assert!(scrubbed.message.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn the_key_exchange_scrubs_the_access_token_from_its_errors() {
+        // The managed-login access token is in scope for the key exchange,
+        // so an upstream echo or a transport error quoting it is scrubbed
+        // before the failure leaves the adapter — the same final-boundary
+        // scrub the subscription key gets.
+        let access_token = "mg-tok-abcdefghijklmnopqrstuvwxyz0123456789";
+        let failure = ProviderError::new(
+            "network",
+            format!("upstream echoed bearer {access_token} in the key exchange"),
+        );
+        let scrubbed =
+            crate::secret_scrub::scrub_provider_error(failure, &[access_token]);
+        assert!(!scrubbed.message.contains(access_token));
+        assert!(scrubbed.message.contains("[REDACTED]"));
+        assert!(scrubbed.message.contains("key exchange"));
     }
 
     #[test]

@@ -180,13 +180,19 @@ fn path_executables_in(value: &std::ffi::OsStr) -> Vec<PathBuf> {
 }
 
 /// Resolves the Claude CLI from a bounded candidate list. Only an existing
-/// file with the exact executable name at an ABSOLUTE path is accepted: a
-/// script, a shortcut or a directory is never launched, a .cmd shim is not
-/// a console program, and a relative path does not identify a program.
+/// file with the exact executable name at an ABSOLUTE path on a LOCAL FIXED
+/// drive is accepted: a script, a shortcut or a directory is never launched,
+/// a .cmd shim is not a console program, a relative path does not identify a
+/// program, and a UNC or removable/network drive could be swapped between
+/// resolution and launch. The lookup order is unchanged.
 fn resolve(candidates: &[PathBuf]) -> Option<PathBuf> {
     candidates
         .iter()
-        .find(|candidate| candidate.is_absolute() && candidate.is_file())
+        .find(|candidate| {
+            candidate.is_absolute()
+                && candidate.is_file()
+                && crate::child_process::is_local_fixed_drive_path(candidate)
+        })
         .cloned()
 }
 
@@ -431,6 +437,12 @@ fn begin_attempt(
     let mut slot = SESSION.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     if slot.as_ref().is_some_and(|session| !session.has_exited()) {
         return Err(ClaudeRefreshStatus::AlreadyRunning);
+    }
+    // Defense in depth on top of the resolution-time filter: the launch
+    // itself refuses anything that is not an absolute path on a local fixed
+    // drive (no UNC, no relative, no removable or network drive).
+    if !crate::child_process::is_local_fixed_drive_path(executable) {
+        return Err(ClaudeRefreshStatus::SpawnFailed);
     }
     // The previous session is over: release it and its scratch directory.
     if let Some(finished) = slot.take() {

@@ -224,6 +224,10 @@ fn sanitizer_patterns() -> &'static [Regex] {
     PATTERNS.get_or_init(|| {
         [
             r"(?i)\b(?:bearer|basic)\s+[A-Za-z0-9._~+/=-]+",
+            // E-mail addresses: account identifiers that must never reach a
+            // shared bundle, redacted whole before the generic patterns below
+            // can chew them into fragments.
+            r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b",
             r"(?i)\b(?:authorization|proxy-authorization|cookie|set-cookie|refresh[_-]?token|access[_-]?token|api[_-]?key|client[_-]?secret|session[_-]?id|password|passwd|private[_-]?key|credential|secret)\b\s*[:=]?\s*[^\r\n,;]+",
             r"\bsk-[A-Za-z0-9_-]{4,}",
             r"\beyJ[A-Za-z0-9_-]*\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\b",
@@ -563,12 +567,11 @@ fn write_bundle(path: &Path, bundle: &DiagnosticsBundle) -> Result<(), String> {
     if json.len() > MAX_BUNDLE_BYTES {
         return Err("Diagnostics bundle exceeded its bounded output size".to_string());
     }
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|error| sanitize_text(&error.to_string()))?;
-    }
-    let temp = path.with_extension("json.tmp");
-    fs::write(&temp, &json).map_err(|error| sanitize_text(&error.to_string()))?;
-    fs::rename(&temp, path).map_err(|error| sanitize_text(&error.to_string()))
+    // One durable replace (unique temp file + fsync + rename in the
+    // destination directory, via durable_file): an interrupted export never
+    // leaves a half-written bundle at the chosen path.
+    crate::durable_file::replace(path, json.as_bytes())
+        .map_err(|error| sanitize_text(&error.to_string()))
 }
 
 #[tauri::command]
@@ -1014,6 +1017,17 @@ mod tests {
     #[test]
     fn absolute_path_is_removed() {
         assert_secret_removed("C:\\Users\\alice\\AppData\\Local\\quota.json");
+    }
+
+    #[test]
+    fn email_address_is_removed() {
+        assert_secret_removed("account owner: alice.example@provider.com");
+        // The benign carrier survives and the address is redacted whole.
+        let sanitized = sanitize_text("contact alice.example@provider.com for details");
+        assert!(!sanitized.contains("alice.example@provider.com"), "{sanitized}");
+        assert!(sanitized.contains("[REDACTED]"), "{sanitized}");
+        assert!(sanitized.contains("contact"), "{sanitized}");
+        assert!(sanitized.contains("for details"), "{sanitized}");
     }
 
     #[test]

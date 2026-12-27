@@ -112,3 +112,21 @@ confirms that only its location causes the rejection.
 
 The S8 release check fingerprints these Rust sources. Every change to them
 needs a reviewed fingerprint update in `scripts/verify-release-integrity.mjs`.
+
+## Observed control-only reads
+
+The version floor above comes from real control-only observations against the
+installed signed executable (native first-party Claude Pro auth, fresh scratch
+working directory, one UUID-matched `get_usage` control request, no user input;
+each exited 0 with empty stderr):
+
+- Claude Code 2.1.330, 2026-11-30 01:59:51 UTC, 5.45 s: five-hour 19% (reset
+  05:40 UTC), weekly 28% (reset December 1 18:00 UTC).
+- Claude Code 2.1.330, 2026-11-30 06:58:41 UTC, 3.19 s: five-hour utilization 0
+  with no reset value, weekly 29% (reset December 1 18:00 UTC).
+- Claude Code 2.1.351, 2026-12-20 (v0.8.47 trust change): one live control-only
+  read passed, which is what replaced the exact-build pin with the verification
+  rules above.
+
+These observations are evidence for the version floor only; the raw native
+responses are not retained by the app.

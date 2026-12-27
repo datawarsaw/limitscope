@@ -2,7 +2,7 @@
 
 ## Supported releases
 
-Please report vulnerabilities affecting the latest stable LimitScope release (`v0.8.6`). Older releases are not guaranteed to receive security fixes; update to the latest stable release before reporting when practical.
+Please report vulnerabilities affecting the latest stable LimitScope release. Older releases are not guaranteed to receive security fixes; update to the latest stable release before reporting when practical.
 
 ## Reporting a vulnerability
 

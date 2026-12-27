@@ -494,14 +494,25 @@ async fn fetch_usage_for_key(key: &OpenCodeGoKey) -> Result<OpenCodeGoUsage, Pro
         return Err(not_entitled().with_identity_hint(identity.clone()));
     }
     let retry_after = crate::provider_error::retry_after_header(response.headers()).map(String::from);
-    let body = response.bytes().await.map_err(|error| {
-        crate::provider_error::transport_failure(
-            "network",
-            format!("OpenCode Go usage response was cut short: {error}"),
-            &error,
-        )
-        .with_identity_hint(identity.clone())
-    })?;
+    // The one shared bounded reader: an oversized body is a structured
+    // refusal, a cut-short read keeps the existing transport message.
+    let body = crate::http_body::read_bounded_body(response)
+        .await
+        .map_err(|error| match error {
+            crate::http_body::BodyReadError::Oversized => ProviderError::new(
+                "unexpected_response",
+                "OpenCode Go usage response was oversized.",
+            )
+            .with_identity_hint(identity.clone()),
+            crate::http_body::BodyReadError::Transport(error) => {
+                crate::provider_error::transport_failure(
+                    "network",
+                    format!("OpenCode Go usage response was cut short: {error}"),
+                    &error,
+                )
+                .with_identity_hint(identity.clone())
+            }
+        })?;
     if !status.is_success() {
         return Err(ProviderError::http_failure_with_retry_after(
             status,

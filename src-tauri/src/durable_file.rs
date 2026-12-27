@@ -6,7 +6,20 @@ use std::{
     path::Path,
 };
 
+/// Test-only failure injection for [`replace`], mirroring the injection
+/// pattern the stores use for their deletion boundary: a test arms the flag
+/// and the next `replace` call fails before touching the filesystem, so a
+/// failed-rewrite path can be exercised without relying on platform
+/// permissions. Production builds do not contain the flag.
+#[cfg(test)]
+pub(crate) static FAIL_NEXT_REPLACE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
 pub(crate) fn replace(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    #[cfg(test)]
+    if FAIL_NEXT_REPLACE.swap(false, std::sync::atomic::Ordering::SeqCst) {
+        return Err(io::Error::other("injected durable replace failure"));
+    }
     let parent = path
         .parent()
         .ok_or_else(|| io::Error::other("missing store directory"))?;

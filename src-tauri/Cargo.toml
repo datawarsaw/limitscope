@@ -1,6 +1,6 @@
 [package]
 name = "rate-limits"
-version = "0.8.57"
+version = "0.8.58"
 description = "Local-first Windows tray dashboard for AI provider quota usage"
 license = "MIT"
 repository = "https://github.com/datawarsaw/limitscope"
@@ -35,9 +35,18 @@ iana-time-zone = "0.1"
 sys-locale = "0.3"
 uuid = { version = "1", features = ["v4"] }
 regex = "1"
-tauri-plugin-updater = "2.13.0"
+# Pinned exactly: 2.14.x moved the Windows zip dependency to zip 9, and
+# adopting it requires a proven complete signed update cycle — which is only
+# allowed with a throwaway key pair AND a separate product name and
+# identifier, and any install counts as "don't install the app". That proof
+# has not been made, so 2.13.0 stays. The Windows feed ships an NSIS setup
+# exe, so the plugin's zip extraction path (updater.rs `extract`: only when
+# the downloaded bytes are a ZIP archive) is never reached with this feed;
+# the zip 4 advisories are accepted in src-tauri/.cargo/audit.toml and
+# docs/accepted-advisories.md with that reason.
+tauri-plugin-updater = "=2.13.0"
 tauri-plugin-process = "2.4.0"
-rusqlite = { version = "0.40.2", features = ["bundled", "backup"] }
+rusqlite = { version = "0.41", features = ["bundled", "backup"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_System_Threading", "Win32_System_LibraryLoader", "Win32_UI_WindowsAndMessaging", "Win32_UI_Shell", "Win32_UI_Input_KeyboardAndMouse", "Win32_System_Registry", "Win32_Security_Credentials", "Win32_Security", "Win32_Security_Cryptography", "Win32_Security_Cryptography_Catalog", "Win32_Security_Cryptography_Sip", "Win32_Security_WinTrust", "Win32_Storage_FileSystem", "Win32_System_JobObjects", "Win32_System_Diagnostics_ToolHelp", "Win32_System_Pipes"] }

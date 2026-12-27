@@ -723,13 +723,21 @@ async fn fetch_observation(
             "Cursor rejected the credential for the Grok Bot usage endpoint. Re-authenticate in Cursor; LimitScope never refreshes Cursor auth.",
         ));
     }
-    let body = response.bytes().await.map_err(|error| {
-        ProviderError::transient(
-            "network",
-            format!("The Grok Bot usage response was cut short: {error}"),
-        )
-        .with_transport_timeout(error.is_timeout())
-    })?;
+    // The one shared bounded reader: an oversized body is a structured
+    // refusal, a cut-short read keeps the existing transport message.
+    let body = crate::http_body::read_bounded_body(response)
+        .await
+        .map_err(|error| match error {
+            crate::http_body::BodyReadError::Oversized => ProviderError::new(
+                "unexpected_response",
+                "The Grok Bot usage response was oversized.",
+            ),
+            crate::http_body::BodyReadError::Transport(error) => ProviderError::transient(
+                "network",
+                format!("The Grok Bot usage response was cut short: {error}"),
+            )
+            .with_transport_timeout(error.is_timeout()),
+        })?;
     if !status.is_success() {
         return Err(ProviderError::http_failure(
             status,

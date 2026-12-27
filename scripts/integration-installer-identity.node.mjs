@@ -16,25 +16,35 @@ test("installer retains application identity and configured updater key", () => 
   assert.equal(config.plugins.updater.pubkey, "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDAyNUZGMzZERTNGRjQ0RUIKUldUclJQL2piZk5mQWdhQ0FtNVNUSHRoNURJNER6UDVQQmZMeHk4NS9MYjlRYkFyMG0vcHFFOVoK");
 });
 
-test("legacy autostart transition is conditional and points to the branded binary", () => {
-  const pre = hooks.match(/!macro NSIS_HOOK_PREINSTALL\b([\s\S]*?)!macroend/)[1];
-  const post = hooks.match(/!macro NSIS_HOOK_POSTINSTALL\b([\s\S]*?)!macroend/)[1];
+test("pre-rename migration is removed; same-brand autostart reconcile is kept", () => {
   const legacyName = ["Rate", "Limits"].join(" ");
-  assert.ok(hooks.includes(`!define LIMITSCOPE_OLD_RUN_NAME "${legacyName}"`));
+  // The v0.8.58 hook set removed the in-place migration of a pre-rename
+  // install: no old uninstall key, no install-location redirect, no
+  // taskkill, no silent uninstall, no old Run value.
+  assert.ok(!hooks.includes(`!macro NSIS_HOOK_PREINSTALL`), "no PREINSTALL hook remains");
+  assert.ok(!hooks.includes("LIMITSCOPE_OLD"), "no legacy defines remain");
+  assert.ok(!hooks.includes(`Uninstall\\${legacyName}`), "no old uninstall key");
+  assert.ok(!hooks.includes("InstallLocation"), "no install-location redirect");
+  assert.ok(!hooks.includes("UninstallString"), "no silent uninstall");
+  assert.ok(!hooks.includes("taskkill"), "no process kill");
+  assert.ok(!hooks.includes("ExecWait"), "no uninstaller execution");
+  assert.ok(!hooks.includes(`"${legacyName}"`), "no old Run value name");
+  // What remains: the same-brand Run entry is reconciled with the new
+  // install directory on update, and stays disabled when absent.
   assert.match(hooks, /!define LIMITSCOPE_RUN_NAME "LimitScope"/);
-  assert.match(pre, /ReadRegStr \$R7 HKCU "\$\{LIMITSCOPE_RUN_KEY\}" "\$\{LIMITSCOPE_OLD_RUN_NAME\}"/);
-  assert.match(post, /\$\{If\} \$R7 != ""[\s\S]*DeleteRegValue HKCU "\$\{LIMITSCOPE_RUN_KEY\}" "\$\{LIMITSCOPE_OLD_RUN_NAME\}"[\s\S]*WriteRegStr HKCU "\$\{LIMITSCOPE_RUN_KEY\}" "\$\{LIMITSCOPE_RUN_NAME\}" '\"\$INSTDIR\\LimitScope\.exe\" --hidden'[\s\S]*\$\{EndIf\}/);
+  const post = hooks.match(/!macro NSIS_HOOK_POSTINSTALL\b([\s\S]*?)!macroend/);
+  assert.ok(post, "POSTINSTALL hook remains");
+  assert.match(post[1], /ReadRegStr \$R0 HKCU "\$\{LIMITSCOPE_RUN_KEY\}" "\$\{LIMITSCOPE_RUN_NAME\}"/);
+  assert.match(post[1], /\$\{If\} \$R0 != ""[\s\S]*WriteRegStr HKCU "\$\{LIMITSCOPE_RUN_KEY\}" "\$\{LIMITSCOPE_RUN_NAME\}" '\"\$INSTDIR\\LimitScope\.exe\" --hidden'[\s\S]*\$\{EndIf\}/);
   assert.match(main, /const AUTOSTART_ARG: &str = "--hidden";/);
   assert.match(main, /\.app_name\("LimitScope"\)\s*\.arg\(AUTOSTART_ARG\)/);
 });
 
 // Deliberately limited synthetic interpreter of the actual POSTINSTALL source.
-// Only Run-value reads/writes/deletes and If/OrIf/EndIf are supported; unknown
-// syntax fails closed. This is not NSIS execution or Windows registry evidence.
+// Only Run-value reads/writes and If/EndIf are supported; unknown syntax
+// fails closed. This is not NSIS execution or Windows registry evidence.
 const runKey = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
-const legacyName = "Rate Limits";
 const currentName = "LimitScope";
-const pre = hooks.match(/!macro NSIS_HOOK_PREINSTALL\b([\s\S]*?)!macroend/)[1];
 const post = hooks.match(/!macro NSIS_HOOK_POSTINSTALL\b([\s\S]*?)!macroend/)[1];
 const instructions = (source) => source.split(/\r?\n/)
   .map((line) => line.trim()).filter((line) => line && !line.startsWith(";"));
@@ -42,7 +52,7 @@ const definitions = Object.fromEntries(
   [...hooks.matchAll(/^!define (\w+) "([^"]*)"/gm)].map((match) => match.slice(1)),
 );
 
-function syntheticPost(values, { installDir = "C:\\Synthetic Install\\LimitScope", removeLegacy = false } = {}) {
+function syntheticPost(values, { installDir = "C:\\Synthetic Install\\LimitScope" } = {}) {
   const registry = new Map(Object.entries(values));
   const registers = { $INSTDIR: installDir };
   const frames = [];
@@ -59,38 +69,22 @@ function syntheticPost(values, { installDir = "C:\\Synthetic Install\\LimitScope
 
   function registryInstruction(line) {
     const tokens = line.match(/"[^"]*"|'[^']*'|\S+/g);
-    const [command, ...args] = tokens.map((token) => /^["']/.test(token) ? token.slice(1, -1) : token);
-    assert.ok(["ReadRegStr", "WriteRegStr", "DeleteRegValue"].includes(command), `unsupported instruction: ${line}`);
-    assert.equal(args.length, command === "DeleteRegValue" ? 3 : 4);
+    const [command, ...args] = tokens.map((token) => /^[\"']/.test(token) ? token.slice(1, -1) : token);
+    assert.ok(["ReadRegStr", "WriteRegStr"].includes(command), `unsupported instruction: ${line}`);
+    assert.equal(args.length, 4);
     const [root, key, name] = (command === "ReadRegStr" ? args.slice(1) : args).map(expand);
     assert.equal(root, "HKCU");
     assert.equal(key, runKey);
     if (!active()) return;
     if (command === "ReadRegStr") registers[args[0]] = registry.get(name) ?? "";
-    if (command === "DeleteRegValue") registry.delete(name);
     if (command === "WriteRegStr") registry.set(name, expand(args[3]));
   }
 
-  // Execute only the real PREINSTALL capture instruction, then optionally
-  // model the legacy uninstaller removing its own value. No uninstall is run.
-  const capture = instructions(pre)[0];
-  assert.match(capture, /^ReadRegStr \$R7 HKCU "\$\{LIMITSCOPE_RUN_KEY\}" "\$\{LIMITSCOPE_OLD_RUN_NAME\}"$/);
-  assert.ok(pre.indexOf(capture) < pre.indexOf("ExecWait"));
-  registryInstruction(capture);
-  if (removeLegacy) registry.delete(legacyName);
-
   for (const line of instructions(post)) {
-    const condition = /^\$\{(If|OrIf)\} (\$R\d+) != ""$/.exec(line);
+    const condition = /^\$\{If\} (\$R\d+) != ""$/.exec(line);
     if (condition) {
-      const [, kind, register] = condition;
-      const enabled = expand(register) !== "";
-      if (kind === "If") frames.push({ enabled, bodyStarted: false });
-      else {
-        assert.ok(frames.length, "OrIf without If");
-        const frame = frames.at(-1);
-        assert.equal(frame.bodyStarted, false, "OrIf after conditional body");
-        frame.enabled ||= enabled;
-      }
+      const [, register] = condition;
+      frames.push({ enabled: expand(register) !== "", bodyStarted: false });
     } else if (line === "${EndIf}") {
       assert.ok(frames.length, "EndIf without If");
       frames.pop();
@@ -103,25 +97,19 @@ function syntheticPost(values, { installDir = "C:\\Synthetic Install\\LimitScope
   return registry;
 }
 
-const unrelated = { "Other App": '"C:\\Other\\app.exe"', "Rate Limits Backup": "preserve" };
+const unrelated = { "Other App": '"C:\\Other\\app.exe"' };
 const stale = '"C:\\Obsolete\\LimitScope.exe" --hidden';
-const legacy = '"C:\\Legacy\\rate-limits.exe" --hidden';
 for (const [name, values, enabled, options = {}] of [
   ["fresh/no keys", {}, false],
-  ["legacy only", { [legacyName]: legacy }, true],
-  ["legacy capture survives simulated legacy removal", { [legacyName]: legacy }, true, { removeLegacy: true }],
-  ["stale same-brand key without legacy", { [currentName]: stale }, true],
-  ["both keys", { [legacyName]: legacy, [currentName]: stale }, true],
-  ["empty historical value is preserved during same-brand repair", { [legacyName]: "", [currentName]: stale }, true],
-  ["disabled/opted-out (Run values absent)", {}, false],
-  ["empty values do not enable autostart", { [legacyName]: "", [currentName]: "" }, false],
-  ["same-brand target follows selected install directory", { [currentName]: stale }, true, { installDir: "D:\\Selected Path\\Rate Limits" }],
+  ["stale same-brand key is repointed at the new install directory", { [currentName]: stale }, true],
+  ["disabled/opted-out (Run value absent)", {}, false],
+  ["empty value does not enable autostart", { [currentName]: "" }, false],
+  ["same-brand target follows selected install directory", { [currentName]: stale }, true, { installDir: "D:\\Selected Path\\LimitScope" }],
 ]) {
   test(`synthetic POSTINSTALL control flow: ${name}`, () => {
     const initial = { ...unrelated, ...values };
     const expected = new Map(Object.entries(initial));
     if (enabled) {
-      if (values[legacyName]) expected.delete(legacyName);
       expected.set(currentName, `"${options.installDir ?? "C:\\Synthetic Install\\LimitScope"}\\${config.mainBinaryName}.exe" --hidden`);
     }
     const actual = syntheticPost(initial, options);

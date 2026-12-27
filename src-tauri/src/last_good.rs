@@ -261,12 +261,10 @@ impl ProviderLastGoodStore {
         };
         let json = serde_json::to_string_pretty(&envelope)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
-        let temp_path = self.path.with_extension("json.tmp");
-        if let Some(parent) = self.path.parent() {
-            let _ = fs::create_dir_all(parent);
-        }
-        fs::write(&temp_path, json.as_bytes())
-            .and_then(|()| fs::rename(&temp_path, &self.path))
+        // One durable replace (unique temp file + fsync + rename in the same
+        // directory, via durable_file): an interrupted write never leaves a
+        // half-written envelope at the store path.
+        crate::durable_file::replace(&self.path, json.as_bytes())
     }
 
     /// Clears the recovery cache: the persisted file, the interrupted-write
@@ -307,10 +305,25 @@ impl ProviderLastGoodStore {
         };
         state.clear();
         wallets.clear();
-        let temp_path = self.path.with_extension("json.tmp");
-        let had_temp = temp_path.exists();
-        if had_temp {
-            let _ = fs::remove_file(&temp_path);
+        // Interrupted-write temp files are removed best-effort: the legacy
+        // fixed name and any durable_file replace temp (.limitscope-*.tmp)
+        // a crash could have left in the store directory.
+        let mut had_temp = false;
+        let legacy_temp = self.path.with_extension("json.tmp");
+        if legacy_temp.exists() {
+            had_temp = true;
+            let _ = fs::remove_file(&legacy_temp);
+        }
+        if let Some(parent) = self.path.parent() {
+            if let Ok(entries) = fs::read_dir(parent) {
+                for entry in entries.filter_map(Result::ok) {
+                    let name = entry.file_name().to_string_lossy().to_string();
+                    if name.starts_with(".limitscope-") && name.ends_with(".tmp") {
+                        had_temp = true;
+                        let _ = fs::remove_file(entry.path());
+                    }
+                }
+            }
         }
         Ok(had_entries || had_wallets || had_file || had_temp)
     }
@@ -2528,7 +2541,14 @@ mod tests {
         store.record_success(ProviderKind::Codex, &sample_usage(ProviderKind::Codex, 44.0, Some("2026-09-29T16:00:00Z")));
 
         assert!(path.exists(), "target file exists");
-        assert!(!path.with_extension("json.tmp").exists(), "temp file was cleaned up by rename");
+        // No replace temp file is left behind (the durable replace renames
+        // its unique .limitscope-*.tmp sibling onto the target).
+        let leftover_temps = fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|entry| entry.file_name().to_string_lossy().starts_with(".limitscope-"))
+            .count();
+        assert_eq!(leftover_temps, 0, "no replace temp file is left behind");
 
         let reopened = ProviderLastGoodStore::open_with_clock(path, Box::new(fixed_now));
         assert_eq!(reopened.get_persisted("openai-codex").unwrap().limits[0].used_percent, 44.0);
@@ -3059,10 +3079,10 @@ mod tests {
         );
     }
 
-    // 25c. The same guarantee under a real failed rewrite: the temp sibling
-    // a successful persist writes through is occupied by a directory, so
-    // persist_locked cannot write. The old envelope survives untouched, and
-    // hydration must still reject it.
+    // 25c. The same guarantee under a real failed rewrite: the durable
+    // replace is failed through its test hook, so persist_locked cannot
+    // write. The old envelope survives untouched, and hydration must still
+    // reject it.
     #[test]
     fn a_failed_eviction_rewrite_is_still_rejected_after_restart() {
         let dir = tempdir::temp_dir("wallet-failed-eviction");
@@ -3076,10 +3096,6 @@ mod tests {
         ));
         let stale_bytes = fs::read(&path).unwrap();
 
-        // Block the envelope rewrite exactly where persist_locked writes.
-        let temp_path = path.with_extension("json.tmp");
-        fs::create_dir(&temp_path).unwrap();
-
         let other = vec![mock_wallet_spec_with_binding(
             "openrouter",
             "OpenRouter",
@@ -3087,6 +3103,8 @@ mod tests {
         )];
         let first_restart =
             ProviderLastGoodStore::open_with_clock(path.clone(), Box::new(fixed_now));
+        // Block the envelope rewrite exactly where persist_locked writes.
+        crate::durable_file::FAIL_NEXT_REPLACE.store(true, std::sync::atomic::Ordering::SeqCst);
         let (wallets, last_good) = first_restart.hydrate_wallets(&other, fixed_now());
         assert!(wallets.is_empty());
         assert!(last_good.is_empty());
@@ -3100,7 +3118,7 @@ mod tests {
             "the rewrite really failed: the old envelope is untouched"
         );
 
-        fs::remove_dir(&temp_path).unwrap();
+        // The one-shot hook has fired; the next restart rewrites healthily.
         let second_restart =
             ProviderLastGoodStore::open_with_clock(path.clone(), Box::new(fixed_now));
         let (wallets, last_good) = second_restart.hydrate_wallets(&other, fixed_now());

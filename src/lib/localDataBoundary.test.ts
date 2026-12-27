@@ -44,6 +44,11 @@ const IPC_SURFACE = new Set([
   "claude_cli::refresh_claude_usage",
   "claude_cli::refresh_claude_native_quota",
   "open_main_window",
+  // Locate ripple overlay (v0.8.58): the overlay window lifecycle is owned
+  // by these two Rust commands (fixed label prefix, app URL, geometry
+  // checks); the webview never creates or destroys a window itself.
+  "locate_ripple::show_locate_ripple",
+  "locate_ripple::close_locate_ripple",
   "runtime::get_codex_accounts",
   "runtime::get_operational_settings",
   "runtime::get_runtime_snapshot",

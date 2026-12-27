@@ -66,16 +66,23 @@ describe("LimitScope brand identity", () => {
     expect(SETTINGS_STORAGE_KEY).toBe("rate-limits.settings.v1");
   });
 
-  it("wires the upgrade-migration installer hooks", () => {
+  it("wires the same-brand autostart installer hook without the pre-rename migration", () => {
     const conf = JSON.parse(read("src-tauri/tauri.conf.json"));
     const hookPath = conf.bundle.windows.nsis.installerHooks;
     expect(hookPath).toBe("./installer-hooks.nsh");
     const hooks = read(join("src-tauri", hookPath));
-    // Detects the pre-rename install and upgrades it in place…
-    expect(hooks).toContain("Uninstall\\Rate Limits");
-    expect(hooks).toContain("StrCpy $INSTDIR $R0");
-    // …and migrates the autostart Run entry to the new product name.
-    expect(hooks).toContain('"Rate Limits"');
+    const legacyName = ["Rate", "Limits"].join(" ");
+    // Since v0.8.58 the hooks no longer migrate a pre-rename install:
+    // upgrades from 0.4 or older are unsupported (see the release notes).
+    expect(hooks).not.toContain("NSIS_HOOK_PREINSTALL");
+    expect(hooks).not.toContain(`Uninstall\\${legacyName}`);
+    expect(hooks).not.toContain("InstallLocation");
+    expect(hooks).not.toContain("UninstallString");
+    expect(hooks).not.toContain("taskkill");
+    expect(hooks).not.toContain(`"${legacyName}"`);
+    // …and still reconcile an existing same-brand autostart Run entry with
+    // the new install directory on update.
+    expect(hooks).toContain('!define LIMITSCOPE_RUN_NAME "LimitScope"');
     expect(hooks).toContain('WriteRegStr HKCU "${LIMITSCOPE_RUN_KEY}" "${LIMITSCOPE_RUN_NAME}"');
   });
 
@@ -98,18 +105,15 @@ describe("LimitScope brand identity", () => {
     for (const file of listFiles(ROOT, [".ts", ".tsx", ".rs", ".html", ".json", ".nsh", ".mjs", ".toml"])) {
       const relative = file.slice(ROOT.length).replaceAll("\\", "/");
       // Docs/state are historical records; generated platform icons are
-      // binary. The guardrail itself, the installer's migration logic, and
-      // the integration installer-identity fixture (which needs the legacy
-      // name for v0.8.24→0.8.25 migration tests) are the places the old name
-      // must remain as a literal. Everything else is current product surface.
+      // binary. The guardrail itself is the place the old name must remain
+      // as a literal (built from parts, never as a contiguous string).
+      // Everything else is current product surface.
       if (
         relative.startsWith("docs/") ||
         relative.startsWith("state/") ||
         relative.startsWith("artifacts/") ||
         relative.startsWith("src-tauri/target/") ||
-        relative === "src/brand.test.ts" ||
-        relative === "src-tauri/installer-hooks.nsh" ||
-        relative === "scripts/integration-installer-identity.node.mjs"
+        relative === "src/brand.test.ts"
       ) {
         continue;
       }

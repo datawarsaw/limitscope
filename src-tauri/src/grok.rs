@@ -920,13 +920,21 @@ async fn send(request: reqwest::RequestBuilder) -> Result<reqwest::Response, Gro
 async fn read_body(response: reqwest::Response) -> Result<Vec<u8>, GrokError> {
     let status = response.status();
     let retry_after = crate::provider_error::retry_after_header(response.headers()).map(String::from);
-    let body = response.bytes().await.map_err(|error| {
-        GrokError::transient(
-            "network_error",
-            format!("Grok billing response was cut short: {error}"),
-        )
-        .with_transport_timeout(error.is_timeout())
-    })?;
+    // The one shared bounded reader: an oversized body is a structured
+    // refusal, a cut-short read keeps the existing transport message.
+    let body = crate::http_body::read_bounded_body(response)
+        .await
+        .map_err(|error| match error {
+            crate::http_body::BodyReadError::Oversized => GrokError::new(
+                "unexpected_response",
+                "Grok billing response was oversized.",
+            ),
+            crate::http_body::BodyReadError::Transport(error) => GrokError::transient(
+                "network_error",
+                format!("Grok billing response was cut short: {error}"),
+            )
+            .with_transport_timeout(error.is_timeout()),
+        })?;
     if !status.is_success() {
         return Err(GrokError::http_failure_with_retry_after(
             status,

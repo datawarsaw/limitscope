@@ -2,6 +2,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod antigravity;
+mod child_process;
 mod claude_cli;
 mod claude_live;
 mod claude_live_lane;
@@ -24,11 +25,13 @@ mod grok_bot;
 mod history;
 mod durable_file;
 mod credential_identity;
+mod http_body;
 mod sqlite_snapshot;
 #[cfg(test)]
 mod store_safety_fixtures;
 mod last_good;
 mod local_data;
+mod locate_ripple;
 mod minimax_token_plan;
 mod mistral;
 mod notifications;
@@ -202,6 +205,8 @@ fn main() {
             claude_cli::refresh_claude_usage,
             claude_cli::refresh_claude_native_quota,
             open_main_window,
+            locate_ripple::show_locate_ripple,
+            locate_ripple::close_locate_ripple,
             floating_drag::attach_floating_drag_lifecycle,
             floating_drag::detach_floating_drag_lifecycle,
             floating_drag::restore_floating_drag_origin,

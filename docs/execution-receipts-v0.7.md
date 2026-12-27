@@ -287,8 +287,8 @@ node scripts/execution-receipt.mjs --input run.json --format markdown --stdout
 
 This repository does not modify Agent Platform schemas, and nothing here depends on a schema change.
 If a future HANDOFF wants to embed a receipt, the mapping is a straight read of the Markdown header
-into the [Agent Platform Handoff Artifact Contract v1](C:/AI/agent-platform-state/HANDOFF_TEMPLATE.md)
-`EXECUTION METADATA` block:
+into the Agent Platform Handoff Artifact Contract v1 (maintained outside this
+repository) `EXECUTION METADATA` block:
 
 | Receipt field | Handoff field |
 | :--- | :--- |

@@ -66,6 +66,11 @@ const ALLOWED_COMMANDS = new Set([
   "export_usage_history",
   // window management
   "open_main_window",
+  // Locate ripple overlay (v0.8.58): Rust owns the overlay window
+  // lifecycle; the floating bar only asks for a beacon with a validated
+  // rectangle. Not a fetch, not scheduled, no caller-supplied path.
+  "show_locate_ripple",
+  "close_locate_ripple",
   // Grok Bot manual refresh (Human-Accepted Variant A): a read-only
   // accessibility observation the user triggers explicitly from the Grok
   // detail card. Not a provider fetch, not a refresh of the shared runtime,

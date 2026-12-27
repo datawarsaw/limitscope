@@ -8,6 +8,63 @@
 
 ## Current status
 
+- 0.8.58 candidate � hardening and cleanup (2026-12-27). No new features,
+  no visual changes. (1) Dependencies updated within semver: rustls
+  0.23.49, rustls-webpki 0.103.17, serde_json 1.0.157, url 2.5.9, cookie
+  0.18.4, tokio 1.55, webpki-root-certs 1.0.12, rusqlite 0.41.1
+  (libsqlite3-sys 0.39.1, SQLite 3.54). cargo audit 19 -> 7 findings; the
+  remaining 7 (zbus 5.19.0 Linux-only; zip 4.6.1 x6 from the updater;
+  chrono/zbus_names/zvariant unmaintained warnings) are accepted with
+  reasons in src-tauri/.cargo/audit.toml and docs/accepted-advisories.md.
+  tauri-plugin-updater stays pinned at =2.13.0: adopting 2.14.x (zip 9)
+  requires a proven signed update cycle, only allowed with a throwaway key
+  pair and a separate product name/identifier, and any install counts as
+  don't-install; that proof was not made, and the owner's signing key was
+  never read. The zip extraction path is unreachable with the NSIS-exe
+  feed (verified in the plugin source: extract() only unzips when the
+  downloaded bytes are a ZIP; signature verified before extraction).
+  (2) installer-hooks.nsh: the pre-rename migration (old uninstall key,
+  InstallLocation redirect, taskkill, UninstallString, old Run value) is
+  removed; upgrades from 0.4 or older are no longer supported (release
+  notes say so); the same-brand LimitScope autostart reconcile on update
+  is kept. Tests rewritten to pin the new contract (brand.test.ts,
+  scripts/integration-installer-identity.node.mjs). (3) The locate-ripple
+  overlay lifecycle moved into two narrow async Rust commands
+  (src-tauri/src/locate_ripple.rs: fixed label prefix, app URL, geometry
+  and lifetime validation, Rust-owned self-destruction timer, async
+  commands to avoid the WebView2 sync-command deadlock);
+  core:webview:allow-create-webview-window and core:window:allow-destroy
+  removed from capabilities/floating-quota.json; IPC matrix extended
+  (42 commands, 46 allowed, 28 window-scope, 10 unresolved). Ripple
+  appearance/behaviour unchanged. (4) One shared bounded HTTP body reader
+  (src-tauri/src/http_body.rs, 256 KiB cap, justified in the module doc)
+  now used by every provider and wallet response; oversized = structured
+  error, never a truncated parse; existing messages unchanged. (5)
+  Antigravity cached access token bound to the SHA-256 of its refresh
+  credential (account switch never reuses the previous token; hash never
+  logged) + tests. (6) CSV export neutralises formula-trigger text cells
+  (='+'-'@' tab CR -> apostrophe prefix; numeric column untouched);
+  diagnostics.rs and last_good.rs write through durable_file::replace
+  (cfg(test) failure-injection hook added; last_good clear() also removes
+  .limitscope-*.tmp leftovers); e-mail pattern added to the diagnostics
+  sanitizer; child processes (qwen/claude_cli/codex_login) accept only
+  absolute paths on local fixed drives (new src-tauri/src/child_process.rs,
+  GetDriveTypeW == DRIVE_FIXED; lookup order unchanged), the Node launch
+  drops NODE_OPTIONS/NODE_PATH/NODE_EXTRA_CA_CERTS, qwen output is capped
+  while reading (concurrent capped reads + kill on oversize); MiniMax
+  key-exchange errors scrub the access token. (7) New separate
+  .github/workflows/audit.yml (cargo audit + npm audit --omit=dev on PRs
+  and pushes to main, contents:read, actions pinned to SHAs, accepted
+  advisories in files with reasons; NOT part of the release gate); ci.yml
+  actions pinned to SHAs + permissions contents:read; release.yml
+  untouched. (8) SECURITY.md version wording generalized; docs/trust.md
+  version references updated; 8 working-note docs + 1 screenshot deleted
+  (observed-reads fact moved into docs/claude-native-cli-trust.md first);
+  local user/worktree paths neutralised in the files that stay.
+  Version surfaces bumped to 0.8.58 (package.json, package-lock.json,
+  tauri.conf.json, Cargo.toml, Cargo.lock). See
+  [release notes](../docs/release-notes-v0.8.58.md).
+
 - 0.8.57 candidate — One shared tick, fast tick while limits move, reading
   age on every floating card. (1) Claude's native CLI read now starts only
   inside a ~30 s read slot opened by every shared cycle (scheduled, manual,
@@ -258,8 +315,7 @@
   `fd2f3bf3…`, candidate-mode S8 PASS without bypass) are complete. Human
   Acceptance of the packaged app is not recorded. See the
   [release notes](../docs/release-notes-v0.8.47.md), the
-  [executable trust contract](../docs/claude-native-cli-trust.md) and the
-  [handoff](../docs/claude-native-quota-handoff.md).
+  [executable trust contract](../docs/claude-native-cli-trust.md).
 
 - Codex Re-login: v0.8.45 is released (2026-12-19). The v0.8.46 candidate
   hardens it: homes are compared by filesystem identity, a Codex home cannot
@@ -272,8 +328,9 @@
   panel retains the response only while open, presents each window through its
   reset and labels receipt time separately from the unknown server measurement
   time. The native read has no statusLine account binding or runtime history.
-  See [native quota handoff](../docs/claude-native-quota-handoff.md) for the
-  two observed responses and the candidate's delivery status.
+  The two observed control-only responses are recorded in the
+  [executable trust contract](../docs/claude-native-cli-trust.md); the
+  candidate's delivery status is recorded in the release notes.
 
 - Codex Reset Bank expiration (2026-11-17): local implementation candidate
   adds one optional same-request details GET through the existing Rust HTTP
@@ -349,7 +406,7 @@
   Independent exact-head review and Human Acceptance remain separate gates.
 
 - v0.8.24 local release preparation (2026-10-29): reuse
-  `C:/AI/Token_Monitor_worktrees/settings-persistence-hotfix`, branch
+  a local worktree (path withheld), branch
   `codex/settings-persistence-hotfix`, from hotfix
   `1d6c96a03d7559ff48740633c68a416e260541f3` and parent Settings Redesign
   candidate `10e7325b1f4636fc82ce1e8859053bdcf4739dfd`. The five canonical
@@ -364,7 +421,7 @@
 
 - Settings persistence hotfix (2026-10-29, not released): branch
   `codex/settings-persistence-hotfix`, worktree
-  `C:/AI/Token_Monitor_worktrees/settings-persistence-hotfix`, is based on
+  a local worktree (path withheld), is based on
   the clean v0.8.23 candidate `10e7325b1f4636fc82ce1e8859053bdcf4739dfd`.
   Account configuration and Usage Intelligence opt-in are read from Rust
   on WebView initialization; cached/default values no longer invoke their
@@ -404,14 +461,14 @@
 - Technical baseline for the release: `0a984dced406933007b4074fad1529c4d60dd629`.
 - Maintenance candidate (not released): branch
   `codex/maintenance-reset7d-horizon-minimax-authstore`, worktree
-  `C:/AI/limitscope-maintenance-reset7d-minimax`, based on `origin/main`
+  a local worktree (path withheld), based on `origin/main`
   `54546d255b44bbf04600c446fc31423f05cb65a7`. It carries the 7-day reset
   horizon correction and the MiniMax `AuthStore` redaction as two separate
   commits. No version surface, release manifest or tag is touched.
-- Historical dirty checkout `C:/AI/Token_Monitor` is outside the mutation scope.
+- A historical dirty checkout outside this repository is outside the mutation scope.
 - Multi-account OpenAI/Codex candidate (not released): branch
   `codex/floating-island-d`, worktree
-  `C:/AI/Token_Monitor/.worktrees/floating-island-d`, based on `origin/main`
+  a local worktree (path withheld), based on `origin/main`
   `32397dd3cf7c66df4a4c7b55607899fb70769f43`. It implements the accepted
   "D — Complete Floating Island" design and adds two independently
   monitored OpenAI/Codex accounts. The compact bar carries no account
@@ -566,7 +623,7 @@
 
 - Branch `codex/minimax-quota-phase-d`, cut from the published v0.8.15
   baseline `9ac6fe7fb6fb7ccebd081d79106d8e175e9a2110` in the isolated
-  worktree `C:/AI/limitscope-minimax-phase-d`.
+  a local worktree (path withheld).
 - `minimax-token-plan` is a standard provider: official read-only endpoint
   `GET https://www.minimax.io/v1/token_plan/remains`, Bearer subscription key
   (`sk-cp-…`). The credential is resolved read-only from the MiniMax Code
@@ -589,7 +646,7 @@
 ## Combined v0.8.16 integration (released)
 
 - Branch `codex/v0.8.16-combined-integration`, worktree
-  `C:/AI/limitscope-v0816-integration`, cut from the published v0.8.15
+  a local worktree (path withheld), cut from the published v0.8.15
   baseline `9ac6fe7fb6fb7ccebd081d79106d8e175e9a2110` (= `origin/main`).
   All four phases share that baseline as their merge base.
 - Four `--no-ff` merges preserve each phase's provenance as a second parent:
