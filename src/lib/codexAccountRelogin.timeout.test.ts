@@ -33,7 +33,7 @@ describe("codexAccountRelogin — timeout", () => {
   it("login_timeout falls back when the message contains a Windows path", () => {
     const err = normalizeCodexReloginError({
       code: "login_timeout",
-      message: "Failed at C:\\Users\\micha\\.codex\\auth.json",
+      message: "Failed at C:\\Users\\test\\.codex\\auth.json",
       transient: false,
     });
     expect(err.message).toBe("The Codex login was not completed in time. Try again.");

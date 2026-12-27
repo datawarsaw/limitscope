@@ -404,13 +404,13 @@ export function extractProviderStatus(mainRs) {
 // The verifier never attempts to parse or expand arbitrary Rust.
 const CLAUDE_S8_GRAPH = {
   claude_cli: [
-    ["claude_cli", "e9c251d88141019971dba45d3542ec1565bd792083250d8f1f19adf537a97444"],
+    ["claude_cli", "a230c64b34a82f2ae65dfdc92691656908b15dfaeb915137d095e926f9d241a0"],
     ["claude_native", "f78dcd0fa117803072467f93ef446af2c1f30f8f12289347447fad72f8203810"],
     ["claude_native_windows", "fd2f3bf3418bd6faec7621241c31d72bd53900a7af17e2f7d7fd9080b5a1b6f5"],
   ],
   claude_statusline: [
     ["claude_statusline", "97e473bb0da47c5486c86f44f193d3328df34243c59befcbd821ee128cbca8c9"],
-    ["durable_file", "cc0e0a26d9f9e1de43ea7c5789419d34cd9b69d90d835bbc068c3744847ec5c1"],
+    ["durable_file", "8758fd0d8ab2b2d89fa5482467c88f01dc692cc92ed179f7c571f19128406794"],
   ],
   claude_live: [
     ["claude_usage_cache", "7f1f92cb9f32fd6ad9ddf095b297e1ca3165268321f82a21f3e0f92e03822afe"],

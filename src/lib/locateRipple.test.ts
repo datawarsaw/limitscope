@@ -1,4 +1,6 @@
 // @vitest-environment jsdom
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   LOCATE_RIPPLE_MIN_STAGE,
@@ -14,85 +16,33 @@ import {
 } from "./locateRipple";
 
 /**
- * The ripple overlay is the only window the floating webview ever creates,
- * so its lifecycle is pinned here: click-through and focusless on screen,
- * replaced (never stacked) by a repeated locate, destroyed by its own timer,
- * and inert when the user asked for reduced motion.
+ * The ripple overlay is the only window the floating bar ever shows beyond
+ * itself, so its contract is pinned here: since v0.8.58 Rust owns the
+ * overlay's whole lifecycle (fixed label prefix, app URL, window
+ * configuration, geometry validation, self-destruction timer), and this
+ * module only computes the stage geometry and calls the two narrow
+ * commands. The webview never constructs a window.
  */
 
+// vitest runs from the repository root; the jsdom environment rewrites
+// import.meta.url, so the root comes from the process cwd.
+const ROOT = process.cwd();
+
 const mocks = vi.hoisted(() => {
-  class FakeOverlay {
-    static instances: FakeOverlay[] = [];
-    static autoCreated = true;
-    static failOn: string | null = null;
-    label: string;
-    options: Record<string, unknown>;
-    destroyed = false;
-    size: { width: number; height: number } | null = null;
-    position: { x: number; y: number } | null = null;
-    ignoreCursor: boolean | null = null;
-    focusable: boolean | null = null;
-    shown = false;
-    private handlers = new Map<string, Array<() => void>>();
-    constructor(label: string, options: Record<string, unknown>) {
-      this.label = label;
-      this.options = options;
-      FakeOverlay.instances.push(this);
-      if (FakeOverlay.autoCreated) {
-        queueMicrotask(() => this.emit("tauri://created"));
-      }
-    }
-    emit(event: string): void {
-      for (const handler of this.handlers.get(event) ?? []) handler();
-    }
-    once(event: string, handler: () => void): Promise<() => void> {
-      const list = this.handlers.get(event) ?? [];
-      list.push(handler);
-      this.handlers.set(event, list);
-      return Promise.resolve(() => {});
-    }
-    async setFocusable(value: boolean): Promise<void> {
-      if (FakeOverlay.failOn === "setFocusable") throw new Error("denied");
-      this.focusable = value;
-    }
-    async setSize(size: { width: number; height: number }): Promise<void> {
-      if (FakeOverlay.failOn === "setSize") throw new Error("denied");
-      this.size = { width: size.width, height: size.height };
-    }
-    async setPosition(position: { x: number; y: number }): Promise<void> {
-      if (FakeOverlay.failOn === "setPosition") throw new Error("denied");
-      this.position = { x: position.x, y: position.y };
-    }
-    async setIgnoreCursorEvents(value: boolean): Promise<void> {
-      if (FakeOverlay.failOn === "setIgnoreCursorEvents") throw new Error("denied");
-      this.ignoreCursor = value;
-    }
-    async show(): Promise<void> {
-      if (FakeOverlay.failOn === "show") throw new Error("denied");
-      this.shown = true;
-    }
-    async destroy(): Promise<void> {
-      this.destroyed = true;
-      this.emit("tauri://destroyed");
-    }
-  }
-  return { FakeOverlay };
+  const invoke = vi.fn();
+  return { invoke };
 });
 
-vi.mock("@tauri-apps/api/webviewWindow", () => ({
-  WebviewWindow: mocks.FakeOverlay,
-}));
+vi.mock("@tauri-apps/api/core", () => ({ invoke: mocks.invoke }));
 
 let reducedMotion = false;
 
 beforeEach(() => {
-  mocks.FakeOverlay.instances.length = 0;
-  mocks.FakeOverlay.autoCreated = true;
-  mocks.FakeOverlay.failOn = null;
+  mocks.invoke.mockReset();
+  mocks.invoke.mockResolvedValue(true);
   reducedMotion = false;
   window.matchMedia = ((query: string) =>
     ({ matches: reducedMotion, media: query })) as unknown as typeof window.matchMedia;
-  vi.useFakeTimers();
 });
 
 afterEach(() => {
@@ -144,59 +94,54 @@ describe("locate ripple geometry", () => {
   });
 });
 
-describe("spawnLocateRipple lifecycle", () => {
-  it("creates one click-through, focusless, topmost overlay and destroys it after the last crest", async () => {
-    const spawn = spawnLocateRipple({ x: 80, y: 40, width: 520, height: 64 }, 1);
-    const shown = await spawn;
+describe("spawnLocateRipple command contract", () => {
+  it("asks Rust for one overlay with the computed physical rect and the wave lifetime", async () => {
+    const shown = await spawnLocateRipple({ x: 80, y: 40, width: 520, height: 64 }, 1);
     expect(shown).toBe(true);
-    const [overlay] = mocks.FakeOverlay.instances;
-    expect(overlay.label).toMatch(new RegExp(`^${LOCATE_RIPPLE_WINDOW_PREFIX}-\\d+$`));
-    expect(overlay.options.url).toBe(LOCATE_RIPPLE_URL);
-    expect(overlay.options.visible).toBe(false);
-    expect(overlay.options.transparent).toBe(true);
-    expect(overlay.options.focus).toBe(false);
-    expect(overlay.options.alwaysOnTop).toBe(true);
-    expect(overlay.options.decorations).toBe(false);
-    expect(overlay.options.skipTaskbar).toBe(true);
-    expect(overlay.focusable).toBe(false);
-    expect(overlay.ignoreCursor).toBe(true);
-    expect(overlay.shown).toBe(true);
-    // The stage is positioned from the bar's physical rect, centered on it.
     const bounds = rippleOverlayGeometry({ x: 80, y: 40, width: 520, height: 64 }, 1);
-    expect(overlay.size).toEqual({ width: bounds.width, height: bounds.height });
-    expect(overlay.position).toEqual({ x: bounds.x, y: bounds.y });
-    // Nothing is destroyed while the waves play.
-    await vi.advanceTimersByTimeAsync(LOCATE_RIPPLE_TOTAL_MS - 1);
-    expect(overlay.destroyed).toBe(false);
-    await vi.advanceTimersByTimeAsync(1);
-    expect(overlay.destroyed).toBe(true);
+    // The command takes one `input` struct, so the payload nests the fields
+    // under `input`. Pinned to the exact shape; the Rust IPC test in
+    // src-tauri/src/locate_ripple.rs sends the same payload through Tauri's
+    // real IPC path.
+    expect(mocks.invoke).toHaveBeenCalledWith("show_locate_ripple", {
+      input: {
+        x: bounds.x,
+        y: bounds.y,
+        width: bounds.width,
+        height: bounds.height,
+        lifetimeMs: LOCATE_RIPPLE_TOTAL_MS,
+      },
+    });
   });
 
-  it("replaces a running ripple instead of stacking windows", async () => {
+  it("leaves replacement to Rust: two spawns ask for two overlays and never close first", async () => {
     await spawnLocateRipple({ x: 0, y: 0, width: 520, height: 64 }, 1);
-    const first = mocks.FakeOverlay.instances[0];
     await spawnLocateRipple({ x: 0, y: 0, width: 520, height: 64 }, 1);
-    expect(mocks.FakeOverlay.instances).toHaveLength(2);
-    expect(first.destroyed).toBe(true);
-    expect(mocks.FakeOverlay.instances[1].destroyed).toBe(false);
+    const closes = mocks.invoke.mock.calls.filter(([command]) => command === "close_locate_ripple");
+    const shows = mocks.invoke.mock.calls.filter(([command]) => command === "show_locate_ripple");
+    // No webview-side close precedes a show: the two invokes would be
+    // unordered and a late close could destroy the new overlay. Rust replaces
+    // the running ripple inside show_locate_ripple.
+    expect(closes).toHaveLength(0);
+    expect(shows).toHaveLength(2);
+    expect(mocks.invoke.mock.calls.map(([command]) => command)).toEqual([
+      "show_locate_ripple",
+      "show_locate_ripple",
+    ]);
   });
 
-  it("destroys everything and reports failure when the overlay cannot be staged", async () => {
-    mocks.FakeOverlay.failOn = "setSize";
+  it("reports failure when Rust refuses the overlay, leaving nothing behind", async () => {
+    mocks.invoke.mockImplementation(async (command: string) => {
+      if (command === "show_locate_ripple") throw new Error("denied");
+      return undefined;
+    });
     const shown = await spawnLocateRipple({ x: 0, y: 0, width: 520, height: 64 }, 1);
     expect(shown).toBe(false);
-    expect(mocks.FakeOverlay.instances[0].destroyed).toBe(true);
-  });
-
-  it("destroys a window whose creation wedges instead of holding the locate flow", async () => {
-    mocks.FakeOverlay.autoCreated = false;
-    const spawn = spawnLocateRipple({ x: 0, y: 0, width: 520, height: 64 }, 1);
-    await vi.advanceTimersByTimeAsync(1500);
-    const shown = await spawn;
-    expect(shown).toBe(false);
-    // The late created event must not resurrect the stale session: the
-    // window is destroyed on the timeout and stays destroyed.
-    expect(mocks.FakeOverlay.instances[0].destroyed).toBe(true);
+    mocks.invoke.mockImplementation(async (command: string) =>
+      command === "show_locate_ripple" ? false : undefined,
+    );
+    const refused = await spawnLocateRipple({ x: 0, y: 0, width: 520, height: 64 }, 1);
+    expect(refused).toBe(false);
   });
 
   it("skips the overlay entirely under prefers-reduced-motion", async () => {
@@ -204,30 +149,54 @@ describe("spawnLocateRipple lifecycle", () => {
     expect(prefersReducedMotion()).toBe(true);
     const shown = await spawnLocateRipple({ x: 0, y: 0, width: 520, height: 64 }, 1);
     expect(shown).toBe(false);
-    expect(mocks.FakeOverlay.instances).toHaveLength(0);
+    expect(mocks.invoke).not.toHaveBeenCalled();
   });
 
-  it("clears the session when the window dies, so a later close is a no-op", async () => {
-    await spawnLocateRipple({ x: 0, y: 0, width: 520, height: 64 }, 1);
-    const overlay = mocks.FakeOverlay.instances[0];
-    const destroy = vi.spyOn(overlay, "destroy");
-    await overlay.destroy();
+  it("closes through the Rust command and swallows its failure", async () => {
     closeLocateRipple();
-    expect(destroy).toHaveBeenCalledTimes(1);
+    expect(mocks.invoke).toHaveBeenCalledWith("close_locate_ripple");
+    mocks.invoke.mockRejectedValueOnce(new Error("gone"));
+    expect(() => closeLocateRipple()).not.toThrow();
   });
 
-  it("stops the close timer when the ripple is closed early", async () => {
+  it("hands the overlay back to Rust when the page goes away", async () => {
     await spawnLocateRipple({ x: 0, y: 0, width: 520, height: 64 }, 1);
-    const overlay = mocks.FakeOverlay.instances[0];
-    closeLocateRipple();
-    expect(overlay.destroyed).toBe(true);
-    await vi.advanceTimersByTimeAsync(LOCATE_RIPPLE_TOTAL_MS);
-    expect(mocks.FakeOverlay.instances).toHaveLength(1);
+    mocks.invoke.mockClear();
+    window.dispatchEvent(new Event("pagehide"));
+    expect(mocks.invoke).toHaveBeenCalledWith("close_locate_ripple");
   });
 
   it("paces three staggered crests inside the total window", () => {
     const lastCrest =
       LOCATE_RIPPLE_RING_STAGGER_MS * 2 + LOCATE_RIPPLE_RING_MS;
     expect(LOCATE_RIPPLE_TOTAL_MS).toBeGreaterThanOrEqual(lastCrest);
+  });
+});
+
+describe("the Rust owner of the overlay lifecycle", () => {
+  const rust = readFileSync(join(ROOT, "src-tauri", "src", "locate_ripple.rs"), "utf8");
+  const main = readFileSync(join(ROOT, "src-tauri", "src", "main.rs"), "utf8");
+
+  it("fixes the same label prefix and app URL the frontend dispatch expects", () => {
+    expect(rust).toContain(`pub const LOCATE_RIPPLE_WINDOW_PREFIX: &str = "${LOCATE_RIPPLE_WINDOW_PREFIX}";`);
+    expect(rust).toContain(`pub const LOCATE_RIPPLE_URL: &str = "${LOCATE_RIPPLE_URL}";`);
+  });
+
+  it("registers both narrow commands and validates the geometry", () => {
+    expect(main).toContain("locate_ripple::show_locate_ripple");
+    expect(main).toContain("locate_ripple::close_locate_ripple");
+    expect(rust).toContain("#[tauri::command]");
+    expect(rust).toContain("async fn show_locate_ripple");
+    expect(rust).toContain("async fn close_locate_ripple");
+    expect(rust).toContain("fn validated");
+    // The WebView2 deadlock guard: window creation only from async commands.
+    expect(rust).not.toContain("run_on_main_thread_blocking");
+  });
+
+  it("never constructs a window from the webview side", () => {
+    const source = readFileSync(join(ROOT, "src", "lib", "locateRipple.ts"), "utf8");
+    expect(source).not.toContain("new WebviewWindow(");
+    expect(source).not.toContain("@tauri-apps/api/webviewWindow");
+    expect(source).not.toContain(".destroy()");
   });
 });

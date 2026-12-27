@@ -6,7 +6,26 @@ use std::{
     path::Path,
 };
 
+// Test-only failure injection for [`replace`], mirroring the injection
+// pattern the stores use for their deletion boundary: a test arms the flag
+// and the next `replace` call fails before touching the filesystem, so a
+// failed-rewrite path can be exercised without relying on platform
+// permissions. Production builds do not contain the flag.
+//
+// Thread-local, not process-global: cargo runs tests on parallel threads,
+// and a shared flag would let one test's `replace` consume another test's
+// armed failure (flaky in both directions). The arming test and the
+// `replace` under test run on the same thread.
+#[cfg(test)]
+thread_local! {
+    pub(crate) static FAIL_NEXT_REPLACE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 pub(crate) fn replace(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    #[cfg(test)]
+    if FAIL_NEXT_REPLACE.with(|flag| flag.replace(false)) {
+        return Err(io::Error::other("injected durable replace failure"));
+    }
     let parent = path
         .parent()
         .ok_or_else(|| io::Error::other("missing store directory"))?;

@@ -773,27 +773,26 @@ async fn read_credit_details(
             audit.detail_status = response.as_ref().ok().map(reqwest::Response::status);
             audit.observe_detail_error(response.as_ref().err());
         }
-        let mut response = response.ok()?;
-        if !response.status().is_success()
-            || response
-                .content_length()
-                .is_some_and(|len| len > MAX_CREDIT_DETAILS_BYTES as u64)
-        {
+        let response = response.ok()?;
+        if !response.status().is_success() {
             return None;
         }
-        let mut body = Vec::new();
-        loop {
-            let chunk = response.chunk().await;
-            #[cfg(all(test, windows))]
-            if let Some(audit) = audit.as_deref_mut() {
-                audit.observe_detail_error(chunk.as_ref().err());
-            }
-            let Some(chunk) = chunk.ok()? else { break };
-            if chunk.len() > MAX_CREDIT_DETAILS_BYTES - body.len() {
+        // The one shared bounded reader caps the streamed body; an oversized
+        // or cut-short read is None here, exactly like the private cap was.
+        // The parse layer keeps its own tighter MAX_CREDIT_DETAILS_BYTES
+        // bound below, so the effective acceptance is unchanged.
+        let body = match crate::http_body::read_bounded_body(response).await {
+            Ok(body) => body,
+            Err(crate::http_body::BodyReadError::Oversized) => return None,
+            Err(crate::http_body::BodyReadError::Transport(error)) => {
+                #[cfg(all(test, windows))]
+                if let Some(audit) = audit.as_deref_mut() {
+                    audit.observe_detail_error(Some(&error));
+                }
+                let _ = &error;
                 return None;
             }
-            body.extend_from_slice(&chunk);
-        }
+        };
         Some(body)
     })
     .await;
@@ -1042,14 +1041,28 @@ async fn fetch_usage_for_auth(
     if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
         return Err(auth_expired().with_identity_hint(identity.clone()));
     }
-    let body = response.bytes().await.map_err(|error| {
-        crate::provider_error::transport_failure(
-            "network",
-            format!("Codex usage response was cut short: {error}"),
-            &error,
-        )
-        .with_identity_hint(identity.clone())
-    })?;
+    // The one shared bounded reader: an oversized body is a structured
+    // refusal in this adapter's vocabulary, a cut-short read keeps the
+    // existing transport message.
+    let body = crate::http_body::read_bounded_body(response)
+        .await
+        .map_err(|error| match error {
+            crate::http_body::BodyReadError::Oversized => {
+                ProviderError::new(
+                    "unexpected_response",
+                    "Codex usage response was oversized.",
+                )
+                .with_identity_hint(identity.clone())
+            }
+            crate::http_body::BodyReadError::Transport(error) => {
+                crate::provider_error::transport_failure(
+                    "network",
+                    format!("Codex usage response was cut short: {error}"),
+                    &error,
+                )
+                .with_identity_hint(identity.clone())
+            }
+        })?;
     if !status.is_success() {
         return Err(ProviderError::http_failure_with_retry_after(
             status,

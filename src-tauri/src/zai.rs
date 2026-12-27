@@ -764,13 +764,23 @@ async fn fetch_with_key(
     if status == reqwest::StatusCode::FORBIDDEN {
         return Err(not_entitled());
     }
-    let body = response.bytes().await.map_err(|error| {
-        crate::provider_error::transport_failure(
-            "network",
-            format!("Z.ai usage response was cut short: {error}"),
-            &error,
-        )
-    })?;
+    // The one shared bounded reader: an oversized body is a structured
+    // refusal, a cut-short read keeps the existing transport message.
+    let body = crate::http_body::read_bounded_body(response)
+        .await
+        .map_err(|error| match error {
+            crate::http_body::BodyReadError::Oversized => ProviderError::new(
+                "unexpected_response",
+                "Z.ai usage response was oversized.",
+            ),
+            crate::http_body::BodyReadError::Transport(error) => {
+                crate::provider_error::transport_failure(
+                    "network",
+                    format!("Z.ai usage response was cut short: {error}"),
+                    &error,
+                )
+            }
+        })?;
     if !status.is_success() {
         return Err(ProviderError::http_failure_with_retry_after(
             status,

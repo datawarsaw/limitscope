@@ -236,7 +236,9 @@ fn resolve_codex_executable() -> Option<PathBuf> {
 /// Finds the CLI's native executable: absolute PATH entries first, then the
 /// standalone installer folder, then the global npm fallback, then pnpm
 /// global installs (highest numeric layout version first). Relative locations
-/// identify no particular program and are skipped.
+/// identify no particular program and are skipped, and so are candidates that
+/// are not on a local fixed drive (UNC, removable or network drives could be
+/// swapped between resolution and launch). The lookup order is unchanged.
 fn resolve_in(
     app_data: Option<&OsStr>,
     local_app_data: Option<&OsStr>,
@@ -250,8 +252,14 @@ fn resolve_in(
         .chain(standalone)
         .chain(npm)
         .filter(|dir| dir.is_absolute())
-        .find_map(|dir| executable_in_dir(&dir))
-        .or_else(|| pnpm_executable(local_app_data))
+        .find_map(|dir| {
+            executable_in_dir(&dir)
+                .filter(|executable| crate::child_process::is_local_fixed_drive_path(executable))
+        })
+        .or_else(|| {
+            pnpm_executable(local_app_data)
+                .filter(|executable| crate::child_process::is_local_fixed_drive_path(executable))
+        })
 }
 
 /// Within one folder, prefers the npm package's native executable over a
@@ -451,6 +459,15 @@ async fn run_login_with<J>(
     timeout: Duration,
     attach_job: impl FnOnce(&tokio::process::Child) -> std::io::Result<J>,
 ) -> Result<(), ProviderError> {
+    // Defense in depth on top of the resolution-time filter: the launch
+    // itself refuses anything that is not an absolute path on a local fixed
+    // drive (no UNC, no relative, no removable or network drive).
+    if !crate::child_process::is_local_fixed_drive_path(executable) {
+        return Err(ProviderError::new(
+            "login_failed",
+            "The Codex CLI could not be started.",
+        ));
+    }
     let mut command = Command::new(executable);
     command
         .args(args)

@@ -13,7 +13,8 @@ import { describe, expect, it } from "vitest";
  * - every capability grant resolves to a command that is actually registered,
  * - the floating bar keeps exactly its read/refresh/lifecycle contract
  *   (without an attach-time refresh-interval push, and with the locate-ripple
- *   overlay creation permission),
+ *   overlay behind its two narrow Rust commands instead of a webview-side
+ *   window-creation permission),
  * - every other registered command — history clears, exports, settings
  *   writes, account writes, and the legacy provider fetch commands — is
  *   denied to the floating window,
@@ -48,6 +49,8 @@ const FLOATING_COMMANDS = new Set([
   "detach_floating_monitor_observer",
   "refresh_grok_bot_usage",
   "refresh_opendesign_usage",
+  "show_locate_ripple",
+  "close_locate_ripple",
 ]);
 
 /** The dashboard contract: every shared command except the floating-only ones. */
@@ -300,11 +303,18 @@ describe("IPC window authorization", () => {
     expect(settingsHook).toContain('invoke<{ enabled: boolean }>("get_usage_intelligence"');
   });
 
-  it("keeps the locate-ripple overlay creation permission paired with its use", () => {
+  it("keeps the locate-ripple overlay behind the two narrow Rust commands", () => {
+    // Since v0.8.58 the overlay's lifecycle is owned by Rust: the floating
+    // window asks show_locate_ripple / close_locate_ripple and never creates
+    // or destroys a window itself.
     const locator = readFileSync(join(ROOT, "src", "lib", "locateRipple.ts"), "utf8");
-    expect(locator).toContain("new WebviewWindow(");
+    expect(locator).not.toContain("new WebviewWindow(");
+    expect(locator).toContain('"show_locate_ripple"');
+    expect(locator).toContain('"close_locate_ripple"');
     for (const capability of byWindow("floating-quota")) {
-      expect(capability.permissions).toContain("core:webview:allow-create-webview-window");
+      expect(capability.permissions).toContain("allow-locate-ripple");
+      expect(capability.permissions).not.toContain("core:webview:allow-create-webview-window");
+      expect(capability.permissions).not.toContain("core:window:allow-destroy");
     }
   });
 });

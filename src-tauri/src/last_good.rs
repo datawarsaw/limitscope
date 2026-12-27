@@ -26,6 +26,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
 use std::sync::Mutex;
+use std::time::Duration;
 
 use chrono::{DateTime, SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};
@@ -41,6 +42,21 @@ pub const SCHEMA_VERSION: u32 = 1;
 pub const MAX_CACHE_AGE_SECS: i64 = 7 * 24 * 3600;
 /// Tolerance for clock skew into the future (5 minutes).
 const FUTURE_TOLERANCE_SECS: i64 = 300;
+/// A durable_file replace temp (`.limitscope-*.tmp`) younger than this may
+/// belong to another store's write that is still in progress in the same
+/// directory; clear() only removes temps older than this, so an in-flight
+/// write is never deleted out from under its owner. A crash leftover ages
+/// past it and is collected by a later clear.
+const ABANDONED_TEMP_AGE: Duration = Duration::from_secs(10 * 60);
+
+/// Whether a replace temp is clearly abandoned: older than ABANDONED_TEMP_AGE
+/// relative to `now`. A future-dated mtime (clock skew) counts as fresh —
+/// never delete what might still be in flight.
+fn temp_is_abandoned(modified: std::time::SystemTime, now: std::time::SystemTime) -> bool {
+    now.duration_since(modified)
+        .map(|age| age > ABANDONED_TEMP_AGE)
+        .unwrap_or(false)
+}
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -261,12 +277,10 @@ impl ProviderLastGoodStore {
         };
         let json = serde_json::to_string_pretty(&envelope)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
-        let temp_path = self.path.with_extension("json.tmp");
-        if let Some(parent) = self.path.parent() {
-            let _ = fs::create_dir_all(parent);
-        }
-        fs::write(&temp_path, json.as_bytes())
-            .and_then(|()| fs::rename(&temp_path, &self.path))
+        // One durable replace (unique temp file + fsync + rename in the same
+        // directory, via durable_file): an interrupted write never leaves a
+        // half-written envelope at the store path.
+        crate::durable_file::replace(&self.path, json.as_bytes())
     }
 
     /// Clears the recovery cache: the persisted file, the interrupted-write
@@ -286,6 +300,8 @@ impl ProviderLastGoodStore {
     /// consistent with each other. The interrupted-write temp file is removed
     /// best-effort: a cold start loads only the cache file above and never
     /// reads the temp file, so a retained temp file cannot restore a value.
+    /// Only temps older than ABANDONED_TEMP_AGE are removed — a fresh one can
+    /// belong to another store's in-flight write in the same directory.
     ///
     /// Returns whether anything was actually held (entries or a file), which
     /// the caller reports as "removed" versus "already empty". The runtime's
@@ -307,10 +323,36 @@ impl ProviderLastGoodStore {
         };
         state.clear();
         wallets.clear();
-        let temp_path = self.path.with_extension("json.tmp");
-        let had_temp = temp_path.exists();
-        if had_temp {
-            let _ = fs::remove_file(&temp_path);
+        // Interrupted-write temp files are removed best-effort, but only when
+        // they are clearly abandoned: a fresh .limitscope-*.tmp can belong to
+        // another store's durable_file replace that is mid-write in this same
+        // directory, and deleting it would make that write fail. Anything
+        // younger than ABANDONED_TEMP_AGE is left alone; a crash leftover
+        // ages past it and is collected by a later clear. The legacy fixed
+        // name is this store's own and is always removed.
+        let mut had_temp = false;
+        let legacy_temp = self.path.with_extension("json.tmp");
+        if legacy_temp.exists() {
+            had_temp = true;
+            let _ = fs::remove_file(&legacy_temp);
+        }
+        if let Some(parent) = self.path.parent() {
+            if let Ok(entries) = fs::read_dir(parent) {
+                for entry in entries.filter_map(Result::ok) {
+                    let name = entry.file_name().to_string_lossy().to_string();
+                    if name.starts_with(".limitscope-") && name.ends_with(".tmp") {
+                        let abandoned = entry
+                            .metadata()
+                            .and_then(|meta| meta.modified())
+                            .map(|modified| temp_is_abandoned(modified, std::time::SystemTime::now()))
+                            .unwrap_or(false);
+                        if abandoned {
+                            had_temp = true;
+                            let _ = fs::remove_file(entry.path());
+                        }
+                    }
+                }
+            }
         }
         Ok(had_entries || had_wallets || had_file || had_temp)
     }
@@ -2528,7 +2570,14 @@ mod tests {
         store.record_success(ProviderKind::Codex, &sample_usage(ProviderKind::Codex, 44.0, Some("2026-09-29T16:00:00Z")));
 
         assert!(path.exists(), "target file exists");
-        assert!(!path.with_extension("json.tmp").exists(), "temp file was cleaned up by rename");
+        // No replace temp file is left behind (the durable replace renames
+        // its unique .limitscope-*.tmp sibling onto the target).
+        let leftover_temps = fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|entry| entry.file_name().to_string_lossy().starts_with(".limitscope-"))
+            .count();
+        assert_eq!(leftover_temps, 0, "no replace temp file is left behind");
 
         let reopened = ProviderLastGoodStore::open_with_clock(path, Box::new(fixed_now));
         assert_eq!(reopened.get_persisted("openai-codex").unwrap().limits[0].used_percent, 44.0);
@@ -2871,6 +2920,47 @@ mod tests {
     }
 
     #[test]
+    fn temp_abandonment_age_boundary() {
+        let now = std::time::SystemTime::now();
+        assert!(!temp_is_abandoned(now - Duration::from_secs(60), now), "a fresh temp is not abandoned");
+        assert!(
+            !temp_is_abandoned(now - ABANDONED_TEMP_AGE, now),
+            "exactly at the boundary still counts as fresh"
+        );
+        assert!(
+            temp_is_abandoned(now - ABANDONED_TEMP_AGE - Duration::from_secs(1), now),
+            "past the boundary is abandoned"
+        );
+        assert!(
+            !temp_is_abandoned(now + Duration::from_secs(60), now),
+            "clock skew into the future never marks a temp abandoned"
+        );
+    }
+
+    #[test]
+    fn clear_keeps_a_fresh_replace_temp() {
+        let dir = tempdir::temp_dir("clear-fresh-temp");
+        let path = dir.path().join(LAST_GOOD_FILE_NAME);
+        let store = ProviderLastGoodStore::open_with_clock(path.clone(), Box::new(fixed_now));
+        store.record_success(
+            ProviderKind::Codex,
+            &sample_usage(ProviderKind::Codex, 41.0, Some("2026-09-29T15:00:00Z")),
+        );
+        // A fresh temp, exactly what another store's in-flight durable_file
+        // replace looks like in this shared directory right now.
+        let fresh_temp = dir.path().join(".limitscope-fresh0000.tmp");
+        fs::write(&fresh_temp, b"mid-write").unwrap();
+
+        assert!(store.clear().unwrap(), "the cache had entries to clear");
+        assert!(
+            fresh_temp.exists(),
+            "a fresh temp survives: it can be another store's in-flight write"
+        );
+        assert!(!path.exists(), "the cache file itself is still cleared");
+        let _ = fs::remove_file(&fresh_temp);
+    }
+
+    #[test]
     fn clear_propagates_permission_denied_from_the_deletion_boundary() {
         let dir = tempdir::temp_dir("clear-permission-denied");
         let path = dir.path().join(LAST_GOOD_FILE_NAME);
@@ -3059,10 +3149,10 @@ mod tests {
         );
     }
 
-    // 25c. The same guarantee under a real failed rewrite: the temp sibling
-    // a successful persist writes through is occupied by a directory, so
-    // persist_locked cannot write. The old envelope survives untouched, and
-    // hydration must still reject it.
+    // 25c. The same guarantee under a real failed rewrite: the durable
+    // replace is failed through its test hook, so persist_locked cannot
+    // write. The old envelope survives untouched, and hydration must still
+    // reject it.
     #[test]
     fn a_failed_eviction_rewrite_is_still_rejected_after_restart() {
         let dir = tempdir::temp_dir("wallet-failed-eviction");
@@ -3076,10 +3166,6 @@ mod tests {
         ));
         let stale_bytes = fs::read(&path).unwrap();
 
-        // Block the envelope rewrite exactly where persist_locked writes.
-        let temp_path = path.with_extension("json.tmp");
-        fs::create_dir(&temp_path).unwrap();
-
         let other = vec![mock_wallet_spec_with_binding(
             "openrouter",
             "OpenRouter",
@@ -3087,6 +3173,9 @@ mod tests {
         )];
         let first_restart =
             ProviderLastGoodStore::open_with_clock(path.clone(), Box::new(fixed_now));
+        // Block the envelope rewrite exactly where persist_locked writes.
+        // Thread-local flag: armed and consumed on this test's own thread.
+        crate::durable_file::FAIL_NEXT_REPLACE.with(|flag| flag.set(true));
         let (wallets, last_good) = first_restart.hydrate_wallets(&other, fixed_now());
         assert!(wallets.is_empty());
         assert!(last_good.is_empty());
@@ -3100,7 +3189,7 @@ mod tests {
             "the rewrite really failed: the old envelope is untouched"
         );
 
-        fs::remove_dir(&temp_path).unwrap();
+        // The one-shot hook has fired; the next restart rewrites healthily.
         let second_restart =
             ProviderLastGoodStore::open_with_clock(path.clone(), Box::new(fixed_now));
         let (wallets, last_good) = second_restart.hydrate_wallets(&other, fixed_now());

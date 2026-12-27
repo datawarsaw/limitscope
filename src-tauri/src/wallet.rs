@@ -348,15 +348,27 @@ async fn fetch_credits_from(
     }
     let retry_after =
         crate::provider_error::retry_after_header(response.headers()).map(String::from);
-    let body = response.bytes().await.map_err(|error| {
-        crate::provider_error::transport_failure(
-            "network",
-            format!("OpenRouter credits response was cut short: {error}"),
-            &error,
-        )
-        .with_identity_hint(identity.clone())
-        .with_credential_binding(binding.clone())
-    })?;
+    // The one shared bounded reader: an oversized body is a structured
+    // refusal, a cut-short read keeps the existing transport message.
+    let body = crate::http_body::read_bounded_body(response)
+        .await
+        .map_err(|error| match error {
+            crate::http_body::BodyReadError::Oversized => ProviderError::new(
+                "unexpected_response",
+                "OpenRouter credits response was oversized.",
+            )
+            .with_identity_hint(identity.clone())
+            .with_credential_binding(binding.clone()),
+            crate::http_body::BodyReadError::Transport(error) => {
+                crate::provider_error::transport_failure(
+                    "network",
+                    format!("OpenRouter credits response was cut short: {error}"),
+                    &error,
+                )
+                .with_identity_hint(identity.clone())
+                .with_credential_binding(binding.clone())
+            }
+        })?;
     if !status.is_success() {
         return Err(ProviderError::http_failure_with_retry_after(
             status,

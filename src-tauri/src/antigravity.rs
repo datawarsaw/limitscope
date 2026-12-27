@@ -728,15 +728,47 @@ fn unusable_quota_response() -> AntigravityError {
 struct CachedAccessToken {
     token: String,
     expires_at: DateTime<Utc>,
+    /// SHA-256 of the refresh credential this token was minted from. The
+    /// cache is process-global, so without this binding an account switch
+    /// would keep using the previous account's access token until it
+    /// expired. The hash — never the credential itself — is what the cache
+    /// compares, and it is never logged.
+    refresh_credential_hash: [u8; 32],
 }
 
 impl std::fmt::Debug for CachedAccessToken {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("CachedAccessToken")
             .field("token", &"<redacted>")
+            .field("refresh_credential_hash", &"<redacted>")
             .field("expires_at", &self.expires_at)
             .finish()
     }
+}
+
+/// The credential binding of one refresh token: a deterministic SHA-256
+/// digest. Only the digest is stored or compared; the credential itself
+/// never leaves the call that minted the token.
+fn refresh_credential_hash(refresh_token: &str) -> [u8; 32] {
+    use sha2::Digest;
+    let digest = sha2::Sha256::digest(refresh_token.as_bytes());
+    digest.into()
+}
+
+/// The cached token usable for this refresh credential, if any: the cache
+/// entry must have been minted from the SAME credential (hash equality) and
+/// still be outside the reuse margin. An account switch — a different
+/// refresh credential — never receives the previous account's token, even
+/// while that token is still fresh.
+fn cached_token_for<'a>(
+    guard: &'a Option<CachedAccessToken>,
+    refresh_credential_hash: &[u8; 32],
+) -> Option<&'a str> {
+    guard.as_ref().and_then(|cached| {
+        (cached.refresh_credential_hash == *refresh_credential_hash
+            && cached.expires_at - Utc::now() > chrono::Duration::seconds(TOKEN_REUSE_MARGIN_SECS))
+        .then(|| cached.token.as_str())
+    })
 }
 
 fn access_token_cache() -> &'static Mutex<Option<CachedAccessToken>> {
@@ -759,17 +791,18 @@ fn live_http_client() -> Result<&'static reqwest::Client, ()> {
 }
 
 /// Exchange the stored refresh token for an access token, reusing the cached
-/// one until shortly before its expiry. Failures are classified onto the
+/// one until shortly before its expiry — but only when the cached token was
+/// minted from the SAME refresh credential, so an account switch can never
+/// ride the previous account's token. Failures are classified onto the
 /// shared error vocabulary (`network`, `auth_invalid`,
 /// `unexpected_response`) so the caller can carry the cause through the
 /// cache fallback; the messages are authored and display-safe.
 async fn get_access_token(refresh_token: &str) -> Result<String, AntigravityError> {
+    let credential_hash = refresh_credential_hash(refresh_token);
     {
         let guard = access_token_cache().lock().unwrap();
-        if let Some(cached) = guard.as_ref() {
-            if cached.expires_at - Utc::now() > chrono::Duration::seconds(TOKEN_REUSE_MARGIN_SECS) {
-                return Ok(cached.token.clone());
-            }
+        if let Some(token) = cached_token_for(&guard, &credential_hash) {
+            return Ok(token.to_string());
         }
     }
     let client = live_http_client().map_err(|_| {
@@ -794,12 +827,25 @@ async fn get_access_token(refresh_token: &str) -> Result<String, AntigravityErro
     if !response.status().is_success() {
         return Err(token_refresh_error(response.status().as_u16()));
     }
-    let body: Value = response.json().await.map_err(|_| {
-        AntigravityError::new(
-            "unexpected_response",
-            "Antigravity token endpoint returned an unusable response body.",
-        )
-    })?;
+    // The one shared bounded reader: an oversized or cut-short body is the
+    // same structured refusal json() produced before, never a truncated
+    // parse.
+    let body: Value = crate::http_body::read_bounded_body(response)
+        .await
+        .map_err(|_| {
+            AntigravityError::new(
+                "unexpected_response",
+                "Antigravity token endpoint returned an unusable response body.",
+            )
+        })
+        .and_then(|bytes| {
+            serde_json::from_slice(&bytes).map_err(|_| {
+                AntigravityError::new(
+                    "unexpected_response",
+                    "Antigravity token endpoint returned an unusable response body.",
+                )
+            })
+        })?;
     let token = body
         .get("access_token")
         .and_then(Value::as_str)
@@ -822,6 +868,7 @@ async fn get_access_token(refresh_token: &str) -> Result<String, AntigravityErro
         *guard = Some(CachedAccessToken {
             token: token.clone(),
             expires_at: Utc::now() + chrono::Duration::seconds(expires_in),
+            refresh_credential_hash: credential_hash,
         });
     }
     Ok(token)
@@ -850,10 +897,12 @@ async fn fetch_quota_summary(
     if !status.is_success() {
         return Err(QuotaFetchFailure::HttpStatus(status.as_u16()));
     }
-    response
-        .json::<Value>()
+    // The one shared bounded reader: an oversized or cut-short body maps to
+    // the same MalformedBody verdict json() produced before.
+    let bytes = crate::http_body::read_bounded_body(response)
         .await
-        .map_err(|_| QuotaFetchFailure::MalformedBody)
+        .map_err(|_| QuotaFetchFailure::MalformedBody)?;
+    serde_json::from_slice::<Value>(&bytes).map_err(|_| QuotaFetchFailure::MalformedBody)
 }
 
 /// One live attempt: token refresh, then the quota summary — retried once
@@ -2324,6 +2373,53 @@ mod tests {
         assert!(!wire.contains("super-secret-session-token"));
         assert!(!wire.contains("user@example.com"));
         assert!(!wire.contains("fingerprint"));
+    }
+
+    // ---------- access-token cache binding (item: account switch safety) ----------
+
+    fn cached(token: &str, credential: &str, expires_in_secs: i64) -> Option<CachedAccessToken> {
+        Some(CachedAccessToken {
+            token: token.to_string(),
+            expires_at: Utc::now() + chrono::Duration::seconds(expires_in_secs),
+            refresh_credential_hash: refresh_credential_hash(credential),
+        })
+    }
+
+    #[test]
+    fn cached_token_is_reused_only_for_the_same_refresh_credential() {
+        let guard = cached("token-a", "refresh-a", 3600);
+        let hash_a = refresh_credential_hash("refresh-a");
+        // Same credential, still fresh: the cached token is reused.
+        assert_eq!(cached_token_for(&guard, &hash_a), Some("token-a"));
+        // Account switch: a different refresh credential never receives the
+        // previous account's token, even while that token is still fresh.
+        let hash_b = refresh_credential_hash("refresh-b");
+        assert_eq!(cached_token_for(&guard, &hash_b), None);
+        // No cache entry at all: nothing to reuse.
+        assert_eq!(cached_token_for(&None, &hash_a), None);
+    }
+
+    #[test]
+    fn cached_token_inside_the_reuse_margin_is_not_reused() {
+        let guard = cached("token-a", "refresh-a", TOKEN_REUSE_MARGIN_SECS);
+        let hash_a = refresh_credential_hash("refresh-a");
+        assert_eq!(cached_token_for(&guard, &hash_a), None);
+        let fresh = cached("token-a", "refresh-a", TOKEN_REUSE_MARGIN_SECS + 3600);
+        assert_eq!(cached_token_for(&fresh, &hash_a), Some("token-a"));
+    }
+
+    #[test]
+    fn the_credential_hash_is_deterministic_distinct_and_never_the_credential() {
+        let first = refresh_credential_hash("refresh-a");
+        assert_eq!(first, refresh_credential_hash("refresh-a"));
+        assert_ne!(first, refresh_credential_hash("refresh-b"));
+        // The digest is not the credential in any reversible form.
+        assert_ne!(&first[..], &b"refresh-a"[..]);
+        // Debug output redacts both the token and the hash.
+        let guard = cached("secret-token-value", "refresh-a", 3600).unwrap();
+        let debug = format!("{guard:?}");
+        assert!(!debug.contains("secret-token-value"));
+        assert!(!debug.contains("refresh-a"));
     }
 
     #[test]

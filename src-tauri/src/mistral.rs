@@ -91,9 +91,9 @@ pub(crate) const CREDENTIAL_SOURCE_CODES: [&str; 3] = [
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 /// Connect budget, so a dead destination cannot hold the whole cycle.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
-/// Response body cap. The billing payloads are a few hundred bytes; the
-/// cap only exists so a hostile or broken endpoint cannot stream forever.
-const MAX_BODY_BYTES: usize = 64 * 1024;
+/// Response body cap: the one shared bounded reader's cap
+/// (`crate::http_body::MAX_BODY_BYTES`) applies to this adapter too; see
+/// that module for the justification.
 const USER_AGENT: &str = concat!("LimitScope/", env!("CARGO_PKG_VERSION"));
 
 /// The largest budget total this adapter accepts, in cents (one billion
@@ -529,38 +529,25 @@ async fn get_json(
     })
 }
 
-/// Reads at most [`MAX_BODY_BYTES`], then stops: an oversized body is a
-/// refusal, never a truncated read.
+/// Reads the response body through the one shared bounded reader
+/// ([`crate::http_body`]): at most its cap, then a structured refusal —
+/// never a truncated read. The messages stay this adapter's own.
 async fn read_bounded_body(response: reqwest::Response) -> Result<Vec<u8>, ProviderError> {
-    if response
-        .content_length()
-        .is_some_and(|length| length > MAX_BODY_BYTES as u64)
-    {
-        return Err(ProviderError::new(
-            "unexpected_response",
-            "The Mistral billing response was oversized.",
-        ));
-    }
-    let mut body = Vec::new();
-    let mut response = response;
-    loop {
-        let chunk = response.chunk().await.map_err(|error| {
-            crate::provider_error::transport_failure(
-                "network",
-                format!("The Mistral billing response was cut short: {error}"),
-                &error,
-            )
-        })?;
-        let Some(chunk) = chunk else { break };
-        if chunk.len() > MAX_BODY_BYTES - body.len() {
-            return Err(ProviderError::new(
+    crate::http_body::read_bounded_body(response)
+        .await
+        .map_err(|error| match error {
+            crate::http_body::BodyReadError::Oversized => ProviderError::new(
                 "unexpected_response",
                 "The Mistral billing response was oversized.",
-            ));
-        }
-        body.extend_from_slice(&chunk);
-    }
-    Ok(body)
+            ),
+            crate::http_body::BodyReadError::Transport(error) => {
+                crate::provider_error::transport_failure(
+                    "network",
+                    format!("The Mistral billing response was cut short: {error}"),
+                    &error,
+                )
+            }
+        })
 }
 
 /// The status policy of the billing endpoints.

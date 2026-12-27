@@ -51,6 +51,8 @@ const COMMANDS: &[(&str, bool, bool)] = &[
     ("refresh_claude_usage", true, false),
     ("refresh_claude_native_quota", true, false),
     ("open_main_window", false, true),
+    ("show_locate_ripple", false, true),
+    ("close_locate_ripple", false, true),
     ("attach_floating_drag_lifecycle", false, true),
     ("detach_floating_drag_lifecycle", false, true),
     ("restore_floating_drag_origin", false, true),
@@ -366,7 +368,7 @@ fn every_registered_command_is_granted_only_where_the_capabilities_say() {
         "the manifest must grant exactly the commands the table marks as granted"
     );
 
-    assert_eq!(COMMANDS.len(), 40, "the application registers 40 commands");
+    assert_eq!(COMMANDS.len(), 42, "the application registers 42 commands");
     assert_eq!(
         COMMANDS.iter().filter(|(_, main, _)| *main).count(),
         29,
@@ -374,16 +376,16 @@ fn every_registered_command_is_granted_only_where_the_capabilities_say() {
     );
     assert_eq!(
         COMMANDS.iter().filter(|(_, _, floating)| *floating).count(),
-        15,
-        "the floating bar is granted 15 application commands"
+        17,
+        "the floating bar is granted 17 application commands"
     );
     assert_eq!(
         COMMANDS
             .iter()
             .filter(|(_, main, floating)| *main || *floating)
             .count(),
-        35,
-        "35 of the 40 registered commands are granted to at least one window"
+        37,
+        "37 of the 42 registered commands are granted to at least one window"
     );
 
     let app = build_app(echo_invoke_handler());
@@ -415,10 +417,10 @@ fn every_registered_command_is_granted_only_where_the_capabilities_say() {
         COMMANDS.len() * 2,
         "every dispatch produced one verdict"
     );
-    assert_eq!(allowed, 44, "29 dashboard grants + 15 floating grants");
+    assert_eq!(allowed, 46, "29 dashboard grants + 17 floating grants");
     assert_eq!(
-        window_scope, 26,
-        "the 20 dashboard-only and 6 floating-only commands are refused on the other window"
+        window_scope, 28,
+        "the 20 dashboard-only and 8 floating-only commands are refused on the other window"
     );
     assert_eq!(
         unresolved, 10,

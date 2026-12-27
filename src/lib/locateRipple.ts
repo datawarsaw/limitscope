@@ -1,5 +1,4 @@
-import { PhysicalPosition, PhysicalSize } from "@tauri-apps/api/window";
-import { WebviewWindow } from "@tauri-apps/api/webviewWindow";
+import { invoke } from "@tauri-apps/api/core";
 
 /**
  * The locate beacon's water ripple.
@@ -7,22 +6,33 @@ import { WebviewWindow } from "@tauri-apps/api/webviewWindow";
  * The waves must spread past the floating bar's own window bounds, and that
  * window is sized exactly to the bar, so the ripple cannot live there. It is
  * drawn in a temporary transparent overlay window instead: created for one
- * beacon, click-through, focusless, always on top, and destroyed by this
- * module as soon as the last crest fades. Nothing is ever reused, so a
- * failed animation cannot leave a stale window behind: every path that
- * stops early destroys what it created.
+ * beacon, click-through, focusless, always on top, and destroyed as soon as
+ * the last crest fades.
+ *
+ * Since v0.8.58 the overlay's whole lifecycle is owned by Rust
+ * (src-tauri/src/locate_ripple.rs): this module only computes the stage
+ * geometry and asks the two narrow commands `show_locate_ripple` /
+ * `close_locate_ripple` to create or destroy the overlay. The commands fix
+ * the label prefix, the app URL and the window configuration, and validate
+ * the geometry, so the webview never creates or destroys a window itself
+ * and holds no window-management capability for it. Nothing is ever reused,
+ * so a failed animation cannot leave a stale window behind: Rust destroys
+ * what it created on every path that stops early, and a newer locate
+ * replaces the older ripple instead of stacking windows.
  *
  * The overlay page reuses the app's single HTML entry with a query param;
  * the surface dispatch (main.tsx) routes the window's label here. The page
- * itself performs no IPC at all — the parent owns the window's whole
- * lifecycle, so the overlay needs no capabilities of its own.
+ * itself performs no IPC at all.
  */
 
 /** Label prefix of the overlay window; a generation suffix keeps repeated
- * locates from colliding with a window that is still being destroyed. */
+ * locates from colliding with a window that is still being destroyed.
+ * Owned by the Rust command; mirrored here for the surface dispatch and the
+ * contract tests. */
 export const LOCATE_RIPPLE_WINDOW_PREFIX = "locate-ripple";
 
-/** The overlay page: the shared entry, dispatched to the ripple surface. */
+/** The overlay page: the shared entry, dispatched to the ripple surface.
+ * Owned by the Rust command; mirrored here for the contract tests. */
 export const LOCATE_RIPPLE_URL = "index.html?window=locate-ripple";
 
 /** How long one wave lives, and how far the next crest trails it. */
@@ -33,6 +43,7 @@ export const LOCATE_RIPPLE_RING_COUNT = 3;
 /**
  * When the overlay is destroyed: after the last crest has finished fading,
  * plus a small tail so the fade is never cut by the window going away.
+ * Sent to the Rust command as the overlay's lifetime.
  */
 export const LOCATE_RIPPLE_TOTAL_MS =
   LOCATE_RIPPLE_RING_STAGGER_MS * (LOCATE_RIPPLE_RING_COUNT - 1) +
@@ -90,134 +101,60 @@ export function prefersReducedMotion(): boolean {
   );
 }
 
-type RippleSession = {
-  overlay: WebviewWindow;
-  closeTimer: number | null;
-  onDestroyed: () => void;
-};
-
-// One beacon at a time. A newer locate replaces the older ripple instead of
-// stacking windows; the single slot plus the generation suffix means nothing
-// can accumulate.
-let current: RippleSession | null = null;
-let generation = 0;
 let pagehideHooked = false;
 
 /**
- * Destroys the current ripple, if any. Idempotent: a session that already
- * destroyed itself (animation end, or the window died another way) has
- * already cleared itself, so this is a no-op.
+ * Destroys the current ripple, if any. Idempotent: a beacon that already
+ * destroyed itself (its Rust-side timer fired) has cleared the slot, so this
+ * is a no-op there. Fire-and-forget: a dev reload of the floating page must
+ * not wait on the IPC round-trip before going away.
  */
 export function closeLocateRipple(): void {
-  const session = current;
-  current = null;
-  if (!session) return;
-  if (session.closeTimer !== null) {
-    window.clearTimeout(session.closeTimer);
-    session.closeTimer = null;
-  }
-  // destroy, not close: the app-wide CloseRequested handler hides windows
-  // and keeps the app alive, which would leave an invisible overlay alive.
-  void session.overlay.destroy().catch(() => {});
-}
-
-function finishSession(session: RippleSession): void {
-  if (current !== session) return;
-  current = null;
-  if (session.closeTimer !== null) {
-    window.clearTimeout(session.closeTimer);
-    session.closeTimer = null;
-  }
+  void invoke("close_locate_ripple").catch(() => {});
 }
 
 /**
  * Shows one ripple beacon centered on the bar's physical rect.
  *
- * Resolves false (with nothing left behind) when the overlay cannot be
- * created, positioned or shown — the caller's in-window pulse is the
- * fallback and always runs. Resolves true once the waves are on screen; the
- * overlay then destroys itself after LOCATE_RIPPLE_TOTAL_MS.
+ * Resolves false when the overlay cannot be created, positioned or shown —
+ * the caller's in-window pulse is the fallback and always runs. Resolves
+ * true once the waves are on screen; Rust then destroys the overlay after
+ * LOCATE_RIPPLE_TOTAL_MS.
  */
 export async function spawnLocateRipple(
   bar: { x: number; y: number; width: number; height: number },
   scaleFactor: number,
 ): Promise<boolean> {
   if (prefersReducedMotion()) return false;
-  closeLocateRipple();
+  // No close-before-show here: the two invokes would be unordered, and a late
+  // close could destroy the overlay this spawn just created. Rust replaces the
+  // running ripple inside show_locate_ripple (the slot is reserved before
+  // creation), so replacement needs no webview-side close. The pagehide close
+  // below stays.
   if (!pagehideHooked && typeof window !== "undefined") {
-    // A dev reload of the floating page would orphan the overlay and its
-    // close timer with it; hand the overlay back before going away.
+    // A dev reload of the floating page would orphan the overlay; hand it
+    // back to Rust before going away.
     pagehideHooked = true;
     window.addEventListener("pagehide", () => closeLocateRipple(), {
       once: true,
     });
   }
-  generation += 1;
   const bounds = rippleOverlayGeometry(bar, scaleFactor);
-  let overlay: WebviewWindow;
   try {
-    overlay = new WebviewWindow(
-      `${LOCATE_RIPPLE_WINDOW_PREFIX}-${generation}`,
-      {
-        url: LOCATE_RIPPLE_URL,
-        // Positioned in physical px before it is ever shown, so it cannot
-        // flash at a default spot on the wrong monitor.
-        visible: false,
-        decorations: false,
-        transparent: true,
-        shadow: false,
-        resizable: false,
-        skipTaskbar: true,
-        // A beacon must never take input or focus: the waves surround the
-        // bar, but clicks pass through to whatever is underneath.
-        focus: false,
-        alwaysOnTop: true,
-        center: false,
-        backgroundColor: "#00000000",
+    // The command takes one `input` struct argument, so the fields nest under
+    // `input`; pinned by src-tauri/src/locate_ripple.rs's IPC test and by the
+    // contract test in locateRipple.test.ts.
+    const shown = await invoke<boolean>("show_locate_ripple", {
+      input: {
+        x: bounds.x,
+        y: bounds.y,
+        width: bounds.width,
+        height: bounds.height,
+        lifetimeMs: LOCATE_RIPPLE_TOTAL_MS,
       },
-    );
+    });
+    return shown === true;
   } catch {
     return false;
   }
-  const session: RippleSession = {
-    overlay,
-    closeTimer: null,
-    onDestroyed: () => finishSession(session),
-  };
-  current = session;
-  // Never let a wedged creation hold the locate flow: the pulse fallback is
-  // already running, and a window that surfaces later is destroyed like any
-  // other stale session. Extra settles are no-ops on a settled promise.
-  const created = await new Promise<boolean>((resolve) => {
-    void overlay.once("tauri://created", () => resolve(true));
-    void overlay.once("tauri://error", () => resolve(false));
-    window.setTimeout(() => resolve(false), 1500);
-  });
-  if (!created) {
-    finishSession(session);
-    void overlay.destroy().catch(() => {});
-    return false;
-  }
-  if (current !== session) return false;
-  try {
-    // The overlay renders nothing until the page loads; position, de-focus
-    // and click-through all land while it is still invisible.
-    await overlay.setFocusable(false);
-    await overlay.setSize(new PhysicalSize(bounds.width, bounds.height));
-    await overlay.setPosition(new PhysicalPosition(bounds.x, bounds.y));
-    await overlay.setIgnoreCursorEvents(true);
-    await overlay.show();
-  } catch {
-    finishSession(session);
-    void overlay.destroy().catch(() => {});
-    return false;
-  }
-  if (current !== session) return false;
-  void overlay.once("tauri://destroyed", session.onDestroyed);
-  // The parent owns the lifetime: the page performs no IPC, so a crashed or
-  // hung overlay page can never delay its own teardown.
-  session.closeTimer = window.setTimeout(() => {
-    closeLocateRipple();
-  }, LOCATE_RIPPLE_TOTAL_MS);
-  return true;
 }

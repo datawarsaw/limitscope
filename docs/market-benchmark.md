@@ -122,10 +122,10 @@ The core market for Rate Limits is **B + C + D**. A and E are adjacent capabilit
 
 ### Local Rate Limits evidence
 
-- **[L1]** [README.md](C:/AI/Token_Monitor/README.md), current checkout. Product baseline, provider status, tray/window behavior, refresh, stale indicator, local credential boundaries, and installer notes.
-- **[L2]** [docs/release-notes-v0.2.0.md](C:/AI/Token_Monitor/docs/release-notes-v0.2.0.md), current checkout. v0.2.0 feature and validation evidence.
-- **[L3]** [docs/provider-contract-audit.md](C:/AI/Token_Monitor/docs/provider-contract-audit.md), current checkout. Provider normalization, reset semantics, last-good retention, structured errors, freshness, and credential redaction.
-- **[L4]** [docs/ci-and-release.md](C:/AI/Token_Monitor/docs/ci-and-release.md) and [.github/workflows/ci.yml](C:/AI/Token_Monitor/.github/workflows/ci.yml), current checkout. Windows CI stages and unsigned NSIS installer artifact.
+- **[L1]** [README.md](../README.md), current checkout. Product baseline, provider status, tray/window behavior, refresh, stale indicator, local credential boundaries, and installer notes.
+- **[L2]** [release-notes-v0.2.0.md](release-notes-v0.2.0.md), current checkout. v0.2.0 feature and validation evidence.
+- **[L3]** [provider-contract-audit.md](provider-contract-audit.md), current checkout. Provider normalization, reset semantics, last-good retention, structured errors, freshness, and credential redaction.
+- **[L4]** [ci-and-release.md](ci-and-release.md) and [ci.yml](../.github/workflows/ci.yml), current checkout. Windows CI stages and unsigned NSIS installer artifact.
 
 ## Reusable multi-model review brief
 

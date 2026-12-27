@@ -60,7 +60,7 @@ The existing six providers are unchanged in the live app: Codex, Z.ai, OpenCode 
 
 ## Evidence
 
-The screenshot `docs/screenshots/v0.8.13/opendesign-live.png` was captured from the running desktop app with `PrintWindow`; it shows the OpenDesign Go card with both remaining rows, both reset lines, the period line, and the Updated stamp, alongside the unchanged provider rail.
+A screenshot was captured from the running desktop app with `PrintWindow`; it showed the OpenDesign Go card with both remaining rows, both reset lines, the period line, and the Updated stamp, alongside the unchanged provider rail. The image file is no longer retained in the repository (v0.8.58 removed local working-note artifacts).
 
 ## Limits of this record
 

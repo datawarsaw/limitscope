@@ -1,5 +1,5 @@
 # Guest-only, offline G6/G7 QA. Requires separate authorization for ONE fresh sandbox.
-# No launcher included. Never run on the host. See docs/qa-g67-handoff.md.
+# No launcher included. Never run on the host.
 # Guard precedes all output writes and the shutdown finally block.
 if($env:USERNAME -cne 'WDAGUtilityAccount' -or $env:USERPROFILE -ine 'C:\Users\WDAGUtilityAccount'){throw 'WRONG_GUEST_IDENTITY'}
 foreach($n in @('APPDATA','LOCALAPPDATA','TEMP','TMP')){if(-not([Environment]::GetEnvironmentVariable($n)).StartsWith('C:\Users\WDAGUtilityAccount\',[StringComparison]::OrdinalIgnoreCase)){throw 'NON_GUEST_ENVIRONMENT'}}

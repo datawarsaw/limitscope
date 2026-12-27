@@ -14,6 +14,7 @@
     "allow-usage-intelligence-read",
     "allow-manual-provider-refresh",
     "allow-open-main-window",
+    "allow-locate-ripple",
     "allow-floating-drag-lifecycle",
     "allow-floating-monitor-observer",
     "core:window:allow-show",
@@ -34,8 +35,6 @@
     "core:window:allow-start-dragging",
     "core:window:allow-unminimize",
     "core:window:allow-set-focusable",
-    "core:window:allow-set-ignore-cursor-events",
-    "core:window:allow-destroy",
-    "core:webview:allow-create-webview-window"
+    "core:window:allow-set-ignore-cursor-events"
   ]
 }

@@ -441,9 +441,12 @@ async fn actual_http_reader_limits_body_rejects_errors_redirects_and_schema_drif
         b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n".to_vec(),
         b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\n\r\n".to_vec(),
         b"HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:1/forbidden\r\nContent-Length: 0\r\n\r\n".to_vec(),
-        format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", MAX_CREDIT_DETAILS_BYTES + 1).into_bytes(),
+        // The read layer now applies the one shared bounded reader's cap
+        // (crate::http_body::MAX_BODY_BYTES); the parse layer keeps its own
+        // tighter MAX_CREDIT_DETAILS_BYTES bound (pinned at line 71 above).
+        format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", crate::http_body::MAX_BODY_BYTES + 1).into_bytes(),
     ];
-    let oversized = vec![b' '; MAX_CREDIT_DETAILS_BYTES + 1];
+    let oversized = vec![b' '; crate::http_body::MAX_BODY_BYTES + 1];
     let mut chunked = format!(
         "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n",
         oversized.len()

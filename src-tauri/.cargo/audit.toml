@@ -1,0 +1,43 @@
+# Accepted advisories for `cargo audit` (LimitScope 0.8.58).
+#
+# cargo-audit reads this file from ./.cargo/audit.toml. Every ID below is an
+# advisory that remains in Cargo.lock after the 0.8.58 dependency update,
+# with its acceptance reason in the comment above it. Anything not listed
+# here fails the audit. The human-readable mirror with the full reasoning
+# lives in docs/accepted-advisories.md; keep the two in sync, and re-check
+# this file on every dependency update.
+
+[advisories]
+ignore = [
+  # zbus 5.19.0: pulled in only by tauri-plugin-notification and
+  # tauri-plugin-single-instance on Linux (D-Bus); not compiled into the
+  # Windows target this project ships, and no Windows code path reaches it.
+  # The fix (zbus 6.9) is a major bump outside the plugins' semver ranges.
+  "RUSTSEC-2026-0724",
+  # zip 4.6.1 (x6): comes from tauri-plugin-updater, pinned at =2.13.0.
+  # Adopting 2.14.x (which moves to zip 9) is deferred until a complete
+  # signed update cycle has been tested separately; that proof has not been
+  # made. The plugin extracts a ZIP only when
+  # the downloaded update bytes are a ZIP archive (updater.rs `extract` ->
+  # infer::archive::is_zip); the Windows feed ships an NSIS setup exe, which
+  # takes the extract_exe path, and the update signature is verified against
+  # the embedded minisign key before any extraction. The SUID/SGID and
+  # Unix-permission issues are Unix-only metadata.
+  "RUSTSEC-2026-0367",
+  "RUSTSEC-2026-0368",
+  "RUSTSEC-2026-0369",
+  "RUSTSEC-2026-0429",
+  "RUSTSEC-2026-0545",
+  "RUSTSEC-2026-0548",
+  # chrono 0.4.46: direct dependency; unmaintained-warning with no fixed
+  # upgrade available. Re-evaluate when a maintained successor with a
+  # migration path exists.
+  "RUSTSEC-2026-0543",
+  # zbus_names 4.3.5 / zvariant 5.15.1 / zvariant_derive 5.15.1: part of the
+  # Linux-only zbus 5 chain (see RUSTSEC-2026-0724); unmaintained-warnings
+  # with no fixed upgrade inside the plugins' semver ranges; not compiled
+  # into the Windows target.
+  "RUSTSEC-2026-0371",
+  "RUSTSEC-2026-0370",
+  "RUSTSEC-2026-0372",
+]
