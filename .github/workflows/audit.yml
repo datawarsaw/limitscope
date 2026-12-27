@@ -61,7 +61,11 @@ jobs:
           cache: npm
 
       - name: Install frontend dependencies
-        run: npm ci --strict-allow-scripts
+        # The audit job never executes project code: npm audit reads the
+        # lockfile, so install with scripts disabled. (--strict-allow-scripts
+        # was rejected by CI's npm over fsevents' install script, which is
+        # macOS-only and never runs on this runner anyway.)
+        run: npm ci --ignore-scripts
 
       - name: Audit production dependencies against the accepted list
         run: node scripts/audit-npm-gate.mjs
