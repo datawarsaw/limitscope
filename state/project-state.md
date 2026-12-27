@@ -17,12 +17,11 @@
   chrono/zbus_names/zvariant unmaintained warnings) are accepted with
   reasons in src-tauri/.cargo/audit.toml and docs/accepted-advisories.md.
   tauri-plugin-updater stays pinned at =2.13.0: adopting 2.14.x (zip 9)
-  requires a proven signed update cycle, only allowed with a throwaway key
-  pair and a separate product name/identifier, and any install counts as
-  don't-install; that proof was not made, and the owner's signing key was
-  never read. The zip extraction path is unreachable with the NSIS-exe
-  feed (verified in the plugin source: extract() only unzips when the
-  downloaded bytes are a ZIP; signature verified before extraction).
+  is deferred until a complete signed update cycle has been tested
+  separately; that proof was not made. The zip extraction path is
+  unreachable with the NSIS-exe feed (verified in the plugin source:
+  extract() only unzips when the downloaded bytes are a ZIP; signature
+  verified before extraction).
   (2) installer-hooks.nsh: the pre-rename migration (old uninstall key,
   InstallLocation redirect, taskkill, UninstallString, old Run value) is
   removed; upgrades from 0.4 or older are no longer supported (release

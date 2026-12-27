@@ -26,6 +26,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
 use std::sync::Mutex;
+use std::time::Duration;
 
 use chrono::{DateTime, SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};
@@ -41,6 +42,21 @@ pub const SCHEMA_VERSION: u32 = 1;
 pub const MAX_CACHE_AGE_SECS: i64 = 7 * 24 * 3600;
 /// Tolerance for clock skew into the future (5 minutes).
 const FUTURE_TOLERANCE_SECS: i64 = 300;
+/// A durable_file replace temp (`.limitscope-*.tmp`) younger than this may
+/// belong to another store's write that is still in progress in the same
+/// directory; clear() only removes temps older than this, so an in-flight
+/// write is never deleted out from under its owner. A crash leftover ages
+/// past it and is collected by a later clear.
+const ABANDONED_TEMP_AGE: Duration = Duration::from_secs(10 * 60);
+
+/// Whether a replace temp is clearly abandoned: older than ABANDONED_TEMP_AGE
+/// relative to `now`. A future-dated mtime (clock skew) counts as fresh —
+/// never delete what might still be in flight.
+fn temp_is_abandoned(modified: std::time::SystemTime, now: std::time::SystemTime) -> bool {
+    now.duration_since(modified)
+        .map(|age| age > ABANDONED_TEMP_AGE)
+        .unwrap_or(false)
+}
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -284,6 +300,8 @@ impl ProviderLastGoodStore {
     /// consistent with each other. The interrupted-write temp file is removed
     /// best-effort: a cold start loads only the cache file above and never
     /// reads the temp file, so a retained temp file cannot restore a value.
+    /// Only temps older than ABANDONED_TEMP_AGE are removed — a fresh one can
+    /// belong to another store's in-flight write in the same directory.
     ///
     /// Returns whether anything was actually held (entries or a file), which
     /// the caller reports as "removed" versus "already empty". The runtime's
@@ -305,9 +323,13 @@ impl ProviderLastGoodStore {
         };
         state.clear();
         wallets.clear();
-        // Interrupted-write temp files are removed best-effort: the legacy
-        // fixed name and any durable_file replace temp (.limitscope-*.tmp)
-        // a crash could have left in the store directory.
+        // Interrupted-write temp files are removed best-effort, but only when
+        // they are clearly abandoned: a fresh .limitscope-*.tmp can belong to
+        // another store's durable_file replace that is mid-write in this same
+        // directory, and deleting it would make that write fail. Anything
+        // younger than ABANDONED_TEMP_AGE is left alone; a crash leftover
+        // ages past it and is collected by a later clear. The legacy fixed
+        // name is this store's own and is always removed.
         let mut had_temp = false;
         let legacy_temp = self.path.with_extension("json.tmp");
         if legacy_temp.exists() {
@@ -319,8 +341,15 @@ impl ProviderLastGoodStore {
                 for entry in entries.filter_map(Result::ok) {
                     let name = entry.file_name().to_string_lossy().to_string();
                     if name.starts_with(".limitscope-") && name.ends_with(".tmp") {
-                        had_temp = true;
-                        let _ = fs::remove_file(entry.path());
+                        let abandoned = entry
+                            .metadata()
+                            .and_then(|meta| meta.modified())
+                            .map(|modified| temp_is_abandoned(modified, std::time::SystemTime::now()))
+                            .unwrap_or(false);
+                        if abandoned {
+                            had_temp = true;
+                            let _ = fs::remove_file(entry.path());
+                        }
                     }
                 }
             }
@@ -2891,6 +2920,47 @@ mod tests {
     }
 
     #[test]
+    fn temp_abandonment_age_boundary() {
+        let now = std::time::SystemTime::now();
+        assert!(!temp_is_abandoned(now - Duration::from_secs(60), now), "a fresh temp is not abandoned");
+        assert!(
+            !temp_is_abandoned(now - ABANDONED_TEMP_AGE, now),
+            "exactly at the boundary still counts as fresh"
+        );
+        assert!(
+            temp_is_abandoned(now - ABANDONED_TEMP_AGE - Duration::from_secs(1), now),
+            "past the boundary is abandoned"
+        );
+        assert!(
+            !temp_is_abandoned(now + Duration::from_secs(60), now),
+            "clock skew into the future never marks a temp abandoned"
+        );
+    }
+
+    #[test]
+    fn clear_keeps_a_fresh_replace_temp() {
+        let dir = tempdir::temp_dir("clear-fresh-temp");
+        let path = dir.path().join(LAST_GOOD_FILE_NAME);
+        let store = ProviderLastGoodStore::open_with_clock(path.clone(), Box::new(fixed_now));
+        store.record_success(
+            ProviderKind::Codex,
+            &sample_usage(ProviderKind::Codex, 41.0, Some("2026-09-29T15:00:00Z")),
+        );
+        // A fresh temp, exactly what another store's in-flight durable_file
+        // replace looks like in this shared directory right now.
+        let fresh_temp = dir.path().join(".limitscope-fresh0000.tmp");
+        fs::write(&fresh_temp, b"mid-write").unwrap();
+
+        assert!(store.clear().unwrap(), "the cache had entries to clear");
+        assert!(
+            fresh_temp.exists(),
+            "a fresh temp survives: it can be another store's in-flight write"
+        );
+        assert!(!path.exists(), "the cache file itself is still cleared");
+        let _ = fs::remove_file(&fresh_temp);
+    }
+
+    #[test]
     fn clear_propagates_permission_denied_from_the_deletion_boundary() {
         let dir = tempdir::temp_dir("clear-permission-denied");
         let path = dir.path().join(LAST_GOOD_FILE_NAME);
@@ -3104,7 +3174,8 @@ mod tests {
         let first_restart =
             ProviderLastGoodStore::open_with_clock(path.clone(), Box::new(fixed_now));
         // Block the envelope rewrite exactly where persist_locked writes.
-        crate::durable_file::FAIL_NEXT_REPLACE.store(true, std::sync::atomic::Ordering::SeqCst);
+        // Thread-local flag: armed and consumed on this test's own thread.
+        crate::durable_file::FAIL_NEXT_REPLACE.with(|flag| flag.set(true));
         let (wallets, last_good) = first_restart.hydrate_wallets(&other, fixed_now());
         assert!(wallets.is_empty());
         assert!(last_good.is_empty());

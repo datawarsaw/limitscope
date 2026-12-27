@@ -36,14 +36,13 @@ sys-locale = "0.3"
 uuid = { version = "1", features = ["v4"] }
 regex = "1"
 # Pinned exactly: 2.14.x moved the Windows zip dependency to zip 9, and
-# adopting it requires a proven complete signed update cycle — which is only
-# allowed with a throwaway key pair AND a separate product name and
-# identifier, and any install counts as "don't install the app". That proof
-# has not been made, so 2.13.0 stays. The Windows feed ships an NSIS setup
-# exe, so the plugin's zip extraction path (updater.rs `extract`: only when
-# the downloaded bytes are a ZIP archive) is never reached with this feed;
-# the zip 4 advisories are accepted in src-tauri/.cargo/audit.toml and
-# docs/accepted-advisories.md with that reason.
+# adopting it is deferred until a complete signed update cycle has been
+# tested separately. That proof has not been made, so 2.13.0 stays. The
+# Windows feed ships an NSIS setup exe, so the plugin's zip extraction path
+# (updater.rs `extract`: only when the downloaded bytes are a ZIP archive)
+# is never reached with this feed; the zip 4 advisories are accepted in
+# src-tauri/.cargo/audit.toml and docs/accepted-advisories.md with that
+# reason.
 tauri-plugin-updater = "=2.13.0"
 tauri-plugin-process = "2.4.0"
 rusqlite = { version = "0.41", features = ["bundled", "backup"] }

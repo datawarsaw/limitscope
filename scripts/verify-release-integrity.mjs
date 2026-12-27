@@ -410,7 +410,7 @@ const CLAUDE_S8_GRAPH = {
   ],
   claude_statusline: [
     ["claude_statusline", "97e473bb0da47c5486c86f44f193d3328df34243c59befcbd821ee128cbca8c9"],
-    ["durable_file", "fa98f48d4da07041e279570efb83f15be7e6cbfa206b7aa959ad70b6f94b6582"],
+    ["durable_file", "8758fd0d8ab2b2d89fa5482467c88f01dc692cc92ed179f7c571f19128406794"],
   ],
   claude_live: [
     ["claude_usage_cache", "7f1f92cb9f32fd6ad9ddf095b297e1ca3165268321f82a21f3e0f92e03822afe"],

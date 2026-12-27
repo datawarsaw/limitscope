@@ -15,10 +15,9 @@ ignore = [
   # The fix (zbus 6.9) is a major bump outside the plugins' semver ranges.
   "RUSTSEC-2026-0724",
   # zip 4.6.1 (x6): comes from tauri-plugin-updater, pinned at =2.13.0.
-  # Adopting 2.14.x (which moves to zip 9) requires a proven complete signed
-  # update cycle — only allowed with a throwaway key pair AND a separate
-  # product name and identifier, and any install counts as "don't install
-  # the app" — which has not been made. The plugin extracts a ZIP only when
+  # Adopting 2.14.x (which moves to zip 9) is deferred until a complete
+  # signed update cycle has been tested separately; that proof has not been
+  # made. The plugin extracts a ZIP only when
   # the downloaded update bytes are a ZIP archive (updater.rs `extract` ->
   # infer::archive::is_zip); the Windows feed ships an NSIS setup exe, which
   # takes the extract_exe path, and the update signature is verified against

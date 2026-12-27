@@ -126,8 +126,11 @@ export async function spawnLocateRipple(
   scaleFactor: number,
 ): Promise<boolean> {
   if (prefersReducedMotion()) return false;
-  // One beacon at a time: a newer locate replaces the older ripple.
-  closeLocateRipple();
+  // No close-before-show here: the two invokes would be unordered, and a late
+  // close could destroy the overlay this spawn just created. Rust replaces the
+  // running ripple inside show_locate_ripple (the slot is reserved before
+  // creation), so replacement needs no webview-side close. The pagehide close
+  // below stays.
   if (!pagehideHooked && typeof window !== "undefined") {
     // A dev reload of the floating page would orphan the overlay; hand it
     // back to Rust before going away.
@@ -138,12 +141,17 @@ export async function spawnLocateRipple(
   }
   const bounds = rippleOverlayGeometry(bar, scaleFactor);
   try {
+    // The command takes one `input` struct argument, so the fields nest under
+    // `input`; pinned by src-tauri/src/locate_ripple.rs's IPC test and by the
+    // contract test in locateRipple.test.ts.
     const shown = await invoke<boolean>("show_locate_ripple", {
-      x: bounds.x,
-      y: bounds.y,
-      width: bounds.width,
-      height: bounds.height,
-      lifetimeMs: LOCATE_RIPPLE_TOTAL_MS,
+      input: {
+        x: bounds.x,
+        y: bounds.y,
+        width: bounds.width,
+        height: bounds.height,
+        lifetimeMs: LOCATE_RIPPLE_TOTAL_MS,
+      },
     });
     return shown === true;
   } catch {

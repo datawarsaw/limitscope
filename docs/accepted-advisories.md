@@ -38,12 +38,10 @@ SQLite 3.54) within the existing semver ranges.
 ### The zip note (why the updater stays at 2.13.0)
 
 tauri-plugin-updater 2.13.0 depends on `zip = "4"` on Windows; 2.14.x moved
-to zip 9, which fixes all six zip advisories. Adopting 2.14.x is gated on
-proving a complete signed update cycle, and that proof is only allowed with
-a **throwaway key pair and a separate product name and identifier** — the
-owner's signing key and its password are never read or used, and **any
-install counts as "don't install the app"**. That proof has not been made,
-so the plugin stays at 2.13.0 and the zip advisories are accepted.
+to zip 9, which fixes all six zip advisories. Adopting 2.14.x is deferred
+until a complete signed update cycle has been tested separately. That proof
+has not been made, so the plugin stays at 2.13.0 and the zip advisories are
+accepted.
 
 The acceptance rests on verified reachability, not on hope: in the plugin
 source (`tauri-plugin-updater-2.13.0/src/updater.rs`, `fn extract`), the zip

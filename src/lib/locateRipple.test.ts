@@ -99,33 +99,38 @@ describe("spawnLocateRipple command contract", () => {
     const shown = await spawnLocateRipple({ x: 80, y: 40, width: 520, height: 64 }, 1);
     expect(shown).toBe(true);
     const bounds = rippleOverlayGeometry({ x: 80, y: 40, width: 520, height: 64 }, 1);
+    // The command takes one `input` struct, so the payload nests the fields
+    // under `input`. Pinned to the exact shape; the Rust IPC test in
+    // src-tauri/src/locate_ripple.rs sends the same payload through Tauri's
+    // real IPC path.
     expect(mocks.invoke).toHaveBeenCalledWith("show_locate_ripple", {
-      x: bounds.x,
-      y: bounds.y,
-      width: bounds.width,
-      height: bounds.height,
-      lifetimeMs: LOCATE_RIPPLE_TOTAL_MS,
+      input: {
+        x: bounds.x,
+        y: bounds.y,
+        width: bounds.width,
+        height: bounds.height,
+        lifetimeMs: LOCATE_RIPPLE_TOTAL_MS,
+      },
     });
   });
 
-  it("replaces a running ripple instead of stacking windows", async () => {
+  it("leaves replacement to Rust: two spawns ask for two overlays and never close first", async () => {
     await spawnLocateRipple({ x: 0, y: 0, width: 520, height: 64 }, 1);
     await spawnLocateRipple({ x: 0, y: 0, width: 520, height: 64 }, 1);
     const closes = mocks.invoke.mock.calls.filter(([command]) => command === "close_locate_ripple");
     const shows = mocks.invoke.mock.calls.filter(([command]) => command === "show_locate_ripple");
-    // Each spawn closes the previous beacon first, then asks for the new one.
-    expect(closes).toHaveLength(2);
+    // No webview-side close precedes a show: the two invokes would be
+    // unordered and a late close could destroy the new overlay. Rust replaces
+    // the running ripple inside show_locate_ripple.
+    expect(closes).toHaveLength(0);
     expect(shows).toHaveLength(2);
     expect(mocks.invoke.mock.calls.map(([command]) => command)).toEqual([
-      "close_locate_ripple",
       "show_locate_ripple",
-      "close_locate_ripple",
       "show_locate_ripple",
     ]);
   });
 
   it("reports failure when Rust refuses the overlay, leaving nothing behind", async () => {
-    // The close that precedes every spawn must not consume the failure.
     mocks.invoke.mockImplementation(async (command: string) => {
       if (command === "show_locate_ripple") throw new Error("denied");
       return undefined;
