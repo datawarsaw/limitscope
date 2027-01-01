@@ -2,6 +2,8 @@
 
 LimitScope is a Windows 11 tray app that brings AI provider quota windows into one compact, local dashboard.
 
+A [Warsaw Digital Studio](https://wds.quest/limitscope/) project.
+
 ![LimitScope Windows app showing provider quota monitoring](docs/assets/limitscope-hero.png)
 
 > **Early access · Windows 11**
